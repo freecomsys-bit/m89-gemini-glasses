@@ -1,6 +1,7 @@
 package com.parkjunuk.m89assistant.live
 
 import android.util.Base64
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import org.json.JSONArray
@@ -151,12 +152,35 @@ object GeminiLiveProtocol {
         return JSONObject().put("realtimeInput", realtimeInput).toString()
     }
 
-    /** The WebSocket upgrade request for a personal key (the documented `?key=` query). */
+    /**
+     * The WebSocket upgrade request for a personal key (the documented `?key=` query).
+     *
+     * OkHttp's [HttpUrl] knows only `http` and `https`: handing it a `wss`/`ws` URL throws
+     * `IllegalArgumentException: Expected URL scheme 'http' or 'https' but was 'wss'`, which is
+     * exactly what closed the 1.0.1-m89 app on the phone. The upgrade itself is done by
+     * `OkHttpClient.newWebSocket`, so the request always carries the `https`(or `http`) form of
+     * [ENDPOINT].
+     */
     fun buildConnectRequest(apiKey: String): Request {
-        val url = ENDPOINT.toHttpUrl().newBuilder()
+        val url = httpUrl(ENDPOINT).newBuilder()
             .addQueryParameter("key", apiKey)
             .build()
         return Request.Builder().url(url).build()
+    }
+
+    /**
+     * The `http`/`https` form of a `ws`/`wss` (or already plain) URL, as OkHttp requires. Every
+     * `Request.Builder().url(...)`, `.toHttpUrl()` and `HttpUrl.get(...)` in the app goes through
+     * here so no socket URL can reach OkHttp with a scheme it rejects.
+     */
+    fun httpUrl(raw: String): HttpUrl {
+        val trimmed = raw.trim()
+        val plain = when {
+            trimmed.startsWith("wss://", ignoreCase = true) -> "https://" + trimmed.substring(6)
+            trimmed.startsWith("ws://", ignoreCase = true) -> "http://" + trimmed.substring(5)
+            else -> trimmed
+        }
+        return plain.toHttpUrl()
     }
 
     /** Decodes one server frame; `null` when it is not a JSON object. */
@@ -207,7 +231,11 @@ object GeminiLiveProtocol {
         return events
     }
 
-    /** The v1beta bidiGenerateContent WebSocket of the Generative Language API. */
+    /**
+     * The v1beta bidiGenerateContent WebSocket of the Generative Language API, in its native `wss`
+     * form. It never goes to OkHttp as-is: [buildConnectRequest] takes the `https` form through
+     * [httpUrl].
+     */
     const val ENDPOINT =
         "wss://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

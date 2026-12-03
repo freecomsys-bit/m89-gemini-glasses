@@ -158,7 +158,13 @@ class GeminiLiveSession(
             return
         }
         setState(State.CONNECTING, "Gemini Live 연결 중")
-        val request: Request = GeminiLiveProtocol.buildConnectRequest(key)
+        // Building the request used to throw here (a `wss://` URL OkHttp rejects) on whatever thread
+        // started the session, which took the whole app down. A bad request is a session error now.
+        val request: Request = runCatching { GeminiLiveProtocol.buildConnectRequest(key) }
+            .getOrElse { error ->
+                fail("연결 요청을 만들지 못했습니다: ${error.message ?: error::class.java.simpleName}")
+                return
+            }
         socket = http.newWebSocket(request, socketListener)
         startSetupWatchdog()
     }

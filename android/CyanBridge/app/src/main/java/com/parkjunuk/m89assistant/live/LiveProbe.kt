@@ -33,7 +33,10 @@ object LiveProbe {
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .build()
-        val request = GeminiLiveProtocol.buildConnectRequest(key)
+        val request = runCatching { GeminiLiveProtocol.buildConnectRequest(key) }
+            .getOrElse { error ->
+                return Result(false, "연결 요청을 만들지 못했습니다: ${error.message ?: error::class.java.simpleName}")
+            }
         try {
             val full = attempt(
                 http,

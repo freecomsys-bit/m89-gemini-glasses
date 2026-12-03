@@ -45,6 +45,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.parkjunuk.m89assistant.BuildConfig
 import com.parkjunuk.m89assistant.CrashLog
 import com.parkjunuk.m89assistant.ble.GlassesState
 import com.parkjunuk.m89assistant.live.LiveProbe
@@ -242,7 +243,7 @@ fun SettingsTab(
         }
 
         Text(
-            "M89 비서 1.0.1-m89 · com.parkjunuk.m89assistant\n안경 m89-s21c5 · Gemini Live 직접 연결",
+            "M89 비서 ${BuildConfig.VERSION_NAME} · ${BuildConfig.APPLICATION_ID}\n안경 m89-s21c5 · Gemini Live 직접 연결",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
