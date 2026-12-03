@@ -2,6 +2,7 @@ package com.fersaiyan.cyanbridge.glasses
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -14,6 +15,8 @@ open class GlassesPhotoTransferException(message: String, cause: Throwable? = nu
 
 /** Shared camera ownership across native transports and the HeyCyan SDK. */
 object GlassesPhotoCapture {
+    private const val TAG = "GlassesPhotoCapture"
+
     class Lease internal constructor(
         val device: DeviceClass,
         internal val permit: BackgroundGlassesCommandPermit,
@@ -40,8 +43,15 @@ object GlassesPhotoCapture {
     }
 
     suspend fun <T> withCapture(device: DeviceClass, block: suspend (Lease) -> T): T = coroutineScope {
-        val permit = GlassesSessionCoordinator.tryAcquireBackgroundCommand(device)
-            ?: error("Glasses are busy with another operation")
+        val permit = GlassesSessionCoordinator.tryAcquireBackgroundCommand(
+            device = device,
+            reason = "$device photo capture",
+        ) ?: run {
+            // Name the owner: a stuck slot is then identified from the failure text alone.
+            val owners = GlassesSessionCoordinator.describe()
+            Log.w(TAG, "Refused the $device photo capture; the glasses are busy: $owners")
+            error("Glasses are busy with another operation [$owners]")
+        }
         val lease = Lease(device, permit, currentCoroutineContext().job)
         try {
             synchronized(this@GlassesPhotoCapture) {

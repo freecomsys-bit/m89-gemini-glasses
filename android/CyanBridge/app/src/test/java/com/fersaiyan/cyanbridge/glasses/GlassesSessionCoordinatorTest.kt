@@ -1,6 +1,7 @@
 package com.fersaiyan.cyanbridge.glasses
 
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -106,5 +107,31 @@ class GlassesSessionCoordinatorTest {
 
         assertTrue(GlassesSessionCoordinator.canRunBackgroundCommand())
         assertTrue(GlassesSessionCoordinator.tryAcquire(GlassesSession.MEDIA_SYNC))
+    }
+
+    @Test
+    fun oneShotCommandPermitGivesTheSlotBackWhenItsLifetimeEnds() {
+        val expiredPermit = requireNotNull(GlassesSessionCoordinator.tryAcquireBackgroundCommand(ttlMs = 0L))
+
+        val successor = GlassesSessionCoordinator.tryAcquireBackgroundCommand()
+
+        assertNotNull("A one-shot whose reply never came must not own the slot forever", successor)
+        assertFalse(GlassesSessionCoordinator.isBackgroundCommandActive(expiredPermit))
+        GlassesSessionCoordinator.releaseBackgroundCommand(requireNotNull(successor))
+        assertTrue(GlassesSessionCoordinator.canRunBackgroundCommand())
+    }
+
+    @Test
+    fun busyOwnerDescriptionNamesTheHolder() {
+        assertEquals("lease=none bg=[none]", GlassesSessionCoordinator.describe())
+
+        val permit = requireNotNull(GlassesSessionCoordinator.tryAcquireBackgroundCommand(reason = "test capture"))
+        val oneShot = GlassesSessionCoordinator.describe()
+        assertTrue(oneShot.contains("HEY_CYAN#"))
+        assertTrue(oneShot.contains("test capture"))
+        GlassesSessionCoordinator.releaseBackgroundCommand(permit)
+
+        assertTrue(GlassesSessionCoordinator.tryAcquire(GlassesSession.MEDIA_SYNC))
+        assertTrue(GlassesSessionCoordinator.describe().contains("lease=media sync#"))
     }
 }

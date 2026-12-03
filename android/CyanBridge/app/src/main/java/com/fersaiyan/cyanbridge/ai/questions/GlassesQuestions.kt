@@ -367,10 +367,19 @@ internal class GlassesQuestions private constructor(context: Context) : Question
 
     /** Tells HeyCyan glasses to stop their own AI audio before the app answers. */
     fun stopGlassesAiAudio(source: String) {
-        if (DeviceProfileStore.selectedClass(appContext) == DeviceClass.META_RAYBAN) {
+        val selected = DeviceProfileStore.selectedClass(appContext)
+        if (selected == DeviceClass.META_RAYBAN) {
             // Meta audio is managed by DAT/Android audio routing; never send Oudmon
             // command bytes to a Meta wearable.
             Log.d("AIHijack", "Skipping HeyCyan AI-audio stop for Meta ($source)")
+            return
+        }
+        // Only the HeyCyan SDK answers 0x02 0x01 0x0b. With EyeVue or TuneBuds selected the SDK
+        // link is down and silently drops the command, so its reply never comes - and a permit held
+        // for a reply that never arrives blocks every later photo capture, media sync and live
+        // preview ("Glasses are busy with another operation").
+        if (selected == DeviceClass.EYEVUE || selected == DeviceClass.TUNEBUDS) {
+            Log.d("AIHijack", "Skipping HeyCyan AI-audio stop for $selected ($source)")
             return
         }
         if (guard.isGlassesCommandBlocked(source)) return

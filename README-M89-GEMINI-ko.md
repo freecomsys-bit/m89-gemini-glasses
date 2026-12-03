@@ -35,7 +35,7 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 | `ai/live/GeminiLiveRelayReporter.kt` | `reservationId == "direct"`면 릴레이 호출 전부 차단 |
 | `shared/.../prefs/AssistantPrefs.kt` | `DirectGemini`, `DirectGeminiSecrets`(Keystore) 추가 |
 | `shared/.../ui/settings/SettingsScreen.kt`, `agent/DirectGeminiSettingsDestination.kt`, `ui/nav/AppRoute.kt` | 설정 화면 카드와 키 입력 UI |
-| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.3-m89g-diag` |
+| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.4-m89g-fix` |
 | `.github/workflows/android-apk.yml` | ubuntu-latest에서 arm64 debug APK 빌드 → artifact + `apk-latest` 릴리스 |
 
 ## 요금·한도
@@ -45,6 +45,6 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 
 ## 아직 안 되는 것
 
-- **AI 사진(0x22/0x31 → AA15)**: 3차 진단 패치(2.5.3-m89g-diag)는 실패 화면에서 **실제 채널 상태**를 보여 줍니다. 고정 문구 대신 `photo=AA15 n=… b=… first=… cmds=AA14[…] notify=… afterShutter[0x22 0x31]=… gatt=AA12[AA13W,AA14N,AA15N] … err=…` 요약이 토스트에 뜨고, 같은 내용 + 전체 GATT UUID 목록이 **복사 가능한 다이얼로그**로 남습니다(이전 문구는 `AA15 notifies=0`처럼 원인을 구분하지 못했습니다). 연결할 때 안경이 실제로 노출한 **모든 서비스/특성**이 logcat(`EyevueGatt`)에 남고, AA14/AA15 외에 알림(NOTIFY/INDICATE)이 가능한 특성(33xx·56FF·AE0x 등)은 전부 구독해 **촬영 명령 직후 6초 안에 어느 특성이 응답했는지** 채널별로 셉니다. `Gemini Live`가 켜진 상태에서 테스트를 누르면 Live를 잠시 끄고(안내 토스트) 촬영합니다. 실기기 검증은 아직입니다.
+- **AI 사진(0x22/0x31 → AA15)**: 4차 패치(2.5.4-m89g-fix)는 촬영이 `Glasses are busy with another operation`으로 막히던 문제를 고쳤습니다. 원인은 안경이 아니라 앱의 **안경 사용권(세션 락)** 이었습니다. HeyCyan SDK 전용 명령(0x02 0x01 0x0b, 자기 AI 오디오 정지)을 EyeVue가 선택된 상태에서도 보냈고, 그 링크가 없어 명령이 조용히 버려지면서 응답 콜백이 영영 오지 않아 **일회성 사용권이 영구히 잠겼습니다**. 이제 (1) EyeVue/TuneBuds에서는 HeyCyan 전용 명령을 보내지 않고, (2) 일회성 사용권에는 수명(18초)이 붙어 응답이 없으면 스스로 반납되며, (3) EyeVue가 연결되면 남아 있던 HeyCyan 일회성 사용권을 정리합니다. 막힐 경우 실패 문구에 `lease=… bg=[…]`로 **누가 잡고 있는지와 잡은 시간**이 함께 표시됩니다. 진단 요약에는 `link=connected/gatt=open/chr=ok/mtu=512`(실제 GATT가 살아있는지)와 `err=`(촬영 시작 시 초기화, 경과 시간 표시)가 추가됐습니다. 사진 자체가 AA15로 오는지는 여전히 실기기 검증이 필요합니다.
 - 릴레이 전용 기능(채팅 텍스트, 통역 플러그인 일부)은 직결 빌드에서 동작하지 않습니다.
 - 안경 마이크를 Live 입력으로 쓰는 2단계 패치는 아직 넣지 않았습니다(현재는 폰 마이크/SCO).

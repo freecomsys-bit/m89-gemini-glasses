@@ -5,6 +5,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.fersaiyan.cyanbridge.glasses.GlassesPhotoCapture
 import com.fersaiyan.cyanbridge.glasses.GlassesPhotoValidation
+import com.fersaiyan.cyanbridge.glasses.GlassesSessionCoordinator
 import com.fersaiyan.cyanbridge.glasses.NativeGlassesPhotoCapture
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueFrame
@@ -196,6 +197,14 @@ class EyevueManager private constructor(context: Context) {
                 protocolState = EyevueGattState.CONNECTED.name,
                 lastError = null,
             )
+            // This link is EyeVue's own GATT: a pending HeyCyan SDK one-shot has no device to answer
+            // it any more, so drop it instead of letting it block the photo capture as "busy".
+            val before = GlassesSessionCoordinator.describe()
+            GlassesSessionCoordinator.clearBackgroundCommands(DeviceClass.HEY_CYAN)
+            val after = GlassesSessionCoordinator.describe()
+            if (before != after) {
+                Log.i(TAG, "Dropped a stale HeyCyan one-shot command on connecting EyeVue: $before -> $after")
+            }
             // Match the vendor startup burst (y94) without sending any Oudmon command. Every
             // command is best effort: firmware that ignores one of them still connects.
             val startup = listOf(
@@ -248,6 +257,9 @@ class EyevueManager private constructor(context: Context) {
 
     suspend fun capturePhotoForAi(timeoutMs: Long = AI_PHOTO_TOTAL_TIMEOUT_MS): ByteArray =
         try {
+            // This capture's report starts here: whatever link error the session saw earlier is not
+            // this photo's failure reason.
+            client.markCaptureStart()
             photoCapture.capture(timeoutMs)
         } finally {
             // The AI session only arms the camera; stop it once the photo is in or given up on.

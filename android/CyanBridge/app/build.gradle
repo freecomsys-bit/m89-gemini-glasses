@@ -129,8 +129,8 @@ android {
         // Meta DAT declares minSdk 29. Keep the regular build on API 24 if Meta SDK is skipped.
         minSdk = metaDatEnabled ? 29 : 28
         targetSdk = 36
-        versionCode = 42
-        versionName = "2.5.3-m89g-diag"
+        versionCode = 43
+        versionName = "2.5.4-m89g-fix"
         if (testAbi != null && !testAbi.trim().isEmpty()) {
             ndk.abiFilters.add(testAbi.trim())
         }

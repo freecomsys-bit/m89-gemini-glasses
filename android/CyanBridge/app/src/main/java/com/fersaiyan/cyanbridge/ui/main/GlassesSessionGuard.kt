@@ -71,10 +71,14 @@ internal class GlassesSessionGuard(
     }
 
     fun acquireBackgroundGlassesCommand(source: String): BackgroundGlassesCommandPermit? {
-        val permit = GlassesSessionCoordinator.tryAcquireBackgroundCommand()
+        // A one-shot whose vendor reply never comes must not own the slot forever: the SDK drops a
+        // command sent while its own link is down, so the reply can simply never arrive.
+        val permit = GlassesSessionCoordinator.tryAcquireBackgroundCommand(
+            ttlMs = ONE_SHOT_COMMAND_PERMIT_TTL_MS,
+            reason = source,
+        )
         if (permit == null) {
-            val owner = GlassesSessionCoordinator.currentSession()?.label ?: "another glasses command"
-            Log.w("GlassesSession", "Skipping $source; $owner owns the SDK BLE/P2P slots")
+            Log.w("GlassesSession", "Skipping $source; the glasses are busy: ${GlassesSessionCoordinator.describe()}")
         }
         return permit
     }
@@ -88,7 +92,8 @@ internal class GlassesSessionGuard(
             if (GlassesSessionCoordinator.isBackgroundCommandActive(permit)) {
                 Log.w(
                     "GlassesSession",
-                    "Glasses command timed out; keeping the SDK response slot isolated until its response or Bluetooth reconnect",
+                    "Glasses command still waiting for its reply; its permit gives the slot back on its own " +
+                        "after ${ONE_SHOT_COMMAND_PERMIT_TTL_MS}ms so a lost reply cannot wedge the glasses",
                 )
             }
         }
@@ -96,5 +101,11 @@ internal class GlassesSessionGuard(
 
     companion object {
         const val ONE_SHOT_BLE_COMMAND_TIMEOUT_MS = 6_000L
+
+        /**
+         * How long a one-shot command permit may hold the SDK slot. Well above the 6 s warning, and
+         * above the AI image question's 4 s photo wait plus its BLE thumbnail transfer.
+         */
+        const val ONE_SHOT_COMMAND_PERMIT_TTL_MS = 18_000L
     }
 }

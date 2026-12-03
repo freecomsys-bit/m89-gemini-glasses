@@ -140,6 +140,7 @@ class EyevueGattClient(
     /** Compact service/characteristic dump, e.g. `AA12[AA13W,AA14N,AA15N] AE00[AE01w,AE02N]`. */
     @Volatile private var channelInventory: String = ""
     @Volatile private var lastLinkError: String? = null
+    @Volatile private var lastLinkErrorAtMs = 0L
     @Volatile private var shutterAt = 0L
     @Volatile private var shutterLabel = ""
     @Volatile private var lastNotifyChannel: String? = null
@@ -161,6 +162,34 @@ class EyevueGattClient(
             shutterLabel = ""
             lastNotifyChannel = null
         }
+    }
+
+    /**
+     * A new capture's report must describe this capture only: an error string left over from an
+     * earlier write (for example before the glasses connected) is dropped, not shown as its cause.
+     */
+    fun markCaptureStart() {
+        lastLinkError = null
+        lastLinkErrorAtMs = 0L
+    }
+
+    private fun recordLinkError(message: String) {
+        lastLinkError = message
+        lastLinkErrorAtMs = SystemClock.elapsedRealtime()
+    }
+
+    private fun clearLinkError() {
+        lastLinkError = null
+        lastLinkErrorAtMs = 0L
+    }
+
+    /** Whether the link this client reports as connected really holds an open BluetoothGatt. */
+    private fun linkState(): String {
+        val openGatt = gatt != null
+        val state = _state.value
+        val usable = openGatt && writeCharacteristic != null && notifyCharacteristic != null
+        return "link=${state.name.lowercase()}/gatt=${if (openGatt) "open" else "closed"}" +
+            "/chr=${if (usable) "ok" else "missing"}/mtu=$mtu"
     }
 
     /**
@@ -210,8 +239,16 @@ class EyevueGattClient(
             append(" notify=").append(notify)
             append(" afterShutter[").append(shutterLabel.ifEmpty { "none" }).append("]=").append(afterShutter)
             append(" last=").append(lastNotifyChannel ?: "none")
+            append(" ").append(linkState())
             append(" gatt=").append(channelInventory.ifEmpty { "not-discovered" })
-            append(" err=").append(lastLinkError ?: "none")
+            val error = lastLinkError
+            append(" err=").append(
+                when {
+                    error == null -> "none"
+                    lastLinkErrorAtMs <= 0L -> error
+                    else -> "$error (+${(SystemClock.elapsedRealtime() - lastLinkErrorAtMs) / 1000}s)"
+                },
+            )
         }
     }
 
@@ -318,6 +355,7 @@ class EyevueGattClient(
 
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "GATT disconnected: status=$status")
+                recordLinkError("gatt disconnected (status=$status)")
                 connectContinuation?.let { continuation ->
                     connectContinuation = null
                     if (continuation.isActive) {
@@ -538,17 +576,18 @@ class EyevueGattClient(
                     commandWrite.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 }
                 _state.value = EyevueGattState.CONNECTED
+                clearLinkError()
             }
             Result.success(Unit)
         } catch (timeout: TimeoutCancellationException) {
             closeGatt()
             _state.value = EyevueGattState.ERROR
-            lastLinkError = "connect: timed out (${timeout.message})"
+            recordLinkError("connect: timed out (${timeout.message})")
             Result.failure(IOException("Eyevue GATT operation timed out", timeout))
         } catch (error: Throwable) {
             closeGatt()
             _state.value = EyevueGattState.ERROR
-            lastLinkError = "connect: ${error.message}"
+            recordLinkError("connect: ${error.message}")
             Result.failure(error)
         }
     }
@@ -556,11 +595,11 @@ class EyevueGattClient(
     @SuppressLint("MissingPermission")
     suspend fun write(packet: ByteArray): Result<Unit> {
         if (!hasConnectPermission()) {
-            lastLinkError = "write: BLUETOOTH_CONNECT permission missing"
+            recordLinkError("write: BLUETOOTH_CONNECT permission missing")
             return Result.failure(SecurityException("BLUETOOTH_CONNECT permission is required"))
         }
         if (_state.value != EyevueGattState.CONNECTED) {
-            lastLinkError = "write: GATT not connected"
+            recordLinkError("write: GATT not connected (${linkState()})")
             return Result.failure(IOException("Eyevue GATT is not connected"))
         }
         val outcome = operationMutex.withLock {
@@ -573,7 +612,7 @@ class EyevueGattClient(
             writeLocked(characteristic, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
                 .also { lastCommandWriteAt = SystemClock.elapsedRealtime() }
         }
-        outcome.exceptionOrNull()?.let { lastLinkError = "write: ${it.message}" }
+        outcome.exceptionOrNull()?.let { recordLinkError("write: ${it.message}") }
         return outcome
     }
 
