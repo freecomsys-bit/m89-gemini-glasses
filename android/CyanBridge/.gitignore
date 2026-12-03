@@ -18,6 +18,11 @@ local.properties
 # CLI relay server scratch
 /tools/_relay_tmp/
 
+# Scratch dir a crashed Gradle daemon can leave behind when HOME is unset
+/?/
+replay_pid*.log
+hs_err_pid*.log
+
 # Signing (do not commit secrets)
 keystore.properties
 
