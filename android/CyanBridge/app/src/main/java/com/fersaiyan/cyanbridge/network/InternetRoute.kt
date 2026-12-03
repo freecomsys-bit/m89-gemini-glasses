@@ -24,12 +24,16 @@ object InternetRoute {
         val connectivity = context.getSystemService(ConnectivityManager::class.java) ?: return null
         fun usable(network: Network?): Boolean = network != null &&
             connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        connectivity.activeNetwork.takeIf(::usable)?.let { return it }
-        @Suppress("DEPRECATION")
-        return connectivity.allNetworks.firstOrNull { network ->
-            usable(network) && connectivity.getNetworkCapabilities(network)
+        fun validated(network: Network?): Boolean = usable(network) &&
+            connectivity.getNetworkCapabilities(network)
                 ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-        }
+        // A validated network first: a glasses Wi-Fi Direct group can report INTERNET without any
+        // route to the outside, and a socket bound to it accepts the TCP handshake and then hangs.
+        connectivity.activeNetwork.takeIf(::validated)?.let { return it }
+        val all = connectivity.allNetworks
+        all.firstOrNull(::validated)?.let { return it }
+        connectivity.activeNetwork.takeIf(::usable)?.let { return it }
+        return all.firstOrNull(::usable)
     }
 
     /** [URL.openConnection] on the internet network (falls back to the process default). */

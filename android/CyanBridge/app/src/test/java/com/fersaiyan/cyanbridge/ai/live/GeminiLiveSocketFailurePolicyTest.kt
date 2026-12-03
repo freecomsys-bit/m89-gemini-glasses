@@ -15,9 +15,12 @@ class GeminiLiveSocketFailurePolicyTest {
     private val private = config(reservationId = "res-1")
 
     @Test
-    fun `only 429 bodies are read`() {
+    fun `every refused upgrade body is read`() {
         assertTrue(GeminiLiveSocketFailurePolicy.shouldReadBody(429))
-        assertFalse(GeminiLiveSocketFailurePolicy.shouldReadBody(402))
+        // 400/403/404 now name the key or model problem in the failure report.
+        assertTrue(GeminiLiveSocketFailurePolicy.shouldReadBody(400))
+        assertTrue(GeminiLiveSocketFailurePolicy.shouldReadBody(403))
+        assertFalse(GeminiLiveSocketFailurePolicy.shouldReadBody(101))
         assertFalse(GeminiLiveSocketFailurePolicy.shouldReadBody(null))
     }
 

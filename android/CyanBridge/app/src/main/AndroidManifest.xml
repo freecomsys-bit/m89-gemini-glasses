@@ -118,6 +118,15 @@
             </intent-filter>
         </activity>
         <activity android:name=".ai.live.GeminiLivePermissionGateActivity" android:exported="false" android:label="Gemini Live Permissions" />
+        <!-- Shown when a Live session could not start: the close code, Google's error JSON and the
+             setup that was sent, with a copy button. -->
+        <activity
+            android:name=".ai.live.GeminiLiveFailureActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:label="@string/gemini_live_failure_title"
+            android:theme="@style/Theme.CyanBridgeManager.Dialog" />
         <activity
             android:name=".devices.memomind.webplugin.MemoMindWebPluginsActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"

@@ -30,12 +30,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.fersaiyan.cyanbridge.ai.live.DirectGeminiLiveProbe
+import com.fersaiyan.cyanbridge.ai.live.GeminiLiveFailureReport
 import com.fersaiyan.cyanbridge.ui.nav.NavScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.Request
-import okhttp3.OkHttpClient
 
 /**
  * "My Gemini key" settings: the personal API key (Keystore-encrypted), the Live model, voice and
@@ -54,6 +54,7 @@ class DirectGeminiSettingsDestination : NavScreen() {
             var language by remember { mutableStateOf(DirectGeminiPrefs.languageCode(screenContext)) }
             var prompt by remember { mutableStateOf(DirectGeminiPrefs.customSystemPrompt(screenContext)) }
             var status by remember { mutableStateOf("") }
+            var statusReport by remember { mutableStateOf<GeminiLiveFailureReport?>(null) }
             var testing by remember { mutableStateOf(false) }
             val scope = rememberCoroutineScope()
 
@@ -65,6 +66,7 @@ class DirectGeminiSettingsDestination : NavScreen() {
                 language = language,
                 prompt = prompt,
                 status = status,
+                statusReport = statusReport,
                 testing = testing,
                 onEnabledChange = {
                     enabled = it
@@ -83,6 +85,7 @@ class DirectGeminiSettingsDestination : NavScreen() {
                     DirectGeminiPrefs.setSystemPrompt(screenContext, prompt)
                     DirectGeminiPrefs.setEnabled(screenContext, enabled)
                     apiKey = DirectGeminiPrefs.apiKey(screenContext)
+                    statusReport = null
                     status = if (DirectGeminiPrefs.hasKey(screenContext)) {
                         "저장했습니다. 이제 Gemini Live가 내 키로 Google에 직접 연결됩니다."
                     } else {
@@ -91,9 +94,30 @@ class DirectGeminiSettingsDestination : NavScreen() {
                 },
                 onTest = {
                     testing = true
-                    status = "키를 확인하는 중…"
+                    status = "Live 세션을 실제로 열어 보는 중… (최대 30초)"
+                    statusReport = null
                     scope.launch {
-                        status = withContext(Dispatchers.IO) { testKey(apiKey, model) }
+                        // The real test: an actual BidiGenerateContent WebSocket + setup + setupComplete,
+                        // not a model lookup that said "확인 완료" for a key Live could not use.
+                        val result = withContext(Dispatchers.IO) {
+                            runCatching {
+                                DirectGeminiLiveProbe.run(
+                                    context = screenContext,
+                                    apiKey = apiKey,
+                                    modelId = model,
+                                    voiceName = voice,
+                                    languageCode = language,
+                                    systemPrompt = prompt.ifBlank { DirectGeminiPrefs.DEFAULT_SYSTEM_PROMPT },
+                                )
+                            }.getOrElse { error ->
+                                DirectGeminiLiveProbe.Result(
+                                    ok = false,
+                                    message = "확인 중 오류: ${error.message ?: error::class.java.simpleName}",
+                                )
+                            }
+                        }
+                        status = result.message
+                        statusReport = result.report
                         testing = false
                     }
                 },
@@ -105,20 +129,14 @@ class DirectGeminiSettingsDestination : NavScreen() {
         val key = rawKey.trim()
         if (key.isBlank()) return "먼저 API 키를 입력하세요."
         val model = rawModel.trim().removePrefix("models/").ifBlank { DirectGeminiPrefs.DEFAULT_MODEL }
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model?key=$key"
-        return runCatching {
-            val request = Request.Builder().url(url).get().build()
-            (OkHttpClient()).newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                when {
-                    response.code == 200 -> "키 확인 완료: $model 모델을 쓸 수 있습니다."
-                    response.code == 400 && body.contains("API_KEY_INVALID") -> "키가 올바르지 않습니다(API_KEY_INVALID)."
-                    response.code == 403 -> "이 키로는 접근할 수 없습니다(HTTP 403). Google Cloud에서 Generative Language API 사용 설정을 확인하세요."
-                    response.code == 404 -> "키는 유효하지만 $model 모델을 찾을 수 없습니다. 모델 이름을 확인하세요."
-                    else -> "확인 실패(HTTP ${response.code}). 키와 모델을 확인하세요."
-                }
-            }
-        }.getOrElse { "네트워크 오류: ${it.message ?: it::class.java.simpleName}" }
+        return DirectGeminiLiveProbe.run(
+            context = this,
+            apiKey = key,
+            modelId = model,
+            voiceName = "",
+            languageCode = "",
+            systemPrompt = "",
+        ).message
     }
 }
 
@@ -132,6 +150,7 @@ private fun DirectGeminiSettingsContent(
     language: String,
     prompt: String,
     status: String,
+    statusReport: GeminiLiveFailureReport?,
     testing: Boolean,
     onEnabledChange: (Boolean) -> Unit,
     onApiKeyChange: (String) -> Unit,
@@ -199,6 +218,19 @@ private fun DirectGeminiSettingsContent(
             }
             if (status.isNotBlank()) {
                 Text(text = status, style = MaterialTheme.typography.bodyMedium)
+            }
+            val clipboard = androidx.compose.ui.platform.LocalContext.current
+                .getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            val report = statusReport
+            if (report != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        clipboard.setPrimaryClip(
+                            android.content.ClipData.newPlainText("Gemini Live", report.copyText),
+                        )
+                    }) { Text("오류 내용 복사") }
+                }
+                Text(text = report.detail, style = MaterialTheme.typography.bodySmall)
             }
 
             LabeledChips(

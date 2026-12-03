@@ -63,6 +63,8 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
     private var hardwareRegistered = false
     private var announcementTts: TtsSpeaker? = null
     private var terminalAnnouncementIssued = false
+    /** A start failure was already shown and spoken; the ERROR state then only closes the session. */
+    private var failureReported = false
     private val hardwareHandler: (ManualGlassesPhoto) -> Unit = { photo ->
         serviceScope.launch(Dispatchers.Main) { captureHardwareImageQuestion(photo) }
     }
@@ -170,6 +172,8 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
                 visionController?.start()
                 // Reset per-session flags
                 terminalAnnouncementIssued = false
+                failureReported = false
+                GeminiLiveFailureNotifier.clear(this)
                 isListening = false
                 currentDetail = if (intent.getBooleanExtra(EXTRA_USE_RELAY, false)) "Connecting to CyanBridge Live relay" else "Connecting to Gemini Live"
                 updateNotification()
@@ -309,7 +313,7 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
         startForegroundWithStatus(currentDetail)
     }
 
-    private fun stopLive() {
+    private fun stopLive(lingerMs: Long = 0L) {
         if (stopping) return
         stopping = true
         sessionStarted = false
@@ -326,7 +330,16 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
         isListening = false
         if (wakeLock.isHeld) wakeLock.release()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (lingerMs <= 0L) {
+            stopSelf()
+            return
+        }
+        // The microphone and socket are already closed; the service stays a moment longer so the
+        // spoken failure is not cut off by onDestroy shutting the TTS engine down.
+        serviceScope.launch {
+            delay(lingerMs)
+            stopSelf()
+        }
         // Clear stored image path after stop so a restart does not resend stale file
         // The file itself remains in cache for debugging but is not reused.
     }
@@ -418,7 +431,9 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
             if (state == GeminiLiveState.ERROR) {
                 Log.w(TAG, "Live reached error state: $detail; releasing microphone immediately")
                 // Do not retain an AudioRecord for ten more seconds while presenting an error.
-                stopLive()
+                // A reported start failure keeps the service (and its TTS engine) alive briefly so
+                // the failure line is actually spoken: the old order stopped it mid-announcement.
+                stopLive(lingerMs = if (failureReported) FAILURE_LINGER_MS else 0L)
                 return@launch
             }
             updateNotification()
@@ -459,6 +474,21 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
         add(GeminiLiveTools.END_SESSION)
         if (com.fersaiyan.cyanbridge.localagent.LocalAgentController.unavailableReason(this@GeminiLiveForegroundService) == null) {
             add(GeminiLiveTools.PHONE_TASK)
+        }
+    }
+
+    override fun onSessionFailure(report: GeminiLiveFailureReport) {
+        serviceScope.launch(Dispatchers.Main) {
+            failureReported = true
+            terminalAnnouncementIssued = true
+            currentDetail = report.short
+            Log.w(TAG, "Live start failed: ${report.headline}")
+            // Both work without the app being open: the notification survives the session's own
+            // notification being removed, and the screen is a best-effort background start.
+            GeminiLiveFailureNotifier.show(this@GeminiLiveForegroundService, report)
+            GeminiLiveFailureActivity.show(this@GeminiLiveForegroundService, report)
+            speakAnnouncement(GeminiLiveAnnouncement.SETUP_FAILED)
+            updateNotification()
         }
     }
 
@@ -587,6 +617,8 @@ class GeminiLiveForegroundService : Service(), GeminiLiveClient.Listener {
         private const val MAX_WORK_DURATION_MS = 15L * 60L * 1000L
         /** Gemini speaks a goodbye / hand-over line before Live ends; never wait longer than this. */
         private const val END_AFTER_REPLY_TIMEOUT_MS = 8_000L
+        /** How long a failed start keeps the service up for its spoken error. */
+        private const val FAILURE_LINGER_MS = 6_000L
         private const val ACTION_START = "com.fersaiyan.cyanbridge.action.GEMINI_LIVE_START"
         private const val ACTION_STOP = "com.fersaiyan.cyanbridge.action.GEMINI_LIVE_STOP"
         private const val EXTRA_LANGUAGE = "language"

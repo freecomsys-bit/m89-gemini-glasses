@@ -8,12 +8,14 @@ import android.util.Log
 import com.fersaiyan.cyanbridge.agent.DirectGeminiPrefs
 import com.fersaiyan.cyanbridge.agent.ProSubscriptionAiPrefs
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -50,6 +52,12 @@ class GeminiLiveClient(
         fun liveTools(): List<String> = emptyList()
         /** A Gemini function call; answer it with [sendToolResponse]. Called on a socket thread. */
         fun onToolCall(id: String, name: String, args: JSONObject) = Unit
+        /**
+         * The session could not be started at all (rejected setup, stalled handshake, HTTP refusal).
+         * [report] carries the close code, the server's own error JSON and the setup that was sent,
+         * so the failure can be spoken and shown instead of ending as a silent stop.
+         */
+        fun onSessionFailure(report: GeminiLiveFailureReport) = Unit
     }
 
     private val appContext = context.applicationContext
@@ -58,7 +66,9 @@ class GeminiLiveClient(
         // Live video binds the process to the glasses' Wi-Fi Direct network (no internet): the
         // websocket, token and relay reports must still use the phone's internet network.
         .socketFactory(com.fersaiyan.cyanbridge.network.InternetRoute.socketFactory(context))
-        .dns(com.fersaiyan.cyanbridge.network.InternetRoute.dns(context))
+        // Bounded: OkHttp has no timeout around a DNS lookup and the Live socket reads with
+        // readTimeout(0), so a resolver that never answers used to hang the handshake for ever.
+        .dns(BoundedDns(com.fersaiyan.cyanbridge.network.InternetRoute.dns(context)))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
@@ -99,8 +109,28 @@ class GeminiLiveClient(
     private var meteredSessionLimitJob: Job? = null
     private var visionReportJob: Job? = null
     private var visualHoldTimeoutJob: Job? = null
+    /** Fails a start that makes no progress (handshake or setup), so it cannot hang forever. */
+    private var startWatchdogJob: Job? = null
     /** Tools requested for the current session; the client-built setup declares the same ones. */
     @Volatile private var sessionTools: List<String> = emptyList()
+
+    // Why a start failed, kept for the failure report and the settings probe.
+    @Volatile private var setupProfile = GeminiLiveProtocol.SetupProfile.FULL
+    @Volatile private var setupFallbackTried = false
+    @Volatile private var routeFallbackTried = false
+    @Volatile private var preSetupFailures = 0
+    @Volatile private var connectStage = "start"
+    @Volatile private var lastSetupJson = ""
+    @Volatile private var lastSetupError = ""
+    /** The socket client whose traffic must not follow the glasses' Wi-Fi Direct binding. */
+    private val internetHttp = http
+    /** The retry client on the plain process route, used once when the first handshake stalls. */
+    private val systemHttp: OkHttpClient by lazy {
+        http.newBuilder()
+            .socketFactory(SocketFactory.getDefault())
+            .dns(Dns.SYSTEM)
+            .build()
+    }
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -128,6 +158,14 @@ class GeminiLiveClient(
         session.resetForStart()
         clearDelayedAudio()
         speechDetector.reset()
+        // A new user-started session: every fallback (setup profile, network route) is available again.
+        setupProfile = GeminiLiveProtocol.SetupProfile.FULL
+        setupFallbackTried = false
+        routeFallbackTried = false
+        preSetupFailures = 0
+        lastSetupError = ""
+        lastSetupJson = ""
+        connectStage = "token"
         // Store for setup to match token's bidiGenerateContentSetup
         val direct = DirectGeminiPrefs.isConfigured(appContext)
         session.language = if (direct) DirectGeminiPrefs.languageCode(appContext) else language.ifBlank { "en" }
@@ -146,6 +184,7 @@ class GeminiLiveClient(
                     session.tokenConfig = it
                     session.visionReportConfig = it
                     Log.i(TAG, "Live token ok model=${it.model} reservation=${it.reservationId} url=${it.websocketUrl.take(80)} expires=${it.expiresAtMs} auth=${it.authorizationHeader?.take(20)} apiKey=${if (it.apiKey.isNullOrBlank()) "none" else "present"}")
+                    connectStage = "handshake"
                     connectOrReconnect()
                 }
                 .onFailure {
@@ -170,6 +209,8 @@ class GeminiLiveClient(
         session.setupComplete.set(false)
         session.modelSpeaking.set(false)
         clearDelayedAudio()
+        startWatchdogJob?.cancel()
+        startWatchdogJob = null
         reconnectJob?.cancel()
         reconnectJob = null
         sessionResumptionJob?.cancel()
@@ -379,6 +420,7 @@ class GeminiLiveClient(
         session.setupComplete.set(false)
         clearDelayedAudio()
         socket?.cancel()
+        connectStage = STAGE_HANDSHAKE
         setState(
             if (session.reconnectAttempt == 0) GeminiLiveState.CONNECTING else GeminiLiveState.RECONNECTING,
             "Connecting to Google",
@@ -398,7 +440,96 @@ class GeminiLiveClient(
             Log.i(TAG, "Blocked racing duplicate Free/Economy WebSocket attempt")
             return
         }
-        socket = http.newWebSocket(request, SocketListener(config))
+        // The glasses' Wi-Fi Direct link binds the whole process to a network without internet,
+        // so the first attempt is opened on the internet network (InternetRoute). A stalled
+        // attempt is retried once on the plain process route before giving up (see onStartStalled).
+        val client = if (routeFallbackTried) systemHttp else internetHttp
+        val webSocket = runCatching { client.newWebSocket(request, SocketListener(config)) }
+            .getOrElse { error ->
+                Log.e(TAG, "Live WebSocket could not be created", error)
+                failStart(
+                    GeminiLiveFailureReports.handshakeFailed(
+                        model = config.model,
+                        httpCode = null,
+                        httpBody = null,
+                        message = error.message ?: error::class.java.simpleName,
+                        setupJson = lastSetupJson.takeIf { it.isNotBlank() },
+                    ),
+                )
+                return
+            }
+        socket = webSocket
+        armStartWatchdog(config, webSocket, STAGE_HANDSHAKE)
+    }
+
+    /**
+     * Fails a start that makes no progress, so a stuck handshake or a silent server cannot leave the
+     * notification on "Connecting to Google" forever. Stages: handshake (socket not open) and setup
+     * (open, setup sent, no setupComplete).
+     */
+    private fun armStartWatchdog(config: LiveTokenConfig, webSocket: WebSocket, stage: String) {
+        startWatchdogJob?.cancel()
+        val timeoutMs = if (stage == STAGE_HANDSHAKE) HANDSHAKE_TIMEOUT_MS else SETUP_TIMEOUT_MS
+        startWatchdogJob = scope.launch {
+            delay(timeoutMs)
+            if (socket === webSocket && session.active.get() && !session.setupComplete.get()) {
+                onStartStalled(config, webSocket, stage, timeoutMs)
+            }
+        }
+    }
+
+    private fun onStartStalled(config: LiveTokenConfig, webSocket: WebSocket, stage: String, timeoutMs: Long) {
+        Log.w(TAG, "Live start stalled stage=$stage after ${timeoutMs} ms model=${config.model} setup=${lastSetupJson.length} chars")
+        runCatching { webSocket.cancel() }
+        if (socket === webSocket) socket = null
+        session.setupComplete.set(false)
+        when {
+            // Nothing opened: the route may be the problem (a bound glasses network with no internet).
+            stage == STAGE_HANDSHAKE && !routeFallbackTried -> {
+                routeFallbackTried = true
+                Log.i(TAG, "Retrying the Live handshake on the process default route")
+                connectOrReconnect()
+            }
+            // The socket opened but the server did not accept the setup: try the minimal setup once.
+            setupProfile == GeminiLiveProtocol.SetupProfile.FULL && !setupFallbackTried -> {
+                retryWithMinimalSetup("setup timeout after ${timeoutMs} ms")
+            }
+            else -> failStart(
+                GeminiLiveFailureReports.setupTimeout(
+                    model = config.model,
+                    profile = setupProfile,
+                    attempts = preSetupFailures + 1,
+                    setupJson = lastSetupJson.takeIf { it.isNotBlank() },
+                    timeoutMs = timeoutMs,
+                    handshakeStage = stage == STAGE_HANDSHAKE,
+                ),
+            )
+        }
+    }
+
+    /** One retry of the same session with only the fields every Live model accepts. */
+    private fun retryWithMinimalSetup(reason: String) {
+        if (!session.active.get()) return
+        setupFallbackTried = true
+        setupProfile = GeminiLiveProtocol.SetupProfile.MINIMAL
+        preSetupFailures++
+        Log.i(TAG, "Retrying the Live setup with the minimal profile: $reason")
+        reconnectJob?.cancel()
+        connectOrReconnect()
+    }
+
+    /** Ends the start with a report the service can show and speak. */
+    private fun failStart(report: GeminiLiveFailureReport) {
+        startWatchdogJob?.cancel()
+        startWatchdogJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        session.setupComplete.set(false)
+        session.active.set(false)
+        GeminiLiveFailureReports.last = report
+        Log.w(TAG, "Live start failed: ${report.headline}")
+        listener.onSessionFailure(report)
+        setState(GeminiLiveState.ERROR, report.headline)
     }
 
     private inner class SocketListener(private val config: LiveTokenConfig) : WebSocketListener() {
@@ -409,6 +540,7 @@ class GeminiLiveClient(
             }
             socket = webSocket
             session.reconnectAttempt = 0
+            connectStage = STAGE_SETUP
             sendSetup(webSocket, config)
             if (!GeminiLiveSessionPolicy.requiresExplicitRestart(config.freeTier, config.economy)) scheduleSessionResumption(webSocket)
             setState(GeminiLiveState.CONNECTING, "Connected; waiting for Gemini setup")
@@ -432,6 +564,8 @@ class GeminiLiveClient(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             val wasSetupComplete = session.setupComplete.get()
             val listeningDurationMs = session.listeningDurationMs(System.currentTimeMillis())
+            // A close of a socket that was already replaced by a retry must not decide the session.
+            val isCurrentSocket = socket === webSocket
             Log.w(TAG, "Gemini Live socket closed code=$code reason=$reason active=${session.active.get()} setupComplete=$wasSetupComplete")
             com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticEvents.warn(
                 com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticSubsystem.LIVE, "socket closed",
@@ -443,7 +577,14 @@ class GeminiLiveClient(
                 Log.w(TAG, "Live server refused a photo+question turn; using frame + wait + text from now on")
             }
             if (socket === webSocket) socket = null
+            // A socket that was already replaced by a retry must not decide the session, or the
+            // reconnect it schedules would cancel the retry that is already running.
+            if (!isCurrentSocket && socket != null) {
+                Log.i(TAG, "Ignoring the close of a replaced Live socket code=$code")
+                return
+            }
             session.setupComplete.set(false)
+            if (isCurrentSocket && !wasSetupComplete && onStartFailure(config, code, reason, httpCode = null, httpBody = null)) return
             if (failedBeforeSetup(config, wasSetupComplete, "Gemini Live connection failed ($code). Please try again.")) return
             if (session.active.get() && GeminiLiveSessionPolicy.requiresExplicitRestart(config.freeTier, config.economy)) {
                 Log.i(TAG, "Metered Live socket closed; a new connection requires a user action")
@@ -458,6 +599,11 @@ class GeminiLiveClient(
             val listeningDurationMs = session.listeningDurationMs(System.currentTimeMillis())
             val currentSocket = socket === webSocket || socket == null
             if (socket === webSocket) socket = null
+            // A socket that was already replaced by a retry must not decide the session.
+            if (!currentSocket && socket != null) {
+                Log.i(TAG, "Ignoring the failure of a replaced Live socket err=${t.message}")
+                return
+            }
             session.setupComplete.set(false)
             Log.w(TAG, "Gemini Live socket failed code=${response?.code} msg=${response?.message} err=${t.message}", t)
             com.fersaiyan.cyanbridge.shared.diagnostics.DiagnosticEvents.warn(
@@ -465,6 +611,7 @@ class GeminiLiveClient(
                 mapOf("http" to (response?.code?.toString() ?: "none"), "setup_complete" to wasSetupComplete.toString()), t,
             )
             if (currentSocket) imageTurns.onSocketClosed(null, t.message)
+            // An HTTP status instead of an upgrade (400/401/403/404…) names the cause exactly.
             val responseBody = if (GeminiLiveSocketFailurePolicy.shouldReadBody(response?.code)) {
                 try { response?.body?.string().orEmpty() } catch (_: Exception) { "" }
             } else ""
@@ -489,6 +636,10 @@ class GeminiLiveClient(
                 }
                 GeminiLiveSocketFailurePolicy.Outcome.Retryable -> Unit
             }
+            if (currentSocket && !wasSetupComplete && onStartFailure(
+                    config, closeCode = null, closeReason = t.message, httpCode = response?.code, httpBody = responseBody,
+                )
+            ) return
             if (failedBeforeSetup(config, wasSetupComplete, "Gemini Live connection failed. Please try again.")) return
             if (session.active.get() && GeminiLiveSessionPolicy.requiresExplicitRestart(config.freeTier, config.economy)) {
                 Log.i(TAG, "Metered Live socket failed; not automatically starting another session")
@@ -498,6 +649,100 @@ class GeminiLiveClient(
             }
             reconnectAfterDrop(config, wasSetupComplete, listeningDurationMs, t.message.orEmpty())
         }
+    }
+
+    /**
+     * Decides what an ended start does before `setupComplete`: retry the minimal setup once for a
+     * rejected setup, retry once on the other network route for a handshake that never opened, and
+     * otherwise end the start with a report after [MAX_PRE_SETUP_ATTEMPTS] failures. Returns true
+     * when the start was handled here (retried or failed) and the generic reconnect must not run.
+     */
+    private fun onStartFailure(
+        config: LiveTokenConfig,
+        closeCode: Int?,
+        closeReason: String?,
+        httpCode: Int?,
+        httpBody: String?,
+    ): Boolean {
+        if (!session.active.get()) return false
+        // 1) An HTTP refusal names the cause (key, model, quota): no retry can fix it.
+        if (httpCode != null && httpCode in 400..599) {
+            failStart(
+                GeminiLiveFailureReports.handshakeFailed(
+                    model = config.model,
+                    httpCode = httpCode,
+                    httpBody = httpBody,
+                    message = closeReason,
+                    setupJson = lastSetupJson.takeIf { it.isNotBlank() },
+                ),
+            )
+            return true
+        }
+        // 2) Google rejected the setup itself (1007 invalid JSON, 1008 unsupported message, or an
+        //    error frame): retry once with only the fields every Live model accepts.
+        if (isSetupRejection(closeCode, closeReason)) {
+            handleSetupRejection(config, closeCode, closeReason)
+            return true
+        }
+        // 3) A socket that never opened may be stuck on the bound glasses network.
+        if (connectStage == STAGE_HANDSHAKE && !routeFallbackTried) {
+            routeFallbackTried = true
+            preSetupFailures++
+            Log.i(TAG, "Live handshake failed before opening; retrying on the process default route")
+            reconnectJob?.cancel()
+            connectOrReconnect()
+            return true
+        }
+        // 4) Anything else: retry with backoff as before, but a start that keeps failing ends with a
+        //    report instead of reconnecting forever.
+        preSetupFailures++
+        if (preSetupFailures >= MAX_PRE_SETUP_ATTEMPTS) {
+            failStart(
+                GeminiLiveFailureReports.handshakeFailed(
+                    model = config.model,
+                    httpCode = null,
+                    httpBody = null,
+                    message = closeReason,
+                    setupJson = lastSetupJson.takeIf { it.isNotBlank() },
+                ),
+            )
+            return true
+        }
+        return false
+    }
+
+    private fun isSetupRejection(code: Int?, reason: String?): Boolean {
+        val text = reason.orEmpty()
+        return code == 1007 || code == 1008 || code == 1003 ||
+            text.contains("Invalid JSON payload", ignoreCase = true) ||
+            text.contains("Cannot find field", ignoreCase = true) ||
+            text.contains("invalid argument", ignoreCase = true) ||
+            text.contains("Invalid message", ignoreCase = true) ||
+            lastSetupError.isNotBlank()
+    }
+
+    private fun handleSetupRejection(config: LiveTokenConfig, closeCode: Int?, closeReason: String?) {
+        Log.w(
+            TAG,
+            "Live setup rejected code=$closeCode reason=${closeReason.orEmpty().take(200)} error=${lastSetupError.take(400)}",
+        )
+        if (setupProfile == GeminiLiveProtocol.SetupProfile.FULL && !setupFallbackTried) {
+            retryWithMinimalSetup("setup rejected (${closeCode ?: "error frame"})")
+            return
+        }
+        failStart(
+            GeminiLiveFailureReports.setupRejected(
+                model = config.model,
+                profile = setupProfile,
+                attempts = preSetupFailures + 1,
+                closeCode = closeCode,
+                closeReason = closeReason,
+                serverError = lastSetupError.takeIf { it.isNotBlank() },
+                httpCode = null,
+                httpBody = null,
+                setupJson = lastSetupJson.takeIf { it.isNotBlank() },
+            ),
+        )
     }
 
     /** A private reservation that never reached setupComplete is released and not retried. */
@@ -521,6 +766,11 @@ class GeminiLiveClient(
 
     private fun reconnectAfterDrop(config: LiveTokenConfig, wasSetupComplete: Boolean, listeningDurationMs: Long, reason: String) {
         if (!session.active.get()) return
+        // A retry started by the start watchdog or a route fallback already owns the next socket.
+        if (socket != null) {
+            Log.i(TAG, "Not scheduling a reconnect: a Live socket is already open")
+            return
+        }
         val announcement = GeminiLiveReconnectAnnouncementPolicy.resolve(
             proxySession = config.reservationId == "free-proxy",
             freeTier = config.freeTier,
@@ -547,14 +797,28 @@ class GeminiLiveClient(
             language = session.language,
             imagePrompt = session.imagePrompt,
             systemPrompt = session.systemPrompt,
+            profile = setupProfile,
             storedSystemPrompt = { ProSubscriptionAiPrefs.getSystemPrompt(appContext) },
             tools = sessionTools,
         )
         // Do not log the user-provided system instruction or session-resumption handle.
-        Log.i(TAG, "Sending Live setup model=${config.model} serverProvided=${setup.serverProvided} resuming=${!session.sessionResumptionHandle.isNullOrBlank()}")
-        check(webSocket.send(setup.json)) {
-            "Live setup could not be sent"
+        Log.i(TAG, "Sending Live setup model=${config.model} serverProvided=${setup.serverProvided} profile=$setupProfile resuming=${!session.sessionResumptionHandle.isNullOrBlank()}")
+        lastSetupJson = setup.json.take(GeminiLiveFailureReport.MAX_DETAIL_CHARS)
+        // A setup that cannot be sent ends the start with a report; it used to throw on the socket
+        // thread and take the process down with it.
+        if (!webSocket.send(setup.json)) {
+            failStart(
+                GeminiLiveFailureReports.handshakeFailed(
+                    model = config.model,
+                    httpCode = null,
+                    httpBody = null,
+                    message = "setup could not be sent",
+                    setupJson = lastSetupJson,
+                ),
+            )
+            return
         }
+        armStartWatchdog(config, webSocket, STAGE_SETUP)
     }
 
     private fun handleServerMessage(raw: String) {
@@ -567,6 +831,13 @@ class GeminiLiveClient(
         for (event in events) {
             when (event) {
                 is GeminiLiveServerEvent.Error -> {
+                    if (!session.setupComplete.get()) {
+                        // The server rejected the setup before the session ever ran: keep its own
+                        // words and let the start fallback decide (minimal setup, then a report).
+                        lastSetupError = event.raw.ifBlank { event.message }
+                        session.tokenConfig?.let { handleSetupRejection(it, closeCode = null, closeReason = event.message) }
+                        return
+                    }
                     if (!event.quotaExhausted) listener.onAnnouncement(GeminiLiveAnnouncement.GENERIC_FAILURE)
                     stop()
                     val detail = if (event.quotaExhausted)
@@ -610,6 +881,9 @@ class GeminiLiveClient(
     }
 
     private fun onSetupComplete() {
+        startWatchdogJob?.cancel()
+        startWatchdogJob = null
+        connectStage = STAGE_LIVE
         session.socketListeningStartedAtMs = System.currentTimeMillis()
         session.tokenConfig?.takeIf { it.freeTier || it.economy }?.let { config ->
             // The proxy/economy route can debit a daily allowance. Do not silently renew.
@@ -816,6 +1090,21 @@ class GeminiLiveClient(
     private companion object {
         const val TAG = "GeminiLiveClient"
         const val SESSION_RESUMPTION_RECONNECT_MS = 9 * 60 * 1000L
+
+        /** Where a start currently is, for the watchdog and the failure report. */
+        const val STAGE_HANDSHAKE = "handshake"
+        const val STAGE_SETUP = "setup"
+        const val STAGE_LIVE = "live"
+
+        /** A WebSocket that has not opened in this long is stuck (bound network, dead route). */
+        const val HANDSHAKE_TIMEOUT_MS = 20_000L
+
+        /** A socket that opened but never answered the setup is not going to answer. */
+        const val SETUP_TIMEOUT_MS = 25_000L
+
+        /** Consecutive failures before the session ever ran: end the start with a report. */
+        const val MAX_PRE_SETUP_ATTEMPTS = 3
+
         const val MAX_VISUAL_INPUTS_PER_SESSION = 540 // At most 1 FPS over the 9-minute resumption window.
         /** The Free/Economy proxy closes the session after its tenth image. */
         const val FREE_VISUAL_INPUTS_PER_SESSION = 10

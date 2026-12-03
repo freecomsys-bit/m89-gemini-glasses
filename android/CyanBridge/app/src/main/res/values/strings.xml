@@ -99,4 +99,8 @@
     <string name="voice_profile_delete_title">Delete voice profile?</string>
     <string name="voice_profile_delete_body">This removes your recorded phrases and voice templates from this phone.</string>
     <string name="voice_profile_delete_confirm">Delete</string>
+    <string name="gemini_live_failure_title">Gemini Live 오류</string>
+    <string name="gemini_live_failure_copy">복사</string>
+    <string name="gemini_live_failure_copied">오류 내용을 복사했습니다.</string>
+    <string name="gemini_live_failure_close">닫기</string>
 </resources>

@@ -14,6 +14,7 @@ enum class GeminiLiveAnnouncement {
     PRIVATE_SESSION_BUSY,
     PRIVATE_RATE_LIMITED,
     GENERIC_FAILURE,
+    SETUP_FAILED,
 }
 
 object GeminiLiveAnnouncementMessages {
@@ -35,6 +36,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.PRIVATE_SESSION_BUSY to "Another Live session is still active. End it before starting Private Live.",
             GeminiLiveAnnouncement.PRIVATE_RATE_LIMITED to "Too many Live session starts. Wait a few minutes before trying Private Live again.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "Gemini Live session failed. Please try again.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Gemini Live could not start. The error details are on the screen and in the notification.",
         ),
         "pt" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "Sua sessão gratuita do Live terminou. Iniciando uma nova sessão gratuita do Gemini Live.",
@@ -48,6 +50,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.PRIVATE_SESSION_BUSY to "Outra sessão Live ainda está ativa. Encerre-a antes de iniciar o Live Privado.",
             GeminiLiveAnnouncement.PRIVATE_RATE_LIMITED to "Muitas tentativas de iniciar o Live. Aguarde alguns minutos antes de tentar o Live Privado novamente.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "A sessão do Gemini Live falhou. Tente novamente.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Não foi possível iniciar o Gemini Live. Os detalhes do erro estão na tela e na notificação.",
         ),
         "es" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "Tu sesión gratuita de Live terminó. Iniciando una nueva sesión gratuita de Gemini Live.",
@@ -59,6 +62,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "Has usado tus 25 minutos gratuitos de Live de hoy. Vuelve mañana o usa la cuota Pro para continuar.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live está ocupado. Inténtalo de nuevo en un momento.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "La sesión de Gemini Live falló. Inténtalo de nuevo.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "No se pudo iniciar Gemini Live. Los detalles del error están en la pantalla y en la notificación.",
         ),
         "de" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "Deine kostenlose Live-Sitzung ist beendet. Eine neue kostenlose Gemini-Live-Sitzung wird gestartet.",
@@ -70,6 +74,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "Du hast heute deine 25 kostenlosen Live-Minuten verwendet. Komm morgen wieder oder nutze dein Pro-Kontingent.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live ist beschäftigt. Bitte versuche es gleich erneut.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "Die Gemini-Live-Sitzung ist fehlgeschlagen. Bitte versuche es erneut.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Gemini Live konnte nicht gestartet werden. Die Fehlerdetails stehen auf dem Bildschirm und in der Benachrichtigung.",
         ),
         "fr" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "Votre session Live gratuite est terminée. Démarrage d'une nouvelle session Gemini Live gratuite.",
@@ -81,6 +86,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "Vous avez utilisé vos 25 minutes Live gratuites aujourd'hui. Revenez demain ou utilisez votre quota Pro.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live est occupé. Veuillez réessayer dans un instant.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "La session Gemini Live a échoué. Veuillez réessayer.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Gemini Live n'a pas pu démarrer. Les détails de l'erreur sont à l'écran et dans la notification.",
         ),
         "it" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "La sessione Live gratuita è terminata. Avvio di una nuova sessione Gemini Live gratuita.",
@@ -92,6 +98,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "Hai utilizzato i 25 minuti Live gratuiti di oggi. Torna domani o usa la quota Pro per continuare.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live è occupato. Riprova tra un momento.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "La sessione Gemini Live non è riuscita. Riprova.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Impossibile avviare Gemini Live. I dettagli dell'errore sono sullo schermo e nella notifica.",
         ),
         "zh" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "您的免费 Live 会话已结束。正在启动新的免费 Gemini Live 会话。",
@@ -103,6 +110,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "您今天的 25 分钟免费 Live 时间已用完。请明天再来，或使用 Pro 配额继续。",
             GeminiLiveAnnouncement.FREE_BUSY to "Live 当前繁忙。请稍后重试。",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "Gemini Live 会话失败。请重试。",
+            GeminiLiveAnnouncement.SETUP_FAILED to "无法启动 Gemini Live。错误详情在屏幕和通知中。",
         ),
         "ko" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "무료 Live 세션이 종료되었습니다. 새로운 무료 Gemini Live 세션을 시작합니다.",
@@ -114,6 +122,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "오늘 제공되는 무료 Live 25분을 모두 사용했습니다. 내일 다시 이용하거나 Pro 할당량을 사용하세요.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live가 사용 중입니다. 잠시 후 다시 시도하세요.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "Gemini Live 세션에 실패했습니다. 다시 시도하세요.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Gemini Live 연결에 실패했습니다. 화면과 알림에 나온 오류 내용을 확인해 주세요.",
         ),
         "ru" to mapOf(
             GeminiLiveAnnouncement.FREE_SESSION_RESTARTING to "Бесплатный сеанс Live завершён. Запускается новый бесплатный сеанс Gemini Live.",
@@ -125,6 +134,7 @@ object GeminiLiveAnnouncementMessages {
             GeminiLiveAnnouncement.FREE_DAILY_LIMIT_REACHED to "Сегодня вы использовали все 25 бесплатных минут Live. Возвращайтесь завтра или используйте квоту Pro.",
             GeminiLiveAnnouncement.FREE_BUSY to "Live сейчас занят. Повторите попытку через некоторое время.",
             GeminiLiveAnnouncement.GENERIC_FAILURE to "Сеанс Gemini Live завершился с ошибкой. Повторите попытку.",
+            GeminiLiveAnnouncement.SETUP_FAILED to "Не удалось запустить Gemini Live. Подробности ошибки на экране и в уведомлении.",
         ),
     )
 }

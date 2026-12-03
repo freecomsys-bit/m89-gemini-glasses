@@ -6,6 +6,7 @@ import com.fersaiyan.cyanbridge.agent.ProSubscriptionAiPrefs
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveAnnouncement
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveAudioIo
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveClient
+import com.fersaiyan.cyanbridge.ai.live.GeminiLiveFailureReport
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveSessionState
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveState
 import com.fersaiyan.cyanbridge.ai.live.LiveTokenConfig
@@ -60,12 +61,12 @@ class GeminiLiveClientCharacterizationTest {
         assertEquals(
             listOf(
                 """{"setup":{"model":"models\/test-live","generationConfig":{"responseModalities":["AUDIO"]},""" +
+                    """"systemInstruction":{"parts":[{"text":"$instruction"}]},""" +
                     """"realtimeInputConfig":{"automaticActivityDetection":{"disabled":false,"startOfSpeechSensitivity":"START_SENSITIVITY_HIGH",""" +
                     """"endOfSpeechSensitivity":"END_SENSITIVITY_LOW","prefixPaddingMs":40,"silenceDurationMs":500},""" +
-                    """"activityHandling":"START_OF_ACTIVITY_INTERRUPTS","turnCoverage":"TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"},""" +
+                    """"activityHandling":"START_OF_ACTIVITY_INTERRUPTS","turnCoverage":"TURN_INCLUDES_ALL_INPUT"},""" +
                     """"inputAudioTranscription":{},"outputAudioTranscription":{},"sessionResumption":{},""" +
-                    """"contextWindowCompression":{"triggerTokens":25000,"slidingWindow":{"targetTokens":8000}},""" +
-                    """"systemInstruction":{"parts":[{"text":"$instruction"}]}}}""",
+                    """"contextWindowCompression":{"triggerTokens":25000,"slidingWindow":{"targetTokens":8000}}}}""",
             ),
             socket.sent,
         )
@@ -128,17 +129,22 @@ class GeminiLiveClientCharacterizationTest {
         val setup = JSONObject(socket.sent.single()).getJSONObject("setup")
         assertEquals(
             listOf(
-                "model", "generationConfig", "realtimeInputConfig", "inputAudioTranscription",
-                "outputAudioTranscription", "sessionResumption", "contextWindowCompression", "systemInstruction",
+                "model", "generationConfig", "systemInstruction", "realtimeInputConfig", "inputAudioTranscription",
+                "outputAudioTranscription", "sessionResumption", "contextWindowCompression",
             ),
             setup.keys().asSequence().toList(),
         )
     }
 
-    @Test(expected = IllegalStateException::class)
-    fun `setup send failure is surfaced`() {
+    @Test
+    fun `setup send failure ends the start with a report instead of throwing`() {
+        LiveInternals.setPrompts(client, language = "en", imagePrompt = "x", systemPrompt = "S")
         socket.accept = false
+
         LiveInternals.sendSetup(client, socket, config())
+
+        assertTrue("failure is reported: ${listener.events}", listener.events.any { it.startsWith("failure:") })
+        assertTrue("the session ends in ERROR: ${listener.events}", listener.events.any { it.startsWith("state:ERROR:") })
     }
 
     // endregion
@@ -447,6 +453,7 @@ class GeminiLiveClientCharacterizationTest {
         override fun onModelOutputStarted() { events += "modelOutputStarted" }
         override fun onModelTurnComplete() { events += "modelTurnComplete" }
         override fun onAnnouncement(kind: GeminiLiveAnnouncement) { events += "announcement:$kind" }
+        override fun onSessionFailure(report: GeminiLiveFailureReport) { events += "failure:${report.headline}" }
     }
 
     private class RecordingWebSocket : WebSocket {

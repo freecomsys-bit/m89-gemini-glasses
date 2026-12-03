@@ -164,16 +164,62 @@ class GeminiLiveProtocolTest {
 
     @Test
     fun `error object short-circuits everything else`() {
+        val error = GeminiLiveProtocol.parseServerMessage("""{"setupComplete":{},"error":{"code":1}}""")
+            ?.single() as GeminiLiveServerEvent.Error
+        assertEquals(false, error.quotaExhausted)
+        // The server's own words are kept for the failure report.
+        assertTrue(error.raw.contains("\"code\":1"))
         assertEquals(
-            listOf(GeminiLiveServerEvent.Error(quotaExhausted = false)),
-            GeminiLiveProtocol.parseServerMessage("""{"setupComplete":{},"error":{"code":1}}"""),
-        )
-        assertEquals(
-            listOf(GeminiLiveServerEvent.Error(quotaExhausted = true)),
-            GeminiLiveProtocol.parseServerMessage("""{"error":{"message":"live_quota_exhausted"}}"""),
+            true,
+            (GeminiLiveProtocol.parseServerMessage("""{"error":{"message":"live_quota_exhausted"}}""")!!.single()
+                as GeminiLiveServerEvent.Error).quotaExhausted,
         )
         // A non-object error is not an error frame.
         assertEquals(listOf("SetupComplete"), GeminiLiveProtocol.parseServerMessage("""{"error":"x","setupComplete":true}""")!!.map(::describe))
+    }
+
+    @Test
+    fun `setup puts the voice in generationConfig where the API has it`() {
+        val setup = JSONObject(
+            GeminiLiveProtocol.buildSetup(config(languageCode = "ko-KR", voiceName = "Kore"), null, "ko", "", "s") { "" }.json,
+        ).getJSONObject("setup")
+
+        // A top-level speechConfig is an unknown field and makes the server reject the whole setup (1007).
+        assertTrue(!setup.has("speechConfig"))
+        val generation = setup.getJSONObject("generationConfig")
+        assertEquals("AUDIO", generation.getJSONArray("responseModalities").getString(0))
+        val speech = generation.getJSONObject("speechConfig")
+        assertEquals("ko-KR", speech.getString("languageCode"))
+        assertEquals("Kore", speech.getJSONObject("voiceConfig").getJSONObject("prebuiltVoiceConfig").getString("voiceName"))
+    }
+
+    @Test
+    fun `setup uses a turnCoverage value the current API accepts`() {
+        val setup = JSONObject(GeminiLiveProtocol.buildSetup(config(), null, "en", "", "s") { "" }.json)
+            .getJSONObject("setup")
+
+        assertEquals(
+            "TURN_INCLUDES_ALL_INPUT",
+            setup.getJSONObject("realtimeInputConfig").getString("turnCoverage"),
+        )
+        assertEquals(
+            "START_OF_ACTIVITY_INTERRUPTS",
+            setup.getJSONObject("realtimeInputConfig").getString("activityHandling"),
+        )
+    }
+
+    @Test
+    fun `minimal setup carries only the fields every Live model accepts`() {
+        val setup = JSONObject(
+            GeminiLiveProtocol.buildSetup(
+                config(languageCode = "ko-KR"), null, "ko", "", "s",
+                tools = listOf(GeminiLiveTools.END_SESSION),
+                profile = GeminiLiveProtocol.SetupProfile.MINIMAL,
+            ) { "" }.json,
+        ).getJSONObject("setup")
+
+        assertEquals(setOf("model", "generationConfig", "systemInstruction"), setup.keys().asSequence().toSet())
+        assertEquals("ko-KR", setup.getJSONObject("generationConfig").getJSONObject("speechConfig").getString("languageCode"))
     }
 
     @Test
@@ -227,6 +273,8 @@ class GeminiLiveProtocolTest {
         apiKey: String? = null,
         freeTier: Boolean = false,
         economy: Boolean = false,
+        languageCode: String? = null,
+        voiceName: String? = null,
     ) = LiveTokenConfig(
         token = token,
         model = "models/test-live",
@@ -238,6 +286,8 @@ class GeminiLiveProtocolTest {
         setupJson = setupJson,
         economy = economy,
         freeTier = freeTier,
+        languageCode = languageCode,
+        voiceName = voiceName,
     )
 
     @Test

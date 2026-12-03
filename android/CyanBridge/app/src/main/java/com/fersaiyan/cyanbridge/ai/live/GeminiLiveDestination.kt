@@ -202,6 +202,13 @@ private class AndroidGeminiLiveSession(
     override fun onModelTurnComplete() = onMain { viewModel.onModelTurnComplete() }
     override fun onSetupComplete() = viewModel.onSetupComplete()
 
+    /** A start that Google refused: show the same evidence screen the background service shows. */
+    override fun onSessionFailure(report: GeminiLiveFailureReport) = onMain {
+        GeminiLiveFailureReports.last = report
+        viewModel.onStateChanged(GeminiLiveState.ERROR, report.headline)
+        GeminiLiveFailureActivity.show(context, report)
+    }
+
     override fun onUserSpeechActivity(active: Boolean) {
         visionController.onSpeechActivity(active)
         if (active) onMain { viewModel.onActivity() }

@@ -8,8 +8,16 @@ import org.json.JSONObject
 
 /** One reaction-worthy item of a Gemini Live server message, in the order it must be handled. */
 internal sealed interface GeminiLiveServerEvent {
-    /** A top-level `error`; when present it is the only event of the message. */
-    data class Error(val quotaExhausted: Boolean) : GeminiLiveServerEvent
+    /**
+     * A top-level `error`; when present it is the only event of the message. [message] and [raw] keep
+     * what the server said (`raw` is the error object itself) so a rejected setup can be shown and
+     * copied instead of failing silently.
+     */
+    data class Error(
+        val quotaExhausted: Boolean,
+        val message: String = "",
+        val raw: String = "",
+    ) : GeminiLiveServerEvent
 
     object SetupComplete : GeminiLiveServerEvent
 
@@ -57,6 +65,17 @@ internal object GeminiLiveProtocol {
     data class Setup(val json: String, val serverProvided: Boolean)
 
     /**
+     * How much of the documented setup a key-only session sends.
+     *
+     * [FULL] is what a direct session wants: VAD tuning, context compression, resumption and
+     * transcriptions. [MINIMAL] carries only the fields every Live model accepts (model, audio
+     * modality + voice, system instruction), and is used to retry once when the server rejects
+     * [FULL] — a preview model that does not support one of the optional blocks answers the whole
+     * setup with "Invalid JSON payload" and closes the socket before `setupComplete`.
+     */
+    enum class SetupProfile { FULL, MINIMAL }
+
+    /**
      * Builds the `setup` frame. If the token was minted with an exact bidiGenerateContentSetup
      * (Pro Live), it is echoed with the token model and current resumption handle; otherwise the
      * client setup mirrors the server's buildLiveSystemInstruction.
@@ -68,6 +87,7 @@ internal object GeminiLiveProtocol {
         imagePrompt: String,
         systemPrompt: String,
         tools: List<String> = emptyList(),
+        profile: SetupProfile = SetupProfile.FULL,
         storedSystemPrompt: () -> String,
     ): Setup {
         // If the token was minted with an exact bidiGenerateContentSetup (Pro Live), echo it exactly
@@ -96,10 +116,14 @@ internal object GeminiLiveProtocol {
                 .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
                 .put("prefixPaddingMs", 40)
                 .put("silenceDurationMs", 500)
+            // turnCoverage: the documented enums are TURN_INCLUDES_ALL_INPUT (default, audio and
+            // the latest video frame in the turn) and TURN_INCLUDES_ONLY_ACTIVITY. The older
+            // TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO is not accepted by the current API and made
+            // the server reject the whole setup.
             val realtimeInputConfig = JSONObject()
                 .put("automaticActivityDetection", automaticActivityDetection)
                 .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
-                .put("turnCoverage", "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO")
+                .put("turnCoverage", "TURN_INCLUDES_ALL_INPUT")
             // Build systemInstruction to match token's bidiGenerateContentSetup (see lib/gemini-live.ts buildLiveSystemInstruction)
             // The token's setup is built server-side with the same language/imagePrompt/systemPrompt, and the Live setup we send
             // must include the same systemInstruction + contextWindowCompression to avoid hanging in CONNECTING
@@ -123,17 +147,25 @@ internal object GeminiLiveProtocol {
             val contextWindowCompression = JSONObject()
                 .put("triggerTokens", 25000)
                 .put("slidingWindow", JSONObject().put("targetTokens", 8000))
+            // speechConfig is a field of generationConfig in BidiGenerateContentSetup, not of the
+            // setup itself: a top-level "speechConfig" is an unknown field and the server answers
+            // 1007 "Invalid JSON payload received" instead of accepting the session.
+            val generationConfig = JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
+            speechConfig(config)?.let { generationConfig.put("speechConfig", it) }
             JSONObject()
                 .put("model", config.model)
-                .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
-                .put("realtimeInputConfig", realtimeInputConfig)
-                .put("inputAudioTranscription", JSONObject())
-                .put("outputAudioTranscription", JSONObject())
-                .put("sessionResumption", resumption)
-                .put("contextWindowCompression", contextWindowCompression)
+                .put("generationConfig", generationConfig)
                 .put("systemInstruction", systemInstruction)
-                .apply { speechConfig(config)?.let { put("speechConfig", it) } }
-                .apply { GeminiLiveTools.declarations(tools)?.let { put("tools", it) } }
+                .apply {
+                    if (profile == SetupProfile.FULL) {
+                        put("realtimeInputConfig", realtimeInputConfig)
+                        put("inputAudioTranscription", JSONObject())
+                        put("outputAudioTranscription", JSONObject())
+                        put("sessionResumption", resumption)
+                        put("contextWindowCompression", contextWindowCompression)
+                        GeminiLiveTools.declarations(tools)?.let { put("tools", it) }
+                    }
+                }
         }
         return Setup(
             json = JSONObject().put("setup", setup).toString(),
@@ -260,7 +292,14 @@ internal object GeminiLiveProtocol {
     fun parseServerMessage(raw: String): List<GeminiLiveServerEvent>? {
         val message = runCatching { JSONObject(raw) }.getOrElse { return null }
         message.optJSONObject("error")?.let { error ->
-            return listOf(GeminiLiveServerEvent.Error(quotaExhausted = error.optString("message") == "live_quota_exhausted"))
+            val errorMessage = error.optString("message")
+            return listOf(
+                GeminiLiveServerEvent.Error(
+                    quotaExhausted = errorMessage == "live_quota_exhausted",
+                    message = errorMessage,
+                    raw = error.toString(),
+                ),
+            )
         }
         message.optJSONObject("cyanbridgeProxy")?.let { proxy ->
             return listOf(

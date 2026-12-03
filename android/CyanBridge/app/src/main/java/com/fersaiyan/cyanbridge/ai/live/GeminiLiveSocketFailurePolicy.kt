@@ -20,8 +20,11 @@ internal object GeminiLiveSocketFailurePolicy {
         object Retryable : Outcome
     }
 
-    /** Only 429 bodies are read, mirroring what the socket listener consumes. */
-    fun shouldReadBody(httpCode: Int?): Boolean = httpCode == 429
+    /**
+     * A refused upgrade carries its reason in the body. Any HTTP error status is read now, not only
+     * 429: a 400/403/404 names the key or model problem that a silent close hid.
+     */
+    fun shouldReadBody(httpCode: Int?): Boolean = httpCode != null && httpCode in 400..599
 
     fun classify(
         config: LiveTokenConfig,
