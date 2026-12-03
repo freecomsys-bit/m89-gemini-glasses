@@ -45,6 +45,24 @@ enum class EyevueGattState {
     ERROR,
 }
 
+/** One characteristic of the link, with what its notification channel did during the capture. */
+private class GattChannelRecord(
+    val uuid: UUID,
+    val properties: Int,
+) {
+    var notifyCount = 0
+    var byteCount = 0
+    var firstHex: String? = null
+    var lastHex: String? = null
+
+    /** Notifications counted inside the window opened by the last shutter command. */
+    var afterShutterCount = 0
+    var firstAfterShutterHex: String? = null
+
+    /** Diagnostic CCCD subscription result: "ok", "fail(…)". */
+    var subscription = "vendor"
+}
+
 /** Native GATT transport for the Eyevue AA12/AA13/AA14 service. */
 class EyevueGattClient(
     private val context: Context,
@@ -65,6 +83,17 @@ class EyevueGattClient(
         /** The vendor subscribes AA15 half a second after AA14, not back to back. */
         private const val NOTIFY_SUBSCRIBE_GAP_MS = 500L
         private val ENABLE_NOTIFICATION_VALUE = byteArrayOf(0x01, 0x00)
+        private val ENABLE_INDICATION_VALUE = byteArrayOf(0x02, 0x00)
+        /** Notifications this soon after a shutter are attributed to that command. */
+        private const val SHUTTER_WINDOW_MS = 6_000L
+        /** How many recent AA14 command ids the diagnostics keep. */
+        private const val AA14_COMMAND_HISTORY = 8
+        /** A diagnostic CCCD write on an unknown channel gives up after this. */
+        private const val EXTRA_CHANNEL_TIMEOUT_MS = 3_000L
+        /** Bytes of a notification quoted in the diagnostics line. */
+        private const val HEX_PREVIEW_BYTES = 16
+        /** Bluetooth base UUID tail: a 16-bit UUID shows as its four hex digits. */
+        private const val BASE_UUID_SUFFIX = "-0000-1000-8000-00805f9b34fb"
     }
 
     private val operationMutex = Mutex()
@@ -94,27 +123,153 @@ class EyevueGattClient(
         private set
     @Volatile internal var photoPacketListener: ((ByteArray) -> Unit)? = null
 
-    // AA15 (photo channel) counters for the "Eyevue did not return a photo" diagnostics.
+    // ── Photo-channel diagnosis (2.5.3-m89g-diag) ──
+    // The vendor app assumes AA12/AA13/AA14/AA15; this build records what the M89-S link really
+    // offers and which of its channels answers a shutter, so one test shows the real photo path.
+
+    /** AA15 packets received for the current capture (drives the shutter retry ladder). */
     @Volatile var photoPacketCount: Int = 0
         private set
-    @Volatile private var photoNotifyCount: Int = 0
-    @Volatile private var photoNotifyBytes: Int = 0
-    @Volatile private var photoLastCommand: Int = -1
-    @Volatile private var photoFirstNotifyHex: String? = null
+
+    /** Every characteristic of the link, keyed by UUID string, in discovery order. */
+    private val channelLock = Any()
+    private val channels = LinkedHashMap<String, GattChannelRecord>()
+    private val serviceChannels = LinkedHashMap<String, MutableList<String>>()
+    private val aa14Commands = ArrayDeque<Int>()
+
+    /** Compact service/characteristic dump, e.g. `AA12[AA13W,AA14N,AA15N] AE00[AE01w,AE02N]`. */
+    @Volatile private var channelInventory: String = ""
+    @Volatile private var lastLinkError: String? = null
+    @Volatile private var shutterAt = 0L
+    @Volatile private var shutterLabel = ""
+    @Volatile private var lastNotifyChannel: String? = null
 
     internal fun resetPhotoStream() {
         photoAssembler.reset()
         photoPacketCount = 0
-        photoNotifyCount = 0
-        photoNotifyBytes = 0
-        photoLastCommand = -1
-        photoFirstNotifyHex = null
+        synchronized(channelLock) {
+            channels.values.forEach { channel ->
+                channel.notifyCount = 0
+                channel.byteCount = 0
+                channel.firstHex = null
+                channel.lastHex = null
+                channel.afterShutterCount = 0
+                channel.firstAfterShutterHex = null
+            }
+            aa14Commands.clear()
+            shutterAt = 0L
+            shutterLabel = ""
+            lastNotifyChannel = null
+        }
     }
 
-    /** One-line state of the AA15 channel, appended to capture failures. */
-    fun photoDiagnostics(): String =
-        "AA15 notifies=$photoNotifyCount bytes=$photoNotifyBytes lastCmd=$photoLastCommand " +
-            "first=${photoFirstNotifyHex ?: "none"}"
+    /**
+     * Opens the shutter window: notifications for the next [SHUTTER_WINDOW_MS] are counted per
+     * characteristic, which answers "did the glasses send the photo on AA15 or somewhere else".
+     */
+    fun markShutterSent(label: String) {
+        synchronized(channelLock) {
+            shutterAt = SystemClock.elapsedRealtime()
+            shutterLabel = label
+            channels.values.forEach { channel ->
+                channel.afterShutterCount = 0
+                channel.firstAfterShutterHex = null
+            }
+        }
+        Log.i(TAG, "Eyevue shutter sent ($label); watching every notify channel for ${SHUTTER_WINDOW_MS}ms")
+    }
+
+    /** Compact GATT inventory of this link (empty before service discovery). */
+    fun gattInventory(): String = channelInventory
+
+    /**
+     * Multi-clause state of the photo path, appended to capture failures and shown in its dialog:
+     * AA15 counters, the AA14 commands seen, every channel that notified, which channels answered
+     * the shutter, the GATT inventory and the last link error. Kept to one line so a Toast can show
+     * it; the full UUID list is in logcat under tag EyevueGatt.
+     */
+    fun photoDiagnostics(): String = synchronized(channelLock) {
+        val aa15 = channels[PHOTO_NOTIFY_UUID.toString()]
+        val aa14 = channels[COMMAND_NOTIFY_UUID.toString()]
+        val notify = channels.values
+            .filter { it.notifyCount > 0 }
+            .joinToString(",") { "${label(it.uuid)}x${it.notifyCount}" }
+            .ifEmpty { "none" }
+        val afterShutter = channels.values
+            .filter { it.afterShutterCount > 0 }
+            .joinToString(",") { "${label(it.uuid)}x${it.afterShutterCount}" }
+            .ifEmpty { "none" }
+        val commands = aa14Commands.joinToString(",") { "%02X".format(it) }.ifEmpty { "none" }
+        buildString {
+            append("photo=").append(label(PHOTO_NOTIFY_UUID))
+            append(" n=").append(aa15?.notifyCount ?: 0)
+            append(" b=").append(aa15?.byteCount ?: 0)
+            append(" first=").append(aa15?.firstHex ?: "none")
+            append(" cmds=").append(label(COMMAND_NOTIFY_UUID)).append('[').append(commands).append(']')
+            append(" n=").append(aa14?.notifyCount ?: 0)
+            append(" notify=").append(notify)
+            append(" afterShutter[").append(shutterLabel.ifEmpty { "none" }).append("]=").append(afterShutter)
+            append(" last=").append(lastNotifyChannel ?: "none")
+            append(" gatt=").append(channelInventory.ifEmpty { "not-discovered" })
+            append(" err=").append(lastLinkError ?: "none")
+        }
+    }
+
+    /** Records one notification against its characteristic and, in the shutter window, per command. */
+    private fun recordNotification(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+        val now = SystemClock.elapsedRealtime()
+        val key = characteristic.uuid.toString()
+        val hex = previewHex(value)
+        var inShutterWindow = false
+        var firstInWindow = false
+        var logOutsideWindow = false
+        synchronized(channelLock) {
+            val record = channels[key]
+                ?: GattChannelRecord(characteristic.uuid, characteristic.properties)
+                    .also { channels[key] = it }
+            record.notifyCount++
+            record.byteCount += value.size
+            if (record.firstHex == null) record.firstHex = hex
+            record.lastHex = hex
+            inShutterWindow = shutterAt != 0L && now - shutterAt <= SHUTTER_WINDOW_MS
+            if (inShutterWindow) {
+                record.afterShutterCount++
+                if (record.firstAfterShutterHex == null) {
+                    record.firstAfterShutterHex = hex
+                    firstInWindow = true
+                }
+            } else if (record.notifyCount <= 3) {
+                // A channel we do not otherwise understand: show its first few packets only.
+                logOutsideWindow = true
+            }
+            lastNotifyChannel = "${label(characteristic.uuid)}(${value.size}B)"
+        }
+        if (firstInWindow) {
+            Log.i(TAG, "Eyevue shutter-window first notify ${label(characteristic.uuid)} len=${value.size} hex=$hex")
+        } else if (logOutsideWindow) {
+            Log.i(TAG, "Eyevue notify on ${label(characteristic.uuid)} len=${value.size} hex=$hex")
+        }
+    }
+
+    private fun recordAa14Command(commandId: Int) {
+        synchronized(channelLock) {
+            aa14Commands.addLast(commandId)
+            while (aa14Commands.size > AA14_COMMAND_HISTORY) aa14Commands.removeFirst()
+        }
+    }
+
+    private fun previewHex(value: ByteArray): String =
+        value.take(HEX_PREVIEW_BYTES).joinToString("") { "%02X".format(it) }
+
+    /** AA14 for the Bluetooth base UUIDs, otherwise the first four bytes of the UUID. */
+    private fun label(uuid: UUID): String {
+        val text = uuid.toString().lowercase()
+        return if (text.length == 36 && text.startsWith("0000") && text.endsWith(BASE_UUID_SUFFIX)) {
+            text.substring(4, 8).uppercase()
+        } else {
+            text.substring(0, 8).uppercase()
+        }
+    }
 
     @Volatile
     private var gatt: BluetoothGatt? = null
@@ -274,19 +429,11 @@ class EyevueGattClient(
             value: ByteArray,
         ) {
             val voice = voiceListener
-            if (voice == null && rcspListener == null) {
-                if (characteristic.uuid == PHOTO_NOTIFY_UUID) {
-                    // Photo chunks are large; log their header only, not the whole payload.
-                    val command = value.getOrNull(4)?.let { "%02X".format(it) } ?: "-"
-                    Log.d(TAG, "Eyevue AA15 notify len=${value.size} cmd=$command")
-                } else {
-                    val hex = value.joinToString("") { "%02X".format(it) }
-                    Log.d(TAG, "Eyevue notify uuid=${characteristic.uuid} len=${value.size} hex=$hex")
-                }
-            }
+            recordNotification(characteristic, value)
             when (characteristic.uuid) {
                 COMMAND_NOTIFY_UUID -> {
                     decoder.append(value).forEach { frame ->
+                        recordAa14Command(frame.commandId)
                         if (voice != null && frame.commandId == EyevueProtocol.CMD_RECEIVE_VOICE_DATA) {
                             voice(frame.payload)
                         } else {
@@ -297,20 +444,13 @@ class EyevueGattClient(
                 RCSP_NOTIFY_UUID -> rcspListener?.invoke(value)
                 PHOTO_NOTIFY_UUID -> {
                     photoPacketCount++
-                    photoNotifyCount++
-                    photoNotifyBytes += value.size
-                    if (value.size > 4) photoLastCommand = value[4].toInt() and 0xFF
-                    if (photoFirstNotifyHex == null) {
-                        photoFirstNotifyHex = value.take(16).joinToString("") { "%02X".format(it) }
-                        Log.i(TAG, "Eyevue AA15 first notify len=${value.size} head=$photoFirstNotifyHex")
-                    }
                     photoPacketListener?.invoke(value)
                     photoAssembler.append(value)?.let { image ->
                         photoListener?.invoke(image)
                         _photos.tryEmit(image)
                     }
                 }
-                else -> Log.w(TAG, "Eyevue notify on unexpected characteristic ${characteristic.uuid}")
+                else -> Unit // recordNotification logged the channel and the bytes.
             }
         }
     }
@@ -392,6 +532,9 @@ class EyevueGattClient(
                     // The vendor enables the photo channel in a separate step, 500 ms later.
                     delay(NOTIFY_SUBSCRIBE_GAP_MS)
                     enableNotifications(connectedGatt, photoNotify, "AA15")
+                    // Diagnostic build: subscribe every other notifiable channel as well, so the
+                    // shutter's answer can be seen on whichever characteristic really carries it.
+                    enableDiagnosticChannels(connectedGatt)
                     commandWrite.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 }
                 _state.value = EyevueGattState.CONNECTED
@@ -400,10 +543,12 @@ class EyevueGattClient(
         } catch (timeout: TimeoutCancellationException) {
             closeGatt()
             _state.value = EyevueGattState.ERROR
+            lastLinkError = "connect: timed out (${timeout.message})"
             Result.failure(IOException("Eyevue GATT operation timed out", timeout))
         } catch (error: Throwable) {
             closeGatt()
             _state.value = EyevueGattState.ERROR
+            lastLinkError = "connect: ${error.message}"
             Result.failure(error)
         }
     }
@@ -411,12 +556,14 @@ class EyevueGattClient(
     @SuppressLint("MissingPermission")
     suspend fun write(packet: ByteArray): Result<Unit> {
         if (!hasConnectPermission()) {
+            lastLinkError = "write: BLUETOOTH_CONNECT permission missing"
             return Result.failure(SecurityException("BLUETOOTH_CONNECT permission is required"))
         }
         if (_state.value != EyevueGattState.CONNECTED) {
+            lastLinkError = "write: GATT not connected"
             return Result.failure(IOException("Eyevue GATT is not connected"))
         }
-        return operationMutex.withLock {
+        val outcome = operationMutex.withLock {
             val characteristic = writeCharacteristic
                 ?: return@withLock Result.failure(IOException("Eyevue AA13 characteristic is unavailable"))
             val sinceLast = SystemClock.elapsedRealtime() - lastCommandWriteAt
@@ -426,6 +573,8 @@ class EyevueGattClient(
             writeLocked(characteristic, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
                 .also { lastCommandWriteAt = SystemClock.elapsedRealtime() }
         }
+        outcome.exceptionOrNull()?.let { lastLinkError = "write: ${it.message}" }
+        return outcome
     }
 
     /** True when the glasses expose the JieLi RCSP service (AE00). */
@@ -556,15 +705,112 @@ class EyevueGattClient(
         rcspWriteCharacteristic = rcsp?.getCharacteristic(RCSP_WRITE_UUID)
         rcspNotifyCharacteristic = rcsp?.getCharacteristic(RCSP_NOTIFY_UUID)
         val service = currentGatt.getService(SERVICE_UUID)
-            ?: run {
-                writeCharacteristic = null
-                notifyCharacteristic = null
-                photoNotifyCharacteristic = null
-                return
+        if (service == null) {
+            writeCharacteristic = null
+            notifyCharacteristic = null
+            photoNotifyCharacteristic = null
+        } else {
+            writeCharacteristic = service.getCharacteristic(COMMAND_WRITE_UUID)
+            notifyCharacteristic = service.getCharacteristic(COMMAND_NOTIFY_UUID)
+            photoNotifyCharacteristic = service.getCharacteristic(PHOTO_NOTIFY_UUID)
+        }
+        recordGattInventory(currentGatt)
+    }
+
+    /**
+     * Records every service/characteristic the glasses expose - the ground truth for the photo
+     * path, because the AA12/AA14/AA15 layout is what the vendor app assumes rather than what every
+     * M89-S firmware offers. The compact line goes into the failure text, the full list to logcat.
+     */
+    private fun recordGattInventory(currentGatt: BluetoothGatt) {
+        val full = StringBuilder()
+        synchronized(channelLock) {
+            channels.clear()
+            serviceChannels.clear()
+            currentGatt.services.forEach { service ->
+                val serviceLabel = label(service.uuid)
+                val members = mutableListOf<String>()
+                service.characteristics.forEach { characteristic ->
+                    channels[characteristic.uuid.toString()] =
+                        GattChannelRecord(characteristic.uuid, characteristic.properties)
+                    members += label(characteristic.uuid) + propertyLetters(characteristic.properties)
+                    full.append("\n  service ").append(service.uuid).append(" (").append(serviceLabel).append(')').append(" | characteristic ").append(characteristic.uuid)
+                        .append(" (").append(label(characteristic.uuid)).append(") props=")
+                        .append(propertyNames(characteristic.properties))
+                }
+                serviceChannels[serviceLabel] = members
             }
-        writeCharacteristic = service.getCharacteristic(COMMAND_WRITE_UUID)
-        notifyCharacteristic = service.getCharacteristic(COMMAND_NOTIFY_UUID)
-        photoNotifyCharacteristic = service.getCharacteristic(PHOTO_NOTIFY_UUID)
+            channelInventory = serviceChannels.entries.joinToString(" ") { (name, members) ->
+                "$name[${members.joinToString(",")}]"
+            }
+        }
+        Log.i(TAG, "Eyevue GATT inventory services=${currentGatt.services.size} $channelInventory$full")
+    }
+
+    private fun propertyLetters(properties: Int): String = buildString {
+        if (properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) append('r')
+        if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) append('w')
+        if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) append('W')
+        if (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) append('N')
+        if (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) append('I')
+    }
+
+    private fun propertyNames(properties: Int): String {
+        val names = mutableListOf<String>()
+        if (properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) names += "READ"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0) names += "WRITE_NO_RESPONSE"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_WRITE != 0) names += "WRITE"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0) names += "NOTIFY"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0) names += "INDICATE"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_SIGNED_WRITE != 0) names += "SIGNED_WRITE"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_BROADCAST != 0) names += "BROADCAST"
+        if (properties and BluetoothGattCharacteristic.PROPERTY_EXTENDED_PROPS != 0) names += "EXTENDED"
+        return names.ifEmpty { mutableListOf("NONE") }.joinToString("|")
+    }
+
+    /**
+     * Subscribes every notifiable characteristic that AA12/AA15 and the RCSP channel do not already
+     * cover. Best effort: a refused CCCD is recorded, never fatal. AE02 stays with [enableRcsp], which
+     * runs the JieLi authentication handshake. This is what reveals the M89-S photo channel when it is
+     * not AA15.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun enableDiagnosticChannels(currentGatt: BluetoothGatt) {
+        val candidates = currentGatt.services.flatMap { it.characteristics }.filter { characteristic ->
+            val notifiable = characteristic.properties and
+                (BluetoothGattCharacteristic.PROPERTY_NOTIFY or BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+            notifiable && characteristic.uuid != COMMAND_NOTIFY_UUID &&
+                characteristic.uuid != PHOTO_NOTIFY_UUID && characteristic.uuid != RCSP_NOTIFY_UUID
+        }
+        if (candidates.isEmpty()) {
+            Log.i(TAG, "Eyevue diagnostic channels: no other notifiable characteristic on this link")
+            return
+        }
+        candidates.forEach { characteristic ->
+            val channelLabel = label(characteristic.uuid)
+            val descriptor = characteristic.getDescriptor(CCCD_UUID)
+            val result = if (descriptor == null) {
+                Result.failure(IOException("no CCCD"))
+            } else {
+                runCatching {
+                    val indication = characteristic.properties and
+                        BluetoothGattCharacteristic.PROPERTY_NOTIFY == 0
+                    enableNotifications(
+                        currentGatt,
+                        characteristic,
+                        channelLabel,
+                        if (indication) ENABLE_INDICATION_VALUE else ENABLE_NOTIFICATION_VALUE,
+                        // A stranger channel that never answers must not hold up the connection.
+                        timeoutMs = EXTRA_CHANNEL_TIMEOUT_MS,
+                    )
+                }
+            }
+            val outcome = result.fold(onSuccess = { "ok" }, onFailure = { "fail(${it.message})" })
+            synchronized(channelLock) {
+                channels[characteristic.uuid.toString()]?.subscription = outcome
+            }
+            Log.i(TAG, "Eyevue diagnostic channel $channelLabel (${characteristic.uuid}) subscribe=$outcome")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -572,10 +818,12 @@ class EyevueGattClient(
         currentGatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
         label: String,
+        enableValue: ByteArray = ENABLE_NOTIFICATION_VALUE,
+        timeoutMs: Long = OPERATION_TIMEOUT_MS,
     ) {
         val cccd = characteristic.getDescriptor(CCCD_UUID)
             ?: throw IOException("Eyevue $label CCCD was not found")
-        withTimeout(OPERATION_TIMEOUT_MS) {
+        withTimeout(timeoutMs) {
             suspendCancellableCoroutine<Unit> { continuation ->
                 descriptorContinuation = continuation
                 continuation.invokeOnCancellation {
@@ -583,7 +831,7 @@ class EyevueGattClient(
                     closeGatt()
                 }
                 currentGatt.setCharacteristicNotification(characteristic, true)
-                cccd.value = ENABLE_NOTIFICATION_VALUE
+                cccd.value = enableValue
                 if (!currentGatt.writeDescriptor(cccd)) {
                     descriptorContinuation = null
                     continuation.resumeWithException(IOException("Eyevue $label descriptor write returned false"))

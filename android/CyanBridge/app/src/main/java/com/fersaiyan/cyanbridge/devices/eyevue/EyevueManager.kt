@@ -15,6 +15,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import com.fersaiyan.cyanbridge.ai.live.GeminiLiveForegroundService
 import com.fersaiyan.cyanbridge.ai.live.GeminiLiveImageButtonRouter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -111,7 +112,13 @@ class EyevueManager private constructor(context: Context) {
         resetStream = client::resetPhotoStream,
         normalizeImage = GlassesPhotoValidation::toJpegOrNull,
         chunkGapMs = AI_PHOTO_CHUNK_GAP_MS,
-        diagnostics = client::photoDiagnostics,
+        diagnostics = {
+            buildString {
+                append(client.photoDiagnostics())
+                append(" live=")
+                append(if (GeminiLiveForegroundService.sessionRunning) "on" else "off")
+            }
+        },
         manualScope = scope,
     )
 
@@ -233,6 +240,12 @@ class EyevueManager private constructor(context: Context) {
         "take photo",
     )
 
+    /** The photo path's state (AA15 counters, AA14 commands, every notify channel, GATT inventory). */
+    fun photoDiagnostics(): String = client.photoDiagnostics()
+
+    /** The glasses' real GATT inventory, for the failure dialog and logcat. */
+    fun gattInventory(): String = client.gattInventory()
+
     suspend fun capturePhotoForAi(timeoutMs: Long = AI_PHOTO_TOTAL_TIMEOUT_MS): ByteArray =
         try {
             photoCapture.capture(timeoutMs)
@@ -262,12 +275,14 @@ class EyevueManager private constructor(context: Context) {
         if (!sendNow(EyevueProtocol.buildAiPhotoPacket(), "take AI photo")) {
             throw IOException("Could not request the Eyevue photo")
         }
+        client.markShutterSent("0x22 0x31")
         repeat(AI_PHOTO_RETRIES) { index ->
             if (awaitPhotoPackets(AI_PHOTO_RETRY_WAIT_MS)) return
             Log.w(TAG, "Eyevue AA15 stayed silent after the AI shutter (${index + 1}); resending it")
             if (!sendNow(EyevueProtocol.buildAiPhotoPacket(), "retry AI photo")) {
                 throw IOException("Could not request the Eyevue photo")
             }
+            client.markShutterSent("0x22 0x31 retry ${index + 1}")
         }
     }
 

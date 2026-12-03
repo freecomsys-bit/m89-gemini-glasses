@@ -1,11 +1,16 @@
 package com.fersaiyan.cyanbridge.ai.questions
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.util.Log
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import com.fersaiyan.cyanbridge.R
 import com.fersaiyan.cyanbridge.ai.image.ImageQuestionSource
 import com.fersaiyan.cyanbridge.ai.image.ImageThumbnailQuality
+import com.fersaiyan.cyanbridge.ai.live.GeminiLiveForegroundService
 import com.fersaiyan.cyanbridge.devices.eyevue.EyevueManager
 import com.fersaiyan.cyanbridge.devices.mentra.MentraLiveManager
 import com.fersaiyan.cyanbridge.devices.mentra.MentraPhotoCapture
@@ -88,6 +93,8 @@ private fun QuestionPhotoSource.captureNative(
     imageSource: ImageQuestionSource,
     failureMessage: (Exception) -> String,
     takePhoto: suspend () -> ByteArray,
+    /** Also offers the failure detail in a dialog (the toast is one line even when it is long). */
+    failureDialog: ((Exception, String) -> Unit)? = null,
 ) {
     if (!busy.compareAndSet(false, true)) {
         Log.i("AIHijack", "[$sourceTag] $family AI photo capture already in progress")
@@ -113,10 +120,13 @@ private fun QuestionPhotoSource.captureNative(
             }
         } catch (error: Exception) {
             Log.e("AIHijack", "[$sourceTag] $family AI photo failed", error)
+            val message = failureMessage(error)
             withContext(Dispatchers.Main) {
                 requests.clearPendingQuestion(sourceTag)
                 requests.finishForegroundWork()
-                Toast.makeText(context, failureMessage(error), Toast.LENGTH_LONG).show()
+                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                runCatching { failureDialog?.invoke(error, message) }
+                    .onFailure { Log.w("AIHijack", "[$sourceTag] $family failure dialog unavailable", it) }
             }
         } finally {
             busy.set(false)
@@ -136,17 +146,92 @@ internal class EyevueQuestionPhoto(private val manager: () -> EyevueManager) : Q
             Toast.makeText(requests.context, "Connect Eyevue glasses first.", Toast.LENGTH_SHORT).show()
             return
         }
+        if (GeminiLiveForegroundService.sessionRunning) {
+            // Live holds the glasses mic/session and has its own glasses-photo receiver, so a photo
+            // test started inside it competes for the same AA15 stream. End Live for this capture.
+            Log.i("AIHijack", "[$sourceTag] Gemini Live is running; ending it before the Eyevue photo test")
+            Toast.makeText(
+                requests.context,
+                "Gemini Live 연결을 잠시 끄고 이미지 테스트를 시작합니다.",
+                Toast.LENGTH_SHORT,
+            ).show()
+            GeminiLiveForegroundService.stop(requests.context)
+            requests.scope.launch {
+                val deadline = System.currentTimeMillis() + LIVE_STOP_WAIT_MS
+                while (GeminiLiveForegroundService.sessionRunning && System.currentTimeMillis() < deadline) {
+                    delay(100)
+                }
+                if (GeminiLiveForegroundService.sessionRunning) {
+                    Log.w("AIHijack", "[$sourceTag] Gemini Live still running; starting the photo test anyway")
+                }
+                startCapture(requests, sourceTag, offerSpokenQuestion, manager)
+            }
+            return
+        }
+        startCapture(requests, sourceTag, offerSpokenQuestion, manager)
+    }
+
+    private fun startCapture(
+        requests: QuestionPhotoRequests,
+        sourceTag: String,
+        offerSpokenQuestion: Boolean,
+        manager: EyevueManager,
+    ) {
         captureNative(
             busy, requests, sourceTag, offerSpokenQuestion,
             family = "Eyevue",
             foregroundStatus = "Capturing image from Eyevue glasses",
             filePrefix = "Eyevue_AI",
             imageSource = ImageQuestionSource.HIGH_QUALITY,
-            failureMessage = { "Eyevue did not return a photo. Please try again." },
+            // The channel state itself instead of a fixed sentence: AA15 counters, AA14 commands,
+            // every channel that notified, which answered the shutter, the GATT inventory and the
+            // last link error.
+            failureMessage = { error ->
+                val detail = error.message.orEmpty().ifBlank { "Eyevue photo capture failed" }
+                if (detail.contains("[photo=")) detail else "$detail [${manager.photoDiagnostics()}]"
+            },
             // Eyevue's AI-photo path streams over AA15 only for the 0x31 command.
             takePhoto = { manager.capturePhotoForAi() },
+            failureDialog = { _, message ->
+                showEyevuePhotoDiagnostics(requests.context, sourceTag, message, manager)
+            },
         )
     }
+
+    private companion object {
+        /** How long the test waits for a running Live session to end. */
+        const val LIVE_STOP_WAIT_MS = 5_000L
+    }
+}
+
+/**
+ * Keeps a failed Eyevue photo's full detail on screen: the one-line summary plus the complete GATT
+ * inventory, copyable so it can be sent as is. logcat has the same under EyevueGatt.
+ */
+private fun showEyevuePhotoDiagnostics(
+    context: Context,
+    sourceTag: String,
+    message: String,
+    manager: EyevueManager,
+) {
+    val activity = context as? Activity ?: return
+    if (activity.isFinishing) return
+    val body = buildString {
+        append(message)
+        append("\n\nGATT: ")
+        append(manager.gattInventory().ifBlank { "not discovered" })
+        append("\n\nlogcat tags: EyevueGatt / EyevueManager / AIHijack")
+    }
+    AlertDialog.Builder(activity)
+        .setTitle("Eyevue 사진 채널 진단 ($sourceTag)")
+        .setMessage(body)
+        .setPositiveButton("복사") { _, _ ->
+            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(ClipData.newPlainText("Eyevue photo diagnostics", body))
+            Toast.makeText(activity, "진단 내용을 복사했습니다.", Toast.LENGTH_SHORT).show()
+        }
+        .setNegativeButton("닫기", null)
+        .show()
 }
 
 /**
