@@ -1,0 +1,33 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      META_GITHUB_TOKEN: ''
+      GITHUB_TOKEN: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+      - name: Build debug APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/build_apk.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m89-gemini-debug-apk
+          path: android/CyanBridge/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn
+          retention-days: 30
