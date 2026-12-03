@@ -90,6 +90,11 @@ object GeminiLiveProtocol {
                 .put("triggerTokens", 25_000)
                 .put("slidingWindow", JSONObject().put("targetTokens", 8_000))
             setup.put("realtimeInputConfig", realtimeInputConfig)
+            // Live Google Search: the model can answer about today's weather, news, prices and other
+            // current facts instead of only what it was trained on. If a key or model refuses the
+            // tool, the server rejects this FULL setup and the session retries MINIMAL, which
+            // carries no tools.
+            setup.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
             setup.put("inputAudioTranscription", JSONObject())
             setup.put("outputAudioTranscription", JSONObject())
             setup.put("sessionResumption", JSONObject())

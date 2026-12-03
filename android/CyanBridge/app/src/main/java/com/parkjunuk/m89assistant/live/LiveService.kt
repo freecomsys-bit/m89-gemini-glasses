@@ -109,7 +109,12 @@ class LiveService : Service() {
         )
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("M89 비서")
-            .setContentText("Gemini Live로 듣고 있어요")
+            .setContentText(
+                when (com.parkjunuk.m89assistant.prefs.AppPrefs.get(this).aiEngine) {
+                    com.parkjunuk.m89assistant.prefs.AiEngine.OPENAI -> "OpenAI로 듣고 있어요"
+                    com.parkjunuk.m89assistant.prefs.AiEngine.GEMINI -> "Gemini Live로 듣고 있어요"
+                },
+            )
             .setSmallIcon(R.drawable.ic_stat_live)
             .setContentIntent(open)
             .setOngoing(true)

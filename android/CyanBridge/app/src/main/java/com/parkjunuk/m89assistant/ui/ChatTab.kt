@@ -38,7 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.m89assistant.ble.GlassesState
-import com.parkjunuk.m89assistant.live.GeminiLiveSession
+import com.parkjunuk.m89assistant.live.LiveSession
 import com.parkjunuk.m89assistant.live.LiveController
 import com.parkjunuk.m89assistant.prefs.AssistantMode
 import java.io.File
@@ -127,17 +127,17 @@ private fun GlassesBadge(glasses: GlassesState, onConnect: () -> Unit) {
 
 @Composable
 private fun LiveCard(live: LiveController.UiState, onToggle: () -> Unit) {
-    val running = live.live == GeminiLiveSession.State.READY ||
-        live.live == GeminiLiveSession.State.CONNECTING
+    val running = live.live == LiveSession.State.READY ||
+        live.live == LiveSession.State.CONNECTING
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     when (live.live) {
-                        GeminiLiveSession.State.READY -> "🟢 " + live.detail.ifBlank { "듣고 있어요" }
-                        GeminiLiveSession.State.CONNECTING -> "🟡 연결 중…"
-                        GeminiLiveSession.State.ERROR -> "🔴 오류"
-                        GeminiLiveSession.State.IDLE -> "⚪ 대기 중"
+                        LiveSession.State.READY -> "🟢 " + live.detail.ifBlank { "듣고 있어요" }
+                        LiveSession.State.CONNECTING -> "🟡 연결 중…"
+                        LiveSession.State.ERROR -> "🔴 오류"
+                        LiveSession.State.IDLE -> "⚪ 대기 중"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
@@ -160,7 +160,7 @@ private fun LiveCard(live: LiveController.UiState, onToggle: () -> Unit) {
                 )
             }
             Text(
-                "안경 사진과 음성으로 바로 대화합니다. (기본 모델 gemini-4-live)",
+                "안경 사진과 음성으로 바로 대화합니다. 설정에서 고른 AI 엔진(Gemini 또는 OpenAI)으로 연결합니다.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

@@ -25,18 +25,8 @@ import okhttp3.WebSocketListener
 class GeminiLiveSession(
     context: Context,
     private val prefs: AppPrefs,
-    private val listener: Listener,
-) {
-    interface Listener {
-        fun onState(state: State, detail: String)
-        fun onTranscript(input: Boolean, text: String)
-        fun onSpeechStart()
-        fun onError(message: String)
-        fun onSetupComplete()
-    }
-
-    enum class State { IDLE, CONNECTING, READY, ERROR }
-
+    private val listener: LiveSession.Listener,
+) : LiveSession {
     companion object {
         private const val TAG = "GeminiLiveSession"
         private const val SETUP_TIMEOUT_MS = 20_000L
@@ -48,7 +38,7 @@ class GeminiLiveSession(
     private val appContext: Context = context.applicationContext
 
     @Volatile
-    var state: State = State.IDLE
+    override var state: LiveSession.State = LiveSession.State.IDLE
         private set
 
     @Volatile
@@ -76,7 +66,7 @@ class GeminiLiveSession(
     private val model: String get() = "models/" + prefs.model.removePrefix("models/")
     private val systemPrompt: String get() = prefs.systemPrompt()
 
-    fun start() {
+    override fun start() {
         if (active) return
         active = true
         ready = false
@@ -85,7 +75,7 @@ class GeminiLiveSession(
         openSocket()
     }
 
-    fun stop(reason: String? = null) {
+    override fun stop(reason: String?) {
         active = false
         ready = false
         setupWatchdog?.cancel()
@@ -98,7 +88,7 @@ class GeminiLiveSession(
         runCatching { current?.cancel() }
         audio?.release()
         audio = null
-        setState(State.IDLE, reason.orEmpty())
+        setState(LiveSession.State.IDLE, reason.orEmpty())
     }
 
     /**
@@ -107,7 +97,7 @@ class GeminiLiveSession(
      * Google handles video and text as concurrent streams, so the question is paced behind the
      * frame. Starts the session when it is not running yet.
      */
-    fun askAboutPhoto(jpeg: ByteArray, question: String) {
+    override fun askAboutPhoto(jpeg: ByteArray, question: String) {
         val text = question.ifBlank { "지금 이 사진에 대해 알려 줘." }
         if (!active) {
             pendingPhoto = jpeg to text
@@ -130,7 +120,7 @@ class GeminiLiveSession(
     }
 
     /** A completed text turn, used for mode changes and typed questions. */
-    fun sendText(text: String) {
+    override fun sendText(text: String) {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return
         if (!active) {
@@ -145,7 +135,7 @@ class GeminiLiveSession(
         socket?.send(GeminiLiveProtocol.buildClientTextTurn(trimmed))
     }
 
-    fun interruptPlayback() {
+    override fun interruptPlayback() {
         audio?.interrupt()
     }
 
@@ -157,7 +147,7 @@ class GeminiLiveSession(
             fail("Gemini API 키가 없습니다. 설정에서 키를 입력해 주세요.")
             return
         }
-        setState(State.CONNECTING, "Gemini Live 연결 중")
+        setState(LiveSession.State.CONNECTING, "Gemini Live 연결 중")
         // Building the request used to throw here (a `wss://` URL OkHttp rejects) on whatever thread
         // started the session, which took the whole app down. A bad request is a session error now.
         val request: Request = runCatching { GeminiLiveProtocol.buildConnectRequest(key) }
@@ -228,7 +218,17 @@ class GeminiLiveSession(
         }
         for (event in events) {
             when (event) {
-                is LiveServerEvent.Error -> fail(event.message.ifBlank { event.raw.take(300) })
+                is LiveServerEvent.Error -> {
+                    val detail = event.message.ifBlank { event.raw.take(300) }
+                    if (!ready && profile == GeminiLiveProtocol.SetupProfile.FULL) {
+                        // A FULL-only field (Live Search grounding, VAD tuning, compression) was
+                        // refused: the minimal setup carries what every Live model accepts, so the
+                        // session still starts instead of failing on the extra features.
+                        retryWithMinimal("setup 거부: $detail")
+                    } else {
+                        fail(detail)
+                    }
+                }
                 LiveServerEvent.SetupComplete -> onSetupComplete()
                 is LiveServerEvent.SessionResumptionUpdate -> Unit
                 is LiveServerEvent.GoAway -> Log.i(TAG, "Live goAway timeLeft=${event.timeLeft}")
@@ -241,7 +241,7 @@ class GeminiLiveSession(
     }
 
     private fun onSetupComplete() {
-        if (state == State.READY) return
+        if (state == LiveSession.State.READY) return
         ready = true
         setupWatchdog?.cancel()
         setupWatchdog = null
@@ -253,7 +253,7 @@ class GeminiLiveSession(
             onSpeechEnd = { },
             onError = { detail -> listener.onError(detail) },
         ).also { it.startCapture() }
-        setState(State.READY, "듣고 있어요")
+        setState(LiveSession.State.READY, "듣고 있어요")
         listener.onSetupComplete()
         pendingPhoto?.let { (jpeg, text) ->
             pendingPhoto = null
@@ -312,7 +312,7 @@ class GeminiLiveSession(
         audio = null
         if (reconnects < MAX_RECONNECTS) {
             reconnects++
-            setState(State.CONNECTING, "다시 연결 중")
+            setState(LiveSession.State.CONNECTING, "다시 연결 중")
             scope.launch {
                 delay(800)
                 if (active) openSocket()
@@ -332,11 +332,11 @@ class GeminiLiveSession(
         runCatching { current?.cancel() }
         audio?.release()
         audio = null
-        setState(State.ERROR, message)
+        setState(LiveSession.State.ERROR, message)
         listener.onError(message)
     }
 
-    private fun setState(next: State, detail: String) {
+    private fun setState(next: LiveSession.State, detail: String) {
         state = next
         listener.onState(next, detail)
     }

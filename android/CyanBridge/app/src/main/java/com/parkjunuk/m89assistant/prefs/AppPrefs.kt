@@ -68,6 +68,10 @@ class AppPrefs private constructor(context: Context) {
         const val DEFAULT_MODEL = "gemini-4-live"
         const val DEFAULT_VOICE = "Kore"
         const val DEFAULT_LANGUAGE = "ko-KR"
+        const val DEFAULT_OPENAI_LIVE_MODEL = "gpt-realtime"
+        const val DEFAULT_OPENAI_VISION_MODEL = "gpt-4o"
+        const val DEFAULT_OPENAI_VOICE = "alloy"
+        const val DEFAULT_OPENAI_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
 
         val MODELS = listOf(
             "gemini-4-live",
@@ -75,6 +79,11 @@ class AppPrefs private constructor(context: Context) {
             "gemini-3.1-flash-live-preview",
         )
         val VOICES = listOf("Kore", "Puck", "Charon", "Sulafat", "Fenrir", "Aoede", "Leda", "Orus")
+        /** OpenAI realtime models: GA `gpt-realtime` first, the beta preview as the fallback. */
+        val OPENAI_LIVE_MODELS = listOf("gpt-realtime", "gpt-4o-realtime-preview")
+        /** OpenAI models for photo analysis and text translation. */
+        val OPENAI_VISION_MODELS = listOf("gpt-4o", "gpt-4.1", "gpt-4o-mini")
+        val OPENAI_VOICES = listOf("alloy", "ash", "coral", "sage", "verse", "shimmer")
         val LANGUAGES = listOf(
             "ko-KR" to "한국어",
             "ja-JP" to "日本語",
@@ -122,6 +131,48 @@ class AppPrefs private constructor(context: Context) {
 
     fun hasKey(): Boolean = apiKey.isNotBlank()
 
+    /** Which provider the realtime session, the precise photo analysis and the interpreter use. */
+    var aiEngine: AiEngine
+        get() = runCatching { AiEngine.valueOf(str("ai_engine") ?: "") }.getOrDefault(AiEngine.GEMINI)
+        set(value) = write { putString("ai_engine", value.name) }
+
+    /** The personal OpenAI key, encrypted with the same Android Keystore key as the Gemini key. */
+    var openAiApiKey: String
+        get() = runCatching { str("openai_key_enc")?.let(SecretStore::decrypt) }.getOrNull().orEmpty()
+        set(value) = write {
+            val trimmed = value.trim()
+            if (trimmed.isBlank()) {
+                remove("openai_key_enc")
+            } else {
+                SecretStore.encrypt(trimmed)?.let { putString("openai_key_enc", it) }
+            }
+        }
+
+    fun hasOpenAiKey(): Boolean = openAiApiKey.isNotBlank()
+
+    var openAiLiveModel: String
+        get() = str("openai_live_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_LIVE_MODEL
+        set(value) = write { putString("openai_live_model", value.trim().ifBlank { DEFAULT_OPENAI_LIVE_MODEL }) }
+
+    var openAiVisionModel: String
+        get() = str("openai_vision_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_VISION_MODEL
+        set(value) = write { putString("openai_vision_model", value.trim().ifBlank { DEFAULT_OPENAI_VISION_MODEL }) }
+
+    var openAiVoice: String
+        get() = str("openai_voice")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_VOICE
+        set(value) = write { putString("openai_voice", value.trim().ifBlank { DEFAULT_OPENAI_VOICE }) }
+
+    var openAiTranscribeModel: String
+        get() = str("openai_transcribe_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_TRANSCRIBE_MODEL
+        set(value) = write {
+            putString("openai_transcribe_model", value.trim().ifBlank { DEFAULT_OPENAI_TRANSCRIBE_MODEL })
+        }
+
+    /** The key the selected engine actually needs. */
+    val activeKey: String
+        get() = if (aiEngine == AiEngine.OPENAI) openAiApiKey else apiKey
+
+    fun hasActiveKey(): Boolean = activeKey.isNotBlank()
     var model: String
         get() = str("model")?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
         set(value) = write { putString("model", value.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }) }
@@ -166,6 +217,20 @@ class AppPrefs private constructor(context: Context) {
 
     val systemPromptBase: String get() = customPrompt.ifBlank { AppPrefs.DEFAULT_SYSTEM_PROMPT }
 
+}
+
+/** The AI provider the app talks to. Gemini works on its free tier; OpenAI needs a paid key. */
+enum class AiEngine(val label: String, val shortLabel: String, val detail: String) {
+    GEMINI(
+        "Gemini",
+        "Gemini (무료 가능)",
+        "Google AI Studio 키로 Gemini Live. 무료 등급으로도 실시간 대화·사진·통역을 쓸 수 있습니다.",
+    ),
+    OPENAI(
+        "OpenAI (ChatGPT)",
+        "OpenAI (유료 키)",
+        "OpenAI API 키로 ChatGPT 실시간 대화. 가장 똑똑하지만 키에 소액 충전이 필요합니다.",
+    ),
 }
 
 /** The three one-touch modes on the main screen. */

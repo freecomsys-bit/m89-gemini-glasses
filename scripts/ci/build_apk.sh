@@ -66,9 +66,9 @@ ls -l app/build/outputs/apk/debug/
 if [ -n "${GH_TOKEN:-}" ]; then
   cd "$ROOT"
   apk="$(ls android/CyanBridge/app/build/outputs/apk/debug/*.apk | head -n 1)"
-  cp "$apk" m89-gemini-debug.apk
+  cp "$apk" m89-1.0.3-m89-debug.apk
   gh release delete apk-latest --yes --cleanup-tag || true
-  gh release create apk-latest m89-gemini-debug.apk \
+  gh release create apk-latest m89-1.0.3-m89-debug.apk \
     --title "M89 비서 APK (latest)" \
-    --notes "Debug APK, arm64-v8a, applicationId com.parkjunuk.m89assistant (M89 비서 1.0.2-m89). Built from ${GITHUB_SHA:-local}."
+    --notes "Debug APK, arm64-v8a, applicationId com.parkjunuk.m89assistant (M89 비서 1.0.3-m89, Gemini + OpenAI). Built from ${GITHUB_SHA:-local}."
 fi

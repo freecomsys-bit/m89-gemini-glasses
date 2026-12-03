@@ -21,11 +21,11 @@ import kotlinx.coroutines.launch
  * The Activity, the foreground service and the auto-photo path all go through here, so a session
  * started for "지금 보는 것 물어보기" is the same session the mic button later stops.
  */
-object LiveController : GeminiLiveSession.Listener {
+object LiveController : LiveSession.Listener {
     data class TranscriptLine(val input: Boolean, val text: String, val atMillis: Long)
 
     data class UiState(
-        val live: GeminiLiveSession.State = GeminiLiveSession.State.IDLE,
+        val live: LiveSession.State = LiveSession.State.IDLE,
         val detail: String = "",
         val error: String? = null,
         val transcript: List<TranscriptLine> = emptyList(),
@@ -50,7 +50,7 @@ object LiveController : GeminiLiveSession.Listener {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var appContext: Context? = null
-    private var session: GeminiLiveSession? = null
+    private var session: LiveSession? = null
     private var lastAutoPhotoAt = 0L
 
     fun init(context: Context) {
@@ -72,13 +72,19 @@ object LiveController : GeminiLiveSession.Listener {
         val app = context() ?: return
         val current = session
         if (current != null &&
-            current.state != GeminiLiveSession.State.ERROR &&
-            current.state != GeminiLiveSession.State.IDLE
+            current.state != LiveSession.State.ERROR &&
+            current.state != LiveSession.State.IDLE
         ) {
             return
         }
         current?.stop()
-        val newSession = GeminiLiveSession(app, AppPrefs.get(app), this)
+        val prefs = AppPrefs.get(app)
+        val newSession: LiveSession = when (prefs.aiEngine) {
+            com.parkjunuk.m89assistant.prefs.AiEngine.OPENAI ->
+                OpenAiRealtimeSession(app, prefs, this)
+            com.parkjunuk.m89assistant.prefs.AiEngine.GEMINI ->
+                GeminiLiveSession(app, prefs, this)
+        }
         session = newSession
         newSession.start()
     }
@@ -86,7 +92,7 @@ object LiveController : GeminiLiveSession.Listener {
     fun endSession() {
         session?.stop()
         session = null
-        _state.update { it.copy(live = GeminiLiveSession.State.IDLE, detail = "", speaking = false) }
+        _state.update { it.copy(live = LiveSession.State.IDLE, detail = "", speaking = false) }
     }
 
     fun requestStop() {
@@ -97,7 +103,7 @@ object LiveController : GeminiLiveSession.Listener {
     /** The mic button: start listening, or stop everything. */
     fun toggle() {
         runCatching {
-            if (state.value.live == GeminiLiveSession.State.IDLE || state.value.live == GeminiLiveSession.State.ERROR) {
+            if (state.value.live == LiveSession.State.IDLE || state.value.live == LiveSession.State.ERROR) {
                 context()?.let(LiveService::start)
             } else {
                 requestStop()
@@ -168,7 +174,7 @@ object LiveController : GeminiLiveSession.Listener {
     private fun analyzePhotoInternal() {
         val app = context() ?: return
         if (state.value.capturingPhoto || state.value.analyzing) return
-        if (state.value.live != GeminiLiveSession.State.IDLE) requestStop()
+        if (state.value.live != LiveSession.State.IDLE) requestStop()
         TtsSpeaker.stop()
         _state.update {
             it.copy(
@@ -188,8 +194,8 @@ object LiveController : GeminiLiveSession.Listener {
                     it.copy(capturingPhoto = false, lastPhotoPath = path, lastPhotoAtMillis = System.currentTimeMillis())
                 }
                 val mode = prefs()?.mode ?: AssistantMode.GENERAL
-                val key = prefs()?.apiKey.orEmpty()
-                val result = VisionAnalyzer.analyze(key, jpeg, mode.analysisPrompt())
+                val current = prefs() ?: return@launch
+                val result = VisionAnalyzer.analyze(current, jpeg, mode.analysisPrompt())
                 if (result.ok) {
                     _state.update {
                         it.copy(analyzing = false, analysis = result.text, analysisModel = result.model)
@@ -230,7 +236,7 @@ object LiveController : GeminiLiveSession.Listener {
         runCatching {
             appContext?.let { AppPrefs.get(it).mode = mode }
             _state.update { it.copy(mode = mode) }
-            if (state.value.live == GeminiLiveSession.State.READY) {
+            if (state.value.live == LiveSession.State.READY) {
                 session?.sendText("[모드 변경] ${mode.instruction()}")
             }
         }.onFailure { error ->
@@ -255,7 +261,7 @@ object LiveController : GeminiLiveSession.Listener {
 
     // ── GeminiLiveSession.Listener ───────────────────────────────────────────
 
-    override fun onState(state: GeminiLiveSession.State, detail: String) {
+    override fun onState(state: LiveSession.State, detail: String) {
         _state.update { it.copy(live = state, detail = detail) }
     }
 

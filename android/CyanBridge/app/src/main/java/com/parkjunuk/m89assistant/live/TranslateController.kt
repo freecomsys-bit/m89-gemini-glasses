@@ -121,10 +121,10 @@ object TranslateController {
             return
         }
         val target = _state.value.target
-        val apiKey = AppPrefs.get(app).apiKey
+        val prefs = AppPrefs.get(app)
         scope.launch {
             val result = Translator.translateAudio(
-                apiKey = apiKey,
+                prefs = prefs,
                 wav = wav,
                 target = target,
                 fromKorean = direction == Direction.MINE,
