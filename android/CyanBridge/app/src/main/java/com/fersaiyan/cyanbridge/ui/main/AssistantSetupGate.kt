@@ -1,0 +1,71 @@
+package com.fersaiyan.cyanbridge.ui.main
+
+import com.fersaiyan.cyanbridge.ui.nav.AppRoute
+import android.content.Context
+import androidx.appcompat.app.AppCompatActivity
+import com.fersaiyan.cyanbridge.ai.image.ExternalAssistantAutomationInspector
+import com.fersaiyan.cyanbridge.ai.image.ExternalAssistantAutomationPolicy
+import com.fersaiyan.cyanbridge.ai.router.AssistantSetupDestination
+import com.fersaiyan.cyanbridge.ai.router.AssistantTestKind
+import com.fersaiyan.cyanbridge.ai.router.AssistantTestReadiness
+import com.fersaiyan.cyanbridge.shared.ai.GlassesAssistantRoute
+import com.fersaiyan.cyanbridge.ui.dialog.ExpressiveDialogs
+
+/** Before a voice or image test question, sends the user to any setup the current route needs. */
+internal class AssistantSetupGate(
+    private val activity: AppCompatActivity,
+    private val currentAssistantRoute: () -> GlassesAssistantRoute,
+) {
+    fun showAssistantSetupIfNeeded(kind: AssistantTestKind): Boolean {
+        val issue = AssistantTestReadiness.blockingIssue(activity, currentAssistantRoute(), kind)
+        if (issue != null) {
+            ExpressiveDialogs.alert(
+                activity = activity,
+                title = issue.title,
+                message = issue.message,
+                dismiss = ExpressiveDialogs.Action("Not now"),
+                confirm = ExpressiveDialogs.Action(issue.actionLabel) {
+                    val destination = when (issue.destination) {
+                        AssistantSetupDestination.LOCAL_MODELS -> AppRoute.LOCAL_MODELS
+                        AssistantSetupDestination.PRO_SUBSCRIPTION -> AppRoute.PRO_SUBSCRIPTION
+                    }
+                    activity.startActivity(destination.intent(activity))
+                },
+            )
+            return true
+        }
+        if (currentAssistantRoute() == GlassesAssistantRoute.TASKER_EXTERNAL_UI) {
+            val reason = taskerBlockingReason(activity, kind)
+            if (reason != null) {
+                ExpressiveDialogs.alert(
+                    activity = activity,
+                    title = "Tasker setup required",
+                    message = reason,
+                    dismiss = ExpressiveDialogs.Action("Not now"),
+                    confirm = ExpressiveDialogs.Action("Open setup") {
+                        activity.startActivity(AppRoute.EXTERNAL_ASSISTANT_SETUP.intent(activity))
+                    },
+                )
+                return true
+            }
+        }
+        return false
+    }
+}
+
+private fun taskerBlockingReason(context: Context, kind: AssistantTestKind): String? {
+    val capability = ExternalAssistantAutomationInspector.inspect(context)
+    return when (kind) {
+        AssistantTestKind.VOICE -> ExternalAssistantAutomationPolicy.voiceBlockingReason(capability)
+        AssistantTestKind.IMAGE -> ExternalAssistantAutomationPolicy.imageBlockingReason(capability)
+    }
+}
+
+/**
+ * What [AssistantSetupGate] would show, as one message, for a question started without the main
+ * screen (a glasses button in the background); null when nothing blocks it.
+ */
+internal fun assistantSetupBlockingMessage(context: Context, route: GlassesAssistantRoute, kind: AssistantTestKind): String? {
+    AssistantTestReadiness.blockingIssue(context, route, kind)?.let { return it.message }
+    return if (route == GlassesAssistantRoute.TASKER_EXTERNAL_UI) taskerBlockingReason(context, kind) else null
+}

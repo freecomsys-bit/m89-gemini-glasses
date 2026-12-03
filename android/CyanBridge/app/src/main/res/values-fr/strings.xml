@@ -1,0 +1,77 @@
+<resources>
+    <string name="app_name">CyanBridge</string>
+    <string name="language_system_default">Paramètre système</string>
+    <string name="language_selection_title">Choisir la langue de l\'application</string>
+    <string name="action_cancel">Annuler</string>
+    <string name="action_save">Enregistrer</string>
+    <string name="walking_aid_title">Aide à la Marche</string>
+    <string name="walking_aid_settings">Paramètres de l\'Aide à la Marche</string>
+    <string name="walking_aid_general">Général</string>
+    <string name="walking_aid_capture_interval">Intervalle de capture</string>
+    <string name="walking_aid_image_recognition">Reconnaissance d\'Image</string>
+    <string name="walking_aid_depth_estimation">Estimation de Profondeur</string>
+    <string name="walking_aid_output">Sortie</string>
+    <string name="walking_aid_tts_enabled">Lire les descriptions à haute voix</string>
+    <string name="walking_aid_safety_disclaimer">Avertissement de sécurité au premier signalement</string>
+    <string name="walking_aid_history">Historique des Images</string>
+    <string name="walking_aid_clear_history">Effacer l\'Historique</string>
+    <string name="walking_aid_source_local">Local (sur l\'appareil)</string>
+    <string name="walking_aid_source_cloud">Cloud (Pro)</string>
+    <string name="walking_aid_not_connected">Walking Aid : Lunettes non connectées. Veuillez d\'abord connecter vos lunettes.</string>
+    <string name="walking_aid_meeting_active">Walking Aid : Enregistrement de réunion actif. Arrêtez la réunion avant d\'activer Walking Aid.</string>
+    <string name="onboarding_glasses_connection_title">Connecter vos lunettes</string>
+    <string name="onboarding_glasses_connection_desc">Autorisez CyanBridge à trouver et connecter vos lunettes à proximité.</string>
+    <string name="onboarding_glasses_connection_details">L\'autorisation Bluetooth sert uniquement à détecter, associer et communiquer avec vos lunettes. Vous pouvez continuer sans l\'autoriser maintenant et l\'accorder plus tard lors de la connexion d\'un appareil.</string>
+    <string name="onboarding_optional_features_title">Fonctions facultatives, votre choix</string>
+    <string name="onboarding_optional_features_desc">AutoDiary, Auto Audio, Local Agent et les fonctions Pro sont facultatifs et se configurent dans Plugins.</string>
+    <string name="onboarding_optional_features_details">Commencez par connecter vos lunettes, puis explorez les plugins quand vous le souhaitez. Chaque plugin explique sa fonction et ne demande que les autorisations nécessaires à son activation. Vous pouvez revoir ou désactiver les fonctions à tout moment.</string>
+    <string name="onboarding_open_source_title">Développé ouvertement</string>
+    <string name="onboarding_open_source_desc">Consultez le code, signalez les problèmes et aidez à améliorer CyanBridge pour tous.</string>
+    <string name="onboarding_open_source_details">CyanBridge est open source. Consultez le code pour comprendre son comportement, signalez les bugs ou problèmes de sécurité, proposez des améliorations ou contribuez via GitHub.</string>
+    <string name="onboarding_skip_all">Tout ignorer</string>
+    <string name="onboarding_back">Retour</string>
+    <string name="onboarding_next">Suivant</string>
+    <string name="onboarding_get_started">Commencer</string>
+    <string name="meta_diagnostics_title">Diagnostics Meta Ray-Ban</string>
+    <string name="meta_diagnostics_description">CyanBridge recueillera l\'état récent de Meta DAT, les erreurs, les détails de l\'appareil et les entrées logcat filtrées afin d\'analyser le problème.</string>
+    <string name="nav_transcriptions_recordings">Médias</string>
+    <string name="text_10">Appairage BT</string>
+    <string name="text_11">Enregistrer l\'écouteur de rapports</string>
+    <string name="text_16">Afficher les informations du serveur OTA</string>
+    <string name="text_17">Tester l\'OTA en mode pull (writeIpToSoc)</string>
+
+    <string name="battery_opt_title">Garder CyanBridge actif</string>
+    <string name="battery_opt_not_supported">Les paramètres d\'optimisation de la batterie ne sont pas disponibles sur cette version d\'Android.</string>
+    <string name="battery_opt_cant_open_settings">Impossible d\'ouvrir les paramètres sur cet appareil.</string>
+
+
+
+    <string name="onboarding_local_model_title">Choisir votre IA sur l\'appareil</string>
+    <string name="onboarding_local_model_desc">Choisissez un modèle de départ. CyanBridge le téléchargera en arrière-plan pendant que vous terminez la configuration.</string>
+    <string name="onboarding_local_model_details">Les paramètres de génération sont sélectionnés automatiquement pour le modèle et l\'accélération GPU est privilégiée. Vous pourrez modifier ou importer des modèles plus tard dans Modèles locaux.</string>
+    <string name="onboarding_accessibility_disclosure_title">Déclaration relative à l\'accès à l\'accessibilité</string>
+    <string name="onboarding_accessibility_disclosure_body">CyanBridge n\'a pas de service d\'accessibilité propre. La mémoire d\'écran et l\'agent local passent par Tasker et AutoInput : le service d\'accessibilité d\'AutoInput lit le texte et la structure de l\'interface de l\'application affichée à l\'écran et permet à l\'agent local d\'appuyer, de saisir du texte, de faire défiler et de naviguer à votre place. C\'est vous qui activez l\'accessibilité d\'AutoInput ; CyanBridge ne l\'active jamais. Le contenu de l\'écran est stocké localement pour la mémoire d\'écran. Lorsque vous demandez quelque chose à l\'agent local, le contenu actuel de l\'écran peut être traité par le fournisseur d\'IA que vous avez sélectionné, y compris un fournisseur cloud si vous en avez choisi un. Les captures d\'écran sont facultatives et désactivées par défaut. Vous les activez dans le profil Tasker CyanBridge Local Agent ; ensuite, chaque capture de planification est envoyée au planificateur sélectionné, y compris un planificateur cloud ou Pro. Les applications que vous bloquez dans Tasker sont ignorées. Vous pouvez désactiver l\'accessibilité d\'AutoInput, la mémoire d\'écran ou l\'agent local à tout moment.</string>
+    <string name="meta_pairing_title">Associer les lunettes Meta</string>
+
+
+    <string name="chat_deleted">Conversation supprimée</string>
+    <string name="synced_media_folder_hint">Fichiers affichés depuis : %1$s</string>
+    <string name="synced_media_open_failed">Impossible d\'ouvrir cet élément multimédia.</string>
+
+    <string name="donation_intro_dialog_title">Note de soutien CyanBridge via Asaas</string>
+    <string name="donation_intro_dialog_message">Bonjour, merci d\'envisager un don à CyanBridge ! Je travaille sur ce projet en parallèle de mon doctorat, et votre soutien compte beaucoup pour moi. Je n\'ai pas encore pu configurer Stripe en raison de ses exigences particulières pour les entreprises brésiliennes. J\'utilise donc pour le moment un prestataire de paiement appelé Asaas. La page de paiement est en portugais ; utilisez Google Traduction si nécessaire. Je cherche activement une meilleure solution. Merci encore pour votre soutien !</string>
+    <string name="donation_intro_open_button">Ouvrir le formulaire de carte Asaas</string>
+    <string name="meta_registration_channel_name">Connexion des lunettes Meta</string>
+    <string name="meta_registration_lost_title">Lunettes Meta déconnectées</string>
+    <string name="meta_registration_lost_dev_mode_text">CyanBridge n’est plus connecté dans Meta AI. Le mode développeur a sans doute été désactivé. Réactive-le dans Meta AI, puis enregistre à nouveau CyanBridge.</string>
+    <string name="meta_registration_lost_invite_text">CyanBridge n’est plus connecté dans Meta AI. Laisse le mode développeur désactivé, puis enregistre à nouveau CyanBridge.</string>
+    <string name="meta_registration_register_again">Enregistrer à nouveau</string>
+    <string name="voice_profile_status_none">Non configuré.</string>
+    <string name="voice_profile_status_enrolled">Configuré le %1$s.</string>
+    <string name="voice_profile_status_model_ready">Modèle vocal : %1$s (installé)</string>
+    <string name="voice_profile_status_model_missing">Le modèle vocal %1$s n’est pas encore installé. D’ici là, toutes les voix obtiennent une réponse.</string>
+    <string name="voice_profile_status_model_downloading">Téléchargement du modèle vocal %1$s…</string>
+    <string name="voice_profile_delete_title">Supprimer le profil vocal ?</string>
+    <string name="voice_profile_delete_body">Cela supprime de ce téléphone vos phrases enregistrées et vos modèles vocaux.</string>
+    <string name="voice_profile_delete_confirm">Supprimer</string>
+</resources>

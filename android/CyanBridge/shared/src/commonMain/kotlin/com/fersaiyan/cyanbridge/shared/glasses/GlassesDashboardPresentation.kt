@@ -1,0 +1,484 @@
+package com.fersaiyan.cyanbridge.shared.glasses
+
+import androidx.compose.runtime.Composable
+import com.fersaiyan.cyanbridge.bridge.core.GlassesCapability
+import com.fersaiyan.cyanbridge.shared.devices.GlassesFamilyProfile
+import com.fersaiyan.cyanbridge.shared.devices.GlassesManagerGating
+import com.fersaiyan.cyanbridge.shared.devices.GlassesManagerGating.Action
+import com.fersaiyan.cyanbridge.shared.navigation.AppDestination
+import com.fersaiyan.cyanbridge.shared.plugins.NativePluginShortcutAction
+import com.fersaiyan.cyanbridge.shared.plugins.NativePluginShortcutUiState
+
+/**
+ * Platform-neutral presentation state for the glasses dashboard. Android BLE,
+ * Wi-Fi Direct, media, and service work stay behind the screen's callbacks.
+ */
+data class GlassesDashboardUiState(
+    val connectionLabel: String = "Disconnected",
+    val deviceClassLabel: String = "Unknown",
+    val batteryPercent: Int? = null,
+    val showBattery: Boolean = false,
+    val storageLabel: String = "--",
+    val showStorage: Boolean = false,
+    val deviceInfoLabel: String? = null,
+    val transfer: GlassesTransferUiState = GlassesTransferUiState(),
+    val meeting: GlassesMeetingUiState = GlassesMeetingUiState(),
+    val nativePluginShortcut: NativePluginShortcutUiState? = null,
+    val assistantMode: GlassesAssistantMode = GlassesAssistantMode.PHONE_ASSISTANT,
+    val aiWakeWordRoute: AiWakeWordRoute = AiWakeWordRoute.VOICE_QUESTION,
+    val imageQueryEnabled: Boolean = true,
+    val imageQueryLabel: String = "Test image AI description",
+    val imageThumbnailQualitySdkValue: Int = 4,
+    val imageThumbnailQualityLabel: String = "Clearer",
+    val showGeminiLiveImageDelay: Boolean = false,
+    val geminiLiveImageDelaySeconds: Int = 0,
+    val wearingDetectionEnabled: Boolean? = null,
+    val videoRecordingDurationSeconds: Int? = null,
+    val videoRecordingDurationOptionsSeconds: List<Int> = emptyList(),
+    val audioRecordingDurationSeconds: Int? = null,
+    val audioRecordingDurationOptionsSeconds: List<Int> = emptyList(),
+    val showHeyCyanControls: Boolean = false,
+    val showEyevueControls: Boolean = false,
+    val showTuneBudsControls: Boolean = false,
+    val isVideoRecording: Boolean = false,
+    val isAudioRecording: Boolean = false,
+    val showCaptureSettings: Boolean = false,
+    val showMediaSync: Boolean = true,
+    val showAiWakeWordRouting: Boolean = false,
+    /** The Gemini / ChatGPT image-automation setup button (Android-only external automation). */
+    val showExternalAutomationSetup: Boolean = true,
+    /** Media on the glasses; when set, the status card lists them with icons instead of storageLabel. */
+    val mediaCounts: GlassesMediaCounts? = null,
+    val showAdvancedControls: Boolean = false,
+    val showAdvancedLocalAgent: Boolean = false,
+    val showAdvancedDeviceInfo: Boolean = false,
+    val showAdvancedDeviceVolume: Boolean = false,
+    val showAdvancedImageQuality: Boolean = false,
+    val showAdvancedDeveloperTools: Boolean = false,
+    val showAdvancedOta: Boolean = false,
+    /** The device-info button that opens the family's own firmware update screen (Mentra Live). */
+    val showSdkFirmwareUpdate: Boolean = false,
+    val showMetaRaybanControls: Boolean = false,
+    val showMeizuMyvuControls: Boolean = false,
+    val showMemoMindControls: Boolean = false,
+    /** The Mentra SDK display-glasses panel (Android; the iOS host does not implement its actions). */
+    val showMentraDisplayControls: Boolean = false,
+    val advancedExpanded: Boolean = false,
+    val agentStatus: String = "Unknown",
+    val agentLastError: String = "(none)",
+    val metaRayban: MetaRaybanUiState = MetaRaybanUiState(),
+    val meizuMyvu: MeizuMyvuUiState = MeizuMyvuUiState(),
+    val memoMind: MemoMindUiState = MemoMindUiState(),
+    val mentraDisplay: MentraDisplayUiState = MentraDisplayUiState(),
+    val ota: OtaSectionUiState = OtaSectionUiState(),
+    /** The EyeVue/TuneBuds firmware section; null for HeyCyan (it uses [ota]) and families without one. */
+    val familyOta: FamilyOtaUiState? = null,
+    val firmwarePatchRequest: FirmwarePatchRequestUiState? = null,
+    val livePreview: LivePreviewUiState = LivePreviewUiState(),
+    val wifiAdbDebug: WifiAdbDebugUiState = WifiAdbDebugUiState(),
+    val showTransportPermissionDialog: Boolean = false,
+    val transportPermissionFeature: String? = null,
+)
+
+data class GlassesTransferUiState(
+    val isVisible: Boolean = false,
+    val flowLabel: String = "--",
+    val countsLabel: String = "Photos: --  Videos: --  Audio: --",
+    val detail: String = "Idle",
+    /** Null represents indeterminate progress. */
+    val progress: Float? = null,
+)
+
+/**
+ * The HeyCyan media sync flows a user can pick. Platform adapters retain the BLE, Wi-Fi Direct
+ * and HTTP implementation for each. Settings stores the remembered choice by [name], so entries
+ * must never be renamed.
+ */
+enum class GlassesSyncFlow(
+    val label: String,
+    val description: String,
+    val experimental: Boolean = false,
+) {
+    OFFICIAL_HEYCYAN(
+        label = "HeyCyan app flow",
+        description = "Vendor-like strict BLE + P2P sync",
+    ),
+
+    /** The v2.3.0 resolver: glasses-reported IPs with retry, then a /24 scan, within 45 s. */
+    CUSTOM(
+        label = "Custom flow",
+        description = "CyanBridge resolver: the glasses-reported IP first, then a local subnet scan",
+    ),
+
+    /**
+     * Checkpoint recovery that learns the working route per phone and glasses; when the reported
+     * IP does not answer it scans the group's /24 and remembers the address it found.
+     */
+    ADAPTIVE(
+        label = "Adaptive flow",
+        description = "Checkpoint recovery that learns the reliable route for this phone and glasses; " +
+            "if the reported IP does not answer, it scans the Wi-Fi Direct network and remembers the address",
+        experimental = true,
+    ),
+    ;
+
+    companion object {
+        /** The remembered choice; null (ask every time) for a missing or unknown value. */
+        fun fromStoredName(name: String?): GlassesSyncFlow? = entries.firstOrNull { it.name == name }
+    }
+}
+
+data class GlassesMeetingUiState(
+    val isRecording: Boolean = false,
+    val sourceLabel: String = "(not recording)",
+    val timerIndex: Int = 0,
+    val bannerLabel: String = "",
+)
+
+enum class GlassesAssistantMode {
+    PHONE_ASSISTANT,
+    CUSTOM_AI_PROVIDER,
+}
+
+enum class AiWakeWordRoute {
+    VOICE_QUESTION,
+    IMAGE_QUESTION;
+
+    companion object {
+        fun fromRaw(raw: String?): AiWakeWordRoute =
+            entries.firstOrNull { it.name == raw?.trim()?.uppercase() } ?: VOICE_QUESTION
+    }
+}
+
+data class MetaRaybanUiState(
+    val registrationLabel: String = "Not registered",
+    val sessionLabel: String = "Idle",
+    val streamLabel: String = "Stopped",
+    val selectedDeviceName: String? = null,
+    val availableDeviceCount: Int = 0,
+    val setupGuidance: String? = null,
+    val lastError: String? = null,
+    val metaAiInstalled: Boolean = true,
+    val displayCapable: Boolean = false,
+    val displayActive: Boolean = false,
+    val canRegister: Boolean = true,
+    val canUnregister: Boolean = false,
+    val canStartSession: Boolean = true,
+    val canStopSession: Boolean = false,
+    val canStartStream: Boolean = true,
+    val canStopStream: Boolean = false,
+    val canCapturePhoto: Boolean = false,
+    val hasCapturedPhoto: Boolean = false,
+    /** The path Meta AI took on the last registration, shown with the device info. */
+    val registrationPath: MetaRegistrationPath = MetaRegistrationPath.UNKNOWN,
+    /**
+     * iOS: show the Developer Mode / email setup choice in this panel (Android shows it on
+     * MetaPairingActivity), with [registrationPhase] and [appIdConfigured] feeding it.
+     */
+    val showSetupChoice: Boolean = false,
+    val registrationPhase: MetaRegistrationPhase = MetaRegistrationPhase.NOT_REGISTERED,
+    val appIdConfigured: Boolean = true,
+    /** The email-invite path (CyanBridge's Meta release channel): failures then also offer Request access. */
+    val inviteMode: Boolean = false,
+)
+
+data class MeizuMyvuUiState(
+    val connectionLabel: String = "Disconnected",
+    val protocolState: String = "IDLE",
+    val deviceName: String? = null,
+    val batteryPercent: Int? = null,
+    val lastError: String? = null,
+    val canConnect: Boolean = true,
+    val canDisconnect: Boolean = false,
+    val canSend: Boolean = false,
+)
+
+/**
+ * The MemoMind panel. Texts that only this panel shows arrive in [labels] from the platform host
+ * (Android string resources), so the shared dashboard resources stay unchanged.
+ */
+data class MemoMindUiState(
+    val connectionLabel: String = "Disconnected",
+    val deviceName: String? = null,
+    /** Model and firmware, for example "H001Y  1.0.0.267". */
+    val detail: String? = null,
+    val batteryPercent: Int? = null,
+    /** Microphone test progress or result; null when no test ran. */
+    val microphoneLabel: String? = null,
+    val lastError: String? = null,
+    val canConnect: Boolean = true,
+    val canDisconnect: Boolean = false,
+    val canSend: Boolean = false,
+    val forwardingNotifications: Boolean = false,
+    val labels: MemoMindPanelLabels = MemoMindPanelLabels(),
+)
+
+data class MemoMindPanelLabels(
+    val description: String = "MemoMind connects over Classic Bluetooth. Pair the glasses in Bluetooth settings and close the official MemoMind app first.",
+    val clearDisplay: String = "Clear display",
+    val testMicrophone: String = "Test microphone",
+    val forwardNotificationsOn: String = "Forwarding notifications",
+    val forwardNotificationsOff: String = "Forward notifications",
+    /** The Web plugins entry; hosts without a Web plugin runtime leave it null and the button is hidden. */
+    val webPlugins: String? = null,
+)
+
+/**
+ * The panel of display glasses that run through the Mentra SDK (G1, G2, Mentra Display, NIMO, AR99).
+ * Texts arrive in [labels] from the platform host.
+ */
+data class MentraDisplayUiState(
+    /** The model name, for example "Even Realities G2". */
+    val title: String = "Display glasses",
+    val canSend: Boolean = false,
+    val forwardingNotifications: Boolean = false,
+    val labels: MentraDisplayPanelLabels = MentraDisplayPanelLabels(),
+)
+
+data class MentraDisplayPanelLabels(
+    val description: String = "Assistant answers, plugins and forwarded notifications appear on the glasses.",
+    val showTestText: String = "Show test text",
+    val clearDisplay: String = "Clear display",
+    val forwardNotificationsOn: String = "Forwarding notifications",
+    val forwardNotificationsOff: String = "Forward notifications",
+)
+
+/** Actions of the Mentra display panel (one dashboard action, see [GlassesDashboardAction.MentraDisplayPanel]). */
+enum class MentraDisplayPanelCommand {
+    SHOW_TEST_TEXT,
+    CLEAR_DISPLAY,
+    TOGGLE_NOTIFICATION_FORWARDING,
+}
+
+/** Actions of the MemoMind panel (one dashboard action, see [GlassesDashboardAction.MemoMindPanel]). */
+enum class MemoMindPanelCommand {
+    CONNECT,
+    DISCONNECT,
+    SEND_TEST_NOTIFICATION,
+    SHOW_TEST_TEXT,
+    CLEAR_DISPLAY,
+    COMFORT_BRIGHTNESS,
+    TEST_MICROPHONE,
+    TOGGLE_NOTIFICATION_FORWARDING,
+    OPEN_WEB_PLUGINS,
+}
+
+data class OtaSectionUiState(
+    val stateLabel: String = "Idle",
+    val detail: String = "",
+    val progress: Int? = null,
+    val canStart: Boolean = true,
+    val canCancel: Boolean = false,
+)
+
+enum class OtaTargetSelection(val label: String, val description: String) {
+    V821_WIFI("Wi-Fi chip (.swu)", "V821 Linux — patches rootfs/init scripts"),
+    JIELI_BLE("BLE chip (.bin)", "JieLi SoC — patches LED/shutter/event firmware"),
+}
+
+/** Where the selected target's firmware image comes from. */
+enum class OtaFirmwareSource(
+    val label: String,
+    val description: String,
+) {
+    PERSONAL_FILE(
+        label = "Personal firmware files",
+        description = "Choose both local files: Wi-Fi .swu, then BLE .bin",
+    ),
+    STEALTH_CATALOG(
+        label = "Stealth server copy",
+        description = "Resolve approved exact-base patches for both chips",
+    ),
+    DEBUG_CATALOG(
+        label = "Debug server copy",
+        description = "Resolve exact-version lab patches for both chips",
+    ),
+}
+
+/** Exact target-chip details collected when the relay has no approved patch. */
+data class FirmwarePatchRequestUiState(
+    val source: OtaFirmwareSource,
+    val target: OtaTargetSelection,
+    val targetHardwareVersion: String,
+    val targetFirmwareVersion: String,
+    val wifiHardwareVersion: String,
+    val wifiFirmwareVersion: String,
+    val bleHardwareVersion: String,
+    val bleFirmwareVersion: String,
+    val relayMessage: String,
+    val suggestedContactEmail: String = "",
+    val isSubmitting: Boolean = false,
+    val submissionError: String? = null,
+)
+
+data class LivePreviewUiState(
+    val isAvailable: Boolean = false,
+    val stateLabel: String = "Idle",
+    val detail: String = "",
+    val isScanning: Boolean = false,
+    val isPlaying: Boolean = false,
+    val streamUrl: String? = null,
+    val canStart: Boolean = true,
+    val canStop: Boolean = false,
+    /** Section title and description from the platform host; null keeps the built-in texts. */
+    val title: String? = null,
+    val description: String? = null,
+    /** Label of the broadcast button; null hides it (families without [GlassesCapability.LIVE_BROADCAST]). */
+    val broadcastLabel: String? = null,
+    /** Video the family renders itself while playing, for hosts whose video slot does not cover it. */
+    val inlineVideo: InlineLiveVideo? = null,
+)
+
+/** Live video a glasses family draws inside the live preview section (Mentra Live on Android). */
+interface InlineLiveVideo {
+    @Composable
+    fun Content()
+}
+
+data class WifiAdbDebugUiState(
+    val isAvailable: Boolean = false,
+    val stateLabel: String = "Idle",
+    val detail: String = "",
+    val glassesIp: String? = null,
+    val relayEndpoints: List<String> = emptyList(),
+    val preferredCommand: String = "",
+    val canStart: Boolean = true,
+    val canStop: Boolean = false,
+)
+
+/**
+ * Applies the selected family's capability gating ([GlassesManagerGating]) to the dashboard.
+ *
+ * @param livePreview the selected family's live preview state; ignored unless the family
+ *   declares [GlassesCapability.LIVE_PREVIEW].
+ */
+fun GlassesDashboardUiState.withFamilyGating(
+    family: GlassesFamilyProfile,
+    aiWakeWordRoute: AiWakeWordRoute,
+    isDebugBuild: Boolean,
+    livePreview: LivePreviewUiState?,
+): GlassesDashboardUiState {
+    val model = GlassesManagerGating.UiModel(GlassesManagerGating.visibleActions(family))
+    val showBattery = model.isVisible(Action.STATUS_BATTERY)
+    val showStorage = model.isVisible(Action.STATUS_STORAGE)
+    return copy(
+        showHeyCyanControls = model.isVisible(Action.HEY_CYAN_EXTRAS),
+        showEyevueControls = model.isVisible(Action.EYEVUE_CONTROLS),
+        showTuneBudsControls = model.isVisible(Action.TUNEBUDS_CONTROLS),
+        showCaptureSettings = model.isVisible(Action.CAPTURE_SETTINGS),
+        showMediaSync = true,
+        showAiWakeWordRouting = model.isVisible(Action.AI_WAKE_WORD_ROUTING),
+        showAdvancedControls = model.isVisible(Action.ADVANCED_CONTROLS),
+        showAdvancedLocalAgent = model.isVisible(Action.ADVANCED_LOCAL_AGENT),
+        showAdvancedDeviceInfo = model.isVisible(Action.ADVANCED_DEVICE_INFO),
+        showAdvancedDeviceVolume = model.isVisible(Action.ADVANCED_DEVICE_VOLUME),
+        showAdvancedImageQuality = model.isVisible(Action.ADVANCED_IMAGE_QUALITY),
+        showAdvancedDeveloperTools = model.isVisible(Action.ADVANCED_DEVELOPER_TOOLS),
+        showAdvancedOta = model.isVisible(Action.ADVANCED_OTA),
+        showSdkFirmwareUpdate = model.isVisible(Action.ADVANCED_SDK_FIRMWARE_UPDATE),
+        deviceInfoLabel = deviceInfoLabel.takeIf {
+            model.isVisible(Action.TUNEBUDS_CONTROLS)
+        },
+        firmwarePatchRequest = firmwarePatchRequest.takeIf {
+            model.isVisible(Action.ADVANCED_OTA)
+        },
+        familyOta = FamilyOtaUiState.familyOf(family.deviceClass)
+            ?.takeIf { model.isVisible(Action.ADVANCED_OTA) }
+            ?.let { firmwareFamily -> familyOta?.takeIf { it.family == firmwareFamily } ?: FamilyOtaUiState(firmwareFamily) },
+        aiWakeWordRoute = aiWakeWordRoute,
+        showMetaRaybanControls = model.isVisible(Action.META_RAYBAN_CONTROLS),
+        showMeizuMyvuControls = model.isVisible(Action.MEIZU_MYVU_CONTROLS),
+        showMemoMindControls = model.isVisible(Action.MEMOMIND_CONTROLS),
+        showMentraDisplayControls = model.isVisible(Action.MENTRA_DISPLAY_CONTROLS),
+        showBattery = showBattery,
+        showStorage = showStorage,
+        storageLabel = if (showStorage) storageLabel else "--",
+        wifiAdbDebug = wifiAdbDebug.copy(
+            isAvailable = isDebugBuild &&
+                model.isVisible(Action.WIFI_ADB_DEBUG),
+        ),
+        livePreview = livePreview
+            ?.takeIf { family.supports(GlassesCapability.LIVE_PREVIEW) }
+            ?.let { if (family.supports(GlassesCapability.LIVE_BROADCAST)) it else it.copy(broadcastLabel = null) }
+            ?: LivePreviewUiState(),
+    )
+}
+
+/** User intents emitted by the portable dashboard presentation. */
+sealed interface GlassesDashboardAction {
+    data class Navigate(val destination: AppDestination) : GlassesDashboardAction
+    data object Scan : GlassesDashboardAction
+    data object Reconnect : GlassesDashboardAction
+    data object Disconnect : GlassesDashboardAction
+    data class SelectMeetingTimer(val index: Int) : GlassesDashboardAction
+    data object StartMeetingCapture : GlassesDashboardAction
+    data object StopMeetingCapture : GlassesDashboardAction
+    data class RunNativePluginShortcut(val action: NativePluginShortcutAction) : GlassesDashboardAction
+    data class SelectAssistantMode(val mode: GlassesAssistantMode) : GlassesDashboardAction
+    data class SetAiWakeWordRoute(val route: AiWakeWordRoute) : GlassesDashboardAction
+    data class SelectImageThumbnailQuality(val sdkValue: Int) : GlassesDashboardAction
+    data class SetGeminiLiveImageDelay(val seconds: Int) : GlassesDashboardAction
+    data object RefreshRecordingSettings : GlassesDashboardAction
+    data class SetWearingDetection(val enabled: Boolean) : GlassesDashboardAction
+    data class SetVideoRecordingDuration(val seconds: Int) : GlassesDashboardAction
+    data class SetAudioRecordingDuration(val seconds: Int) : GlassesDashboardAction
+    data object TestVoiceQuestion : GlassesDashboardAction
+    data object TestImageQuestion : GlassesDashboardAction
+    data object OpenExternalImageAutomationDiagnostics : GlassesDashboardAction
+    data object CapturePhoto : GlassesDashboardAction
+    data object ToggleVideo : GlassesDashboardAction
+    data object StartAudioRecording : GlassesDashboardAction
+    data object RequestMediaCount : GlassesDashboardAction
+    data object StartSync : GlassesDashboardAction
+    data object StopSync : GlassesDashboardAction
+    data object ToggleAdvanced : GlassesDashboardAction
+    data object StartAgent : GlassesDashboardAction
+    data object StopAgent : GlassesDashboardAction
+    data object RunAgentDemo : GlassesDashboardAction
+    data object RequestBattery : GlassesDashboardAction
+    data object RequestVersion : GlassesDashboardAction
+    data object SyncTime : GlassesDashboardAction
+    data object RequestVolume : GlassesDashboardAction
+    data object OpenSdkFirmwareUpdate : GlassesDashboardAction
+    data object AddDeviceListener : GlassesDashboardAction
+    data object StartClassicBluetoothScan : GlassesDashboardAction
+    data object DumpOtaInfo : GlassesDashboardAction
+    data object TestPullOta : GlassesDashboardAction
+    data class RequestOtaFirmware(val source: OtaFirmwareSource) : GlassesDashboardAction
+    data class SubmitFirmwarePatchRequest(val contactEmail: String) : GlassesDashboardAction
+    data object DismissFirmwarePatchRequest : GlassesDashboardAction
+    data object CancelOta : GlassesDashboardAction
+
+    /** The EyeVue/TuneBuds firmware section ([FamilyOtaUiState]). */
+    data class FamilyFirmware(val command: FamilyFirmwareCommand) : GlassesDashboardAction
+    data object StartLivePreview : GlassesDashboardAction
+    data object StopLivePreview : GlassesDashboardAction
+    data object OpenLiveBroadcast : GlassesDashboardAction
+    data object RequestStartWifiAdbDebug : GlassesDashboardAction
+    data object StopWifiAdbDebug : GlassesDashboardAction
+    data object MetaRegister : GlassesDashboardAction
+    data object MetaOpenPairing : GlassesDashboardAction
+    data object MetaOpenMetaAi : GlassesDashboardAction
+    data object MetaUnregister : GlassesDashboardAction
+    data object MetaStartSession : GlassesDashboardAction
+    data object MetaStopSession : GlassesDashboardAction
+    data object MetaStartStream : GlassesDashboardAction
+    data object MetaStopStream : GlassesDashboardAction
+    data object MetaCapturePhoto : GlassesDashboardAction
+    data object MetaViewPhoto : GlassesDashboardAction
+    data object MetaStartDisplay : GlassesDashboardAction
+    data object MetaStopDisplay : GlassesDashboardAction
+    data object MetaSendDiagnostics : GlassesDashboardAction
+    data object MeizuConnect : GlassesDashboardAction
+    data object MeizuDisconnect : GlassesDashboardAction
+    data object MeizuSendTestNotification : GlassesDashboardAction
+    data object MeizuShowTestTeleprompter : GlassesDashboardAction
+    data object MeizuSyncClock : GlassesDashboardAction
+    data object MeizuSetComfortBrightness : GlassesDashboardAction
+    data class MemoMindPanel(val command: MemoMindPanelCommand) : GlassesDashboardAction
+    data class MentraDisplayPanel(val command: MentraDisplayPanelCommand) : GlassesDashboardAction
+    data object DismissTransportPermissionDialog : GlassesDashboardAction
+    data object RequestTransportPermission : GlassesDashboardAction
+}
+
+data class GlassesMediaCounts(val photos: Int, val videos: Int, val audio: Int)

@@ -1,0 +1,175 @@
+# M89-S × Gemini 직결 앱 — APK 자동 빌드 (초안)
+#
+# 이 파일은 아직 저장소에 넣지 않은 초안입니다. 적용하려면
+#   cp ci-draft/android-apk.yml .github/workflows/android-apk.yml
+# 후 커밋하면 됩니다.
+#
+# 전제
+# - 업스트림 CI(android-self-hosted.yml 등)는 self-hosted 러너 + 업스트림 저장소 조건이라
+#   포크에서는 실행되지 않습니다. 이 워크플로는 GitHub 호스팅 러너용입니다.
+# - Meta DAT SDK는 토큰이 없으면 자동으로 제외됩니다(minSdk 28). 개인용으로 충분합니다.
+# - 릴리스 빌드는 NPU AAR이 필요하므로 기본은 -PreleaseWithoutNpu=true를 씁니다.
+# - 개인용은 arm64-v8a 한 개 ABI만 빌드해 시간을 줄입니다(-PtestAbi).
+
+name: Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_release:
+        description: '릴리스 APK도 빌드(서명 키 secrets 필요)'
+        type: boolean
+        default: false
+  push:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - 'heycyan-core/**'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  debug-apk:
+    name: Debug APK (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source (with submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          # compileSdk 37.1 (minor API). If "platforms;android-37" is not listed on the
+          # runner's channel, run `sdkmanager --list | grep android-37` and pin the exact id.
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;37.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Point Gradle at the SDK
+        run: echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/CyanBridge/local.properties
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/CyanBridge/**/*.gradle*', 'android/CyanBridge/gradle/libs.versions.toml', 'android/CyanBridge/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Assemble debug
+        working-directory: android/CyanBridge
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace \
+            -PtestAbi=arm64-v8a \
+            :app:assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: m89-gemini-debug-apk
+          path: android/CyanBridge/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  release-apk:
+    name: Release APK (arm64, unsigned-NPU)
+    if: ${{ inputs.build_release == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - name: Check out source (with submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;37.0.0" \
+            "ndk;27.2.12479018" \
+            "cmake;3.22.1"
+
+      - name: Point Gradle at the SDK
+        run: echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/CyanBridge/local.properties
+
+      - name: Restore signing key
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64"
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          cat > android/CyanBridge/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-release-${{ runner.os }}-${{ hashFiles('android/CyanBridge/**/*.gradle*', 'android/CyanBridge/gradle/libs.versions.toml') }}
+          restore-keys: gradle-release-${{ runner.os }}-
+
+      - name: Assemble release
+        working-directory: android/CyanBridge
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace \
+            -PtestAbi=arm64-v8a \
+            -PreleaseWithoutNpu=true \
+            :app:assembleRelease
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: m89-gemini-release-apk
+          path: android/CyanBridge/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+          retention-days: 14

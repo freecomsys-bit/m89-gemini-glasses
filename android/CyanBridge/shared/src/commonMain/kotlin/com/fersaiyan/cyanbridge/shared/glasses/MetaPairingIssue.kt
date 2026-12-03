@@ -1,0 +1,178 @@
+package com.fersaiyan.cyanbridge.shared.glasses
+
+enum class MetaPairingIssueAction {
+    INSTALL_META_AI,
+    OPEN_PAIRING,
+    OPEN_META_AI,
+    REQUEST_ACCESS,
+}
+
+/**
+ * The email-invite path (CyanBridge's Meta release channel): chosen on the setup screen, recorded by Meta on an
+ * earlier registration, or asked for by Meta AI ([needsInvite]).
+ */
+fun metaInviteMode(choice: MetaSetupChoice, path: MetaRegistrationPath, needsInvite: Boolean): Boolean =
+    needsInvite || choice == MetaSetupChoice.EMAIL_INVITE || path == MetaRegistrationPath.RELEASE_CHANNEL
+
+/** Button text for an action offered next to the issue's main one. */
+fun MetaPairingIssueAction.label(): String = when (this) {
+    MetaPairingIssueAction.INSTALL_META_AI -> "Install Meta AI"
+    MetaPairingIssueAction.OPEN_PAIRING -> "Try again"
+    MetaPairingIssueAction.OPEN_META_AI -> "Open Meta AI"
+    MetaPairingIssueAction.REQUEST_ACCESS -> "Request access"
+}
+
+data class MetaPairingIssue(
+    val title: String,
+    val message: String,
+    val primaryLabel: String,
+    val action: MetaPairingIssueAction,
+    /** Further ways out, shown under the main action (never repeats it). */
+    val secondaryActions: List<MetaPairingIssueAction> = emptyList(),
+    /**
+     * Whether the dialog offers Send logs. Off only for "Meta AI is required": a setup step, not a failure; logs
+     * offered there produced reports with nothing to diagnose (log_mwqrass7_5bb17d7f, a Play pre-launch robot).
+     */
+    val offerLogs: Boolean = true,
+)
+
+/**
+ * [inviteMode]: the user is on (or was sent to) the email-invite path, i.e. CyanBridge's Meta release channel. While
+ * not [registered] there, every failure also offers Request access (the invite form on the website): a missing or
+ * pending invite shows up as many different DAT errors.
+ */
+fun resolveMetaPairingIssue(
+    metaAiInstalled: Boolean,
+    lastError: String?,
+    setupGuidance: String?,
+    metaAccessRequired: Boolean = false,
+    inviteMode: Boolean = false,
+    registered: Boolean = false,
+): MetaPairingIssue? =
+    baseMetaPairingIssue(metaAiInstalled, lastError, setupGuidance, metaAccessRequired)
+        ?.withNextSteps(metaAiInstalled, inviteMode || metaAccessRequired, registered)
+
+private fun MetaPairingIssue.withNextSteps(
+    metaAiInstalled: Boolean,
+    inviteMode: Boolean,
+    registered: Boolean,
+): MetaPairingIssue {
+    val next = buildList {
+        if (!metaAiInstalled) add(MetaPairingIssueAction.INSTALL_META_AI)
+        when (action) {
+            MetaPairingIssueAction.OPEN_META_AI -> add(MetaPairingIssueAction.OPEN_PAIRING)
+            MetaPairingIssueAction.OPEN_PAIRING -> if (metaAiInstalled) add(MetaPairingIssueAction.OPEN_META_AI)
+            MetaPairingIssueAction.INSTALL_META_AI, MetaPairingIssueAction.REQUEST_ACCESS -> Unit
+        }
+        if (inviteMode && !registered) add(MetaPairingIssueAction.REQUEST_ACCESS)
+    }.distinct().filter { it != action }
+    return copy(
+        secondaryActions = next,
+        offerLogs = action != MetaPairingIssueAction.INSTALL_META_AI,
+    )
+}
+
+private fun baseMetaPairingIssue(
+    metaAiInstalled: Boolean,
+    lastError: String?,
+    setupGuidance: String?,
+    metaAccessRequired: Boolean,
+): MetaPairingIssue? {
+    val error = lastError?.takeIf { it.isNotBlank() } ?: return null
+    val normalized = error.lowercase()
+    return when {
+        metaAccessRequired -> MetaPairingIssue(
+            title = "Meta access required",
+            message = "Your Meta account is not invited to CyanBridge's Meta release channel yet. To request an invite, submit the email associated with your Meta account at:\n\nhttps://cyanbridgelabs.com/beta\n\nAfter you accept Meta's invite, turn Developer Mode off in Meta AI and tap Register. If you already use Developer Mode in Meta AI, choose \"I use Developer Mode\" on the Meta setup screen instead.",
+            primaryLabel = "Request access",
+            action = MetaPairingIssueAction.REQUEST_ACCESS,
+        )
+        !metaAiInstalled || ("meta ai" in normalized && "not installed" in normalized) -> MetaPairingIssue(
+            title = "Meta AI is required",
+            message = "Meta AI is required for Meta Ray-Ban glasses. Please install or update Meta AI and try again.",
+            primaryLabel = "Install Meta AI",
+            action = MetaPairingIssueAction.INSTALL_META_AI,
+        )
+        "firmware update" in normalized || "device_update_required" in normalized -> MetaPairingIssue(
+            title = "Glasses update required",
+            message = "Meta DAT reports that the glasses firmware must be updated. Update the glasses in Meta AI, reconnect them, and try again.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+        "sdk update" in normalized || "sdk_update_required" in normalized -> MetaPairingIssue(
+            title = "Meta DAT update required",
+            message = "The installed glasses firmware requires a newer Meta DAT SDK than this CyanBridge build provides. Update CyanBridge when a newer build is available; you can also send logs so the exact versions are recorded.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+        "release channel" in normalized ||
+            "registeredsnapps" in normalized || "issessionverified" in normalized -> MetaPairingIssue(
+            title = "Meta access required",
+            message = "Your Meta account is not currently enabled for CyanBridge Meta access. Request access at:\n\nhttps://cyanbridgelabs.com/beta",
+            primaryLabel = "Request access",
+            action = MetaPairingIssueAction.REQUEST_ACCESS,
+        )
+        ("meta dat registration is unavailable" in normalized ||
+            "meta wearables is currently unavailable" in normalized) &&
+            "developer mode" !in normalized -> MetaPairingIssue(
+            title = "Meta Wearables unavailable",
+            message = "Meta Wearables is currently unavailable for this account. This may happen if your account has not been added to the CyanBridge Meta testing channel. Request access at:\n\nhttps://cyanbridgelabs.com/beta",
+            primaryLabel = "Request access",
+            action = MetaPairingIssueAction.REQUEST_ACCESS,
+        )
+        "no meta glasses are paired with this phone" in normalized -> MetaPairingIssue(
+            title = "Pair your glasses in Meta AI",
+            message = setupGuidance
+                ?: "No Meta glasses are paired with this phone. Pair your glasses in Meta AI, keep them powered on and nearby, then return to CyanBridge.",
+            primaryLabel = "Open Meta AI",
+            action = MetaPairingIssueAction.OPEN_META_AI,
+        )
+        "no dat device was discovered after meta registration" in normalized -> MetaPairingIssue(
+            title = "No Meta glasses paired",
+            message = setupGuidance
+                ?: "You're registered for Meta access, but no Ray-Ban is paired in Meta AI. Pair your glasses in Meta AI first, keep them powered, unfolded, and connected there, then tap Refresh. If DAT still cannot see them, use Send logs.",
+            primaryLabel = "Open Meta AI",
+            action = MetaPairingIssueAction.OPEN_META_AI,
+        )
+        // The operation prefix is cameraPermission even for a transport failure.
+        // Classify the specific disconnected condition before the generic permission branch.
+        "powered off or disconnected" in normalized -> MetaPairingIssue(
+            title = "Reconnect your Meta glasses",
+            message = "CyanBridge is registered, but Meta DAT cannot reach the glasses yet. Power them on, unfold them, and confirm they are connected in Meta AI. Return here and try camera access again; re-registering CyanBridge is not needed.",
+            primaryLabel = "Open Meta AI",
+            action = MetaPairingIssueAction.OPEN_META_AI,
+        )
+        "permission" in normalized || "denied" in normalized -> MetaPairingIssue(
+            title = "Permission needed",
+            message = setupGuidance
+                ?: "CyanBridge could not continue because a required Android or Meta glasses permission is missing. Grant the requested permission and try again.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+        "no eligible device" in normalized || "no compatible meta wearable" in normalized ||
+            "no dat device" in normalized || "device unavailable" in normalized ||
+            "powered off or disconnected" in normalized || "dat cannot see" in normalized ||
+            "bluetooth" in normalized || "device" in normalized || "registration required" in normalized ||
+            "registration is required" in normalized || "unavailable" in normalized ||
+            "not connected" in normalized -> MetaPairingIssue(
+            title = "Meta glasses are not ready",
+            message = setupGuidance
+                ?: "Open Meta AI and confirm that the glasses are powered, unfolded, nearby, and connected there. Return to CyanBridge and try again. If DAT still cannot see them, use Send logs.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+        "callback" in normalized || "deep link" in normalized || "opening the link" in normalized -> MetaPairingIssue(
+            title = "Meta registration did not return correctly",
+            message = "The Meta AI authorization flow did not return cleanly to CyanBridge. Re-open Meta AI, retry registration, and use Send logs if it happens again.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+        else -> MetaPairingIssue(
+            title = "We could not finish Meta pairing",
+            message = setupGuidance
+                ?: "CyanBridge received an unexpected response from Meta Wearables. Review the pairing steps, try again, and use Send logs if the problem repeats.",
+            primaryLabel = "Try again",
+            action = MetaPairingIssueAction.OPEN_PAIRING,
+        )
+    }
+}
