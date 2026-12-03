@@ -23,7 +23,9 @@ dependencyResolutionManagement {
             }
         }
 
-        // Meta Wearables DAT SDK (requires GitHub token with read:packages scope)
+        // Meta Wearables DAT 0.8.0 (com.meta.wearable:mwdat-*) is published on Maven Central and is
+        // resolved from there, so this personal build needs no GitHub Packages credential. The
+        // upstream GitHub Packages repository is kept behind an explicit opt-in.
         val localProps = java.util.Properties()
         val localPropsFile = rootDir.resolve("local.properties")
         if (localPropsFile.exists()) {
@@ -33,7 +35,7 @@ dependencyResolutionManagement {
             ?.takeIf { it.isNotBlank() }
             ?: System.getenv("GITHUB_TOKEN")?.takeIf { it.isNotBlank() }
             ?: localProps.getProperty("github_token")?.takeIf { it.isNotBlank() }
-        if (!githubToken.isNullOrBlank()) {
+        if (!githubToken.isNullOrBlank() && localProps.getProperty("meta_dat_github_packages") == "true") {
             maven {
                 url = uri("https://maven.pkg.github.com/facebook/meta-wearables-dat-android")
                 credentials {
