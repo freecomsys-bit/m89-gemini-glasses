@@ -1,5 +1,6 @@
 package com.fersaiyan.cyanbridge.glasses
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import kotlinx.coroutines.CancellationException
@@ -7,6 +8,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
+import java.io.ByteArrayOutputStream
 
 open class GlassesPhotoTransferException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
@@ -67,4 +69,24 @@ object GlassesPhotoValidation {
         if (!isCompleteJpeg(bytes)) throw GlassesPhotoTransferException("Glasses returned an incomplete or invalid JPEG")
         return bytes
     }
+
+    /**
+     * The vendor names an AI photo `.png` but never states the container, so accept a complete
+     * JPEG as is and convert a PNG stream into JPEG for the AI request.
+     */
+    fun toJpegOrNull(bytes: ByteArray): ByteArray? {
+        if (isCompleteJpeg(bytes)) return bytes
+        if (!isPng(bytes)) return null
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        return try {
+            val out = ByteArrayOutputStream(bytes.size.coerceAtMost(MAX_IMAGE_BYTES))
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)) out.toByteArray() else null
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun isPng(bytes: ByteArray): Boolean =
+        bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
 }

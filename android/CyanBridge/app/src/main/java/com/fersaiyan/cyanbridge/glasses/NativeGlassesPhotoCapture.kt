@@ -22,11 +22,20 @@ internal class NativeGlassesPhotoCapture(
     private val connected: () -> Boolean,
     private val trigger: suspend () -> Unit,
     private val resetStream: () -> Unit,
-    private val decode: (ByteArray) -> Boolean = GlassesPhotoValidation::isCompleteJpeg,
+    decode: (ByteArray) -> Boolean = GlassesPhotoValidation::isCompleteJpeg,
     private val quietMs: Long = 750,
     private val drainLimitMs: Long = 2_000,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val manualScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    /**
+     * After the first image packet, fail when the stream stays silent this long (0 = off).
+     * The vendor's file channel aborts a transfer after 6 s without a chunk.
+     */
+    private val chunkGapMs: Long = 0,
+    /** Turns the raw assembled stream into the JPEG handed to callers, or null when unusable. */
+    private val normalizeImage: (ByteArray) -> ByteArray? = { if (decode(it)) it else null },
+    /** Extra state appended to failure messages (vendor channel counters). */
+    private val diagnostics: (() -> String)? = null,
 ) {
     private class Attempt(val lease: GlassesPhotoCapture.Lease) {
         val result = CompletableDeferred<ByteArray>()
@@ -34,9 +43,13 @@ internal class NativeGlassesPhotoCapture(
     private val lock = Any()
     private var active: Attempt? = null
     private var lastPacketAt = 0L
+    private var packetCount = 0L
     private var draining = false
 
-    fun onPacket() { synchronized(lock) { lastPacketAt = clock() } }
+    fun onPacket() = synchronized(lock) {
+        lastPacketAt = clock()
+        packetCount++
+    }
 
     /** Reserve camera ownership at a native stream START, before its first image chunk. */
     fun onManualStreamStart(timeoutMs: Long, started: (Deferred<ByteArray>) -> Unit) {
@@ -72,23 +85,26 @@ internal class NativeGlassesPhotoCapture(
         val attempt = Attempt(lease)
         try {
             resetStream()
-            synchronized(lock) { active = attempt }
-            val jpeg = withTimeoutOrNull(timeoutMs) {
+            val packetsBefore = synchronized(lock) {
+                lastPacketAt = clock()
+                active = attempt
+                packetCount
+            }
+            val raw = withTimeoutOrNull(timeoutMs) {
                 lease.ensureActive()
                 if (requestShutter) trigger() // The write/ack shares the SAME bounded capture deadline.
-                attempt.result.await()
-            } ?: throw GlassesPhotoTransferException("$device photo transfer timed out")
+                awaitImage(attempt, packetsBefore)
+            } ?: throw GlassesPhotoTransferException("$device photo transfer timed out" + stateSuffix())
             lease.ensureActive()
-            if (!decode(jpeg)) throw GlassesPhotoTransferException("$device returned an invalid photo")
-            jpeg
+            normalizeImage(raw) ?: throw GlassesPhotoTransferException("$device returned an invalid photo" + stateSuffix())
         } catch (error: TimeoutCancellationException) {
-            throw GlassesPhotoTransferException("$device photo command timed out", error)
+            throw GlassesPhotoTransferException("$device photo command timed out" + stateSuffix(), error)
         } catch (error: CancellationException) {
             throw error
         } catch (error: GlassesPhotoTransferException) {
             throw error
         } catch (error: Exception) {
-            throw GlassesPhotoTransferException("$device photo capture failed: ${error.message}", error)
+            throw GlassesPhotoTransferException("$device photo capture failed: ${error.message}" + stateSuffix(), error)
         } finally {
             synchronized(lock) { active = null; draining = true }
             withContext(NonCancellable) {
@@ -103,5 +119,40 @@ internal class NativeGlassesPhotoCapture(
                 }
             }
         }
+    }
+
+    /**
+     * Waits for the assembled image. Before the first packet the shutter/retry ladder owns the
+     * deadline; afterwards a silence longer than [chunkGapMs] fails the transfer with the
+     * counters of what actually arrived.
+     */
+    private suspend fun awaitImage(attempt: Attempt, packetsBefore: Long): ByteArray {
+        var firstPacketSeen = false
+        while (true) {
+            val image = withTimeoutOrNull(if (firstPacketSeen) CHUNK_POLL_MS else FIRST_PACKET_POLL_MS) {
+                attempt.result.await()
+            }
+            if (image != null) return image
+            if (!firstPacketSeen) {
+                firstPacketSeen = synchronized(lock) { packetCount } > packetsBefore
+                continue
+            }
+            if (chunkGapMs > 0) {
+                val idleMs = clock() - synchronized(lock) { lastPacketAt }
+                if (idleMs >= chunkGapMs) {
+                    throw GlassesPhotoTransferException(
+                        "$device photo stream stalled after ${idleMs}ms without a packet" + stateSuffix(),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stateSuffix(): String = diagnostics?.invoke()?.let { " [$it]" }.orEmpty()
+
+    private companion object {
+        /** How often to re-check the stream state while waiting for the first packet. */
+        const val FIRST_PACKET_POLL_MS = 100L
+        const val CHUNK_POLL_MS = 100L
     }
 }

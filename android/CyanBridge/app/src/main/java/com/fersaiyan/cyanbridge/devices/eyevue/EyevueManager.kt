@@ -1,8 +1,10 @@
 package com.fersaiyan.cyanbridge.devices.eyevue
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.fersaiyan.cyanbridge.glasses.GlassesPhotoCapture
+import com.fersaiyan.cyanbridge.glasses.GlassesPhotoValidation
 import com.fersaiyan.cyanbridge.glasses.NativeGlassesPhotoCapture
 import com.fersaiyan.cyanbridge.shared.devices.DeviceClass
 import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueFrame
@@ -18,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -31,6 +34,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 
@@ -71,6 +75,17 @@ class EyevueManager private constructor(context: Context) {
         private const val RCSP_RECONNECT_ATTEMPTS = 20
         private const val RCSP_RECONNECT_DELAY_MS = 3_000L
         private const val RCSP_CANCEL_POLL_MS = 500L
+        /** Vendor opens its AI/audio session 500 ms before the AI shutter. */
+        private const val AI_SESSION_SETTLE_MS = 500L
+        /** How long the glasses get to start the AA15 stream before the shutter is resent. */
+        private const val AI_PHOTO_RETRY_WAIT_MS = 4_000L
+        /** Extra direct shutters after the AI-session attempt. */
+        private const val AI_PHOTO_RETRIES = 2
+        /** A large AI photo needs far more than the old 12 s; the vendor limits chunk gaps instead. */
+        private const val AI_PHOTO_TOTAL_TIMEOUT_MS = 30_000L
+        /** Vendor file channel: give up after 6 s without a chunk. */
+        private const val AI_PHOTO_CHUNK_GAP_MS = 6_000L
+        private const val AI_PHOTO_POLL_MS = 50L
 
         @Volatile
         private var instance: EyevueManager? = null
@@ -92,19 +107,21 @@ class EyevueManager private constructor(context: Context) {
     private val photoCapture = NativeGlassesPhotoCapture(
         device = DeviceClass.EYEVUE,
         connected = client::isConnected,
-        trigger = {
-            // AA15 AI stream; await the actual write rather than launching a detached command.
-            if (!sendNow(EyevueProtocol.buildAiPhotoPacket(), "take AI photo")) {
-                throw IOException("Could not request the Eyevue photo")
-            }
-        },
+        trigger = { triggerAiPhoto() },
         resetStream = client::resetPhotoStream,
+        normalizeImage = GlassesPhotoValidation::toJpegOrNull,
+        chunkGapMs = AI_PHOTO_CHUNK_GAP_MS,
+        diagnostics = client::photoDiagnostics,
         manualScope = scope,
     )
 
     val state: StateFlow<EyevueState> = _state.asStateFlow()
     val wakeWordEvents: SharedFlow<Unit> = _wakeWordEvents.asSharedFlow()
     private val rcspMutex = Mutex()
+
+    /** True while this manager opened the glasses AI/audio session for a photo. */
+    @Volatile
+    private var aiSessionOpen = false
 
     /** The RCSP target info read last on this connection (firmware version). */
     @Volatile var rcspInfo: RcspTargetInfo? = null
@@ -172,11 +189,20 @@ class EyevueManager private constructor(context: Context) {
                 protocolState = EyevueGattState.CONNECTED.name,
                 lastError = null,
             )
-            // Match the vendor startup burst without sending any Oudmon command.
-            sendNow(EyevueProtocol.buildGetCustomerPacket(), "get customer")
-            sendNow(EyevueProtocol.buildGetBatteryPacket(), "get battery")
-            sendNow(EyevueProtocol.buildGetCapacityPacket(), "get capacity")
-            sendNow(EyevueProtocol.buildGetVoiceAssistantStatusPacket(), "get AI wake-word status")
+            // Match the vendor startup burst (y94) without sending any Oudmon command. Every
+            // command is best effort: firmware that ignores one of them still connects.
+            val startup = listOf(
+                EyevueProtocol.buildGetCustomerPacket() to "get customer",
+                EyevueProtocol.valuePacket(EyevueProtocol.CMD_GET_SUPPORT_FUNCTION, 0) to "get supported functions",
+                EyevueProtocol.buildGetDeviceInfoPacket() to "get device info",
+                EyevueProtocol.buildSetTimePacket() to "sync time",
+                EyevueProtocol.buildGetBatteryPacket() to "get battery",
+                EyevueProtocol.buildGetCapacityPacket() to "get capacity",
+                EyevueProtocol.buildGetVoiceAssistantStatusPacket() to "get AI wake-word status",
+            )
+            startup.forEach { (packet, label) ->
+                if (!sendNow(packet, label)) Log.d(TAG, "Eyevue startup step skipped: $label")
+            }
         }
     }
 
@@ -207,7 +233,55 @@ class EyevueManager private constructor(context: Context) {
         "take photo",
     )
 
-    suspend fun capturePhotoForAi(timeoutMs: Long = 12_000L): ByteArray = photoCapture.capture(timeoutMs)
+    suspend fun capturePhotoForAi(timeoutMs: Long = AI_PHOTO_TOTAL_TIMEOUT_MS): ByteArray =
+        try {
+            photoCapture.capture(timeoutMs)
+        } finally {
+            // The AI session only arms the camera; stop it once the photo is in or given up on.
+            if (aiSessionOpen) {
+                aiSessionOpen = false
+                withContext(NonCancellable) {
+                    runCatching { sendNow(EyevueProtocol.buildStopVoiceRecognitionPacket(), "stop AI photo session") }
+                }
+            }
+        }
+
+    /**
+     * Vendor AI-photo sequence (`NewAiService.startPhotoCapture`): open the AI/audio session,
+     * wait 500 ms, send the AI shutter `AB 55 00 03 22 31 53`, and only resend the shutter when
+     * the AA15 file channel stays silent. The glasses never answer a plain shutter with a photo
+     * when their AI mode was not armed.
+     */
+    private suspend fun triggerAiPhoto() {
+        val sessionOpened = client.voiceListener == null &&
+            sendNow(EyevueProtocol.buildStartVoiceStreamPacket(), "start AI photo session")
+        if (sessionOpened) {
+            aiSessionOpen = true
+            delay(AI_SESSION_SETTLE_MS)
+        }
+        if (!sendNow(EyevueProtocol.buildAiPhotoPacket(), "take AI photo")) {
+            throw IOException("Could not request the Eyevue photo")
+        }
+        repeat(AI_PHOTO_RETRIES) { index ->
+            if (awaitPhotoPackets(AI_PHOTO_RETRY_WAIT_MS)) return
+            Log.w(TAG, "Eyevue AA15 stayed silent after the AI shutter (${index + 1}); resending it")
+            if (!sendNow(EyevueProtocol.buildAiPhotoPacket(), "retry AI photo")) {
+                throw IOException("Could not request the Eyevue photo")
+            }
+        }
+    }
+
+    /** True once any AA15 packet arrives within [timeoutMs]. */
+    private suspend fun awaitPhotoPackets(timeoutMs: Long): Boolean {
+        val before = client.photoPacketCount
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (client.photoPacketCount > before) return true
+            if (!client.isConnected()) return false
+            delay(AI_PHOTO_POLL_MS)
+        }
+        return client.photoPacketCount > before
+    }
 
     fun stopVoiceRecognition() = send(
         EyevueProtocol.buildStopVoiceRecognitionPacket(),
@@ -578,7 +652,8 @@ class EyevueManager private constructor(context: Context) {
         }
 
         when (frame.commandId) {
-            EyevueProtocol.CMD_RECEIVE_VOICE_DATA_START -> if (client.voiceListener == null) {
+            // A photo question opens the AI session itself; that AC55 0x97 is not a wake word.
+            EyevueProtocol.CMD_RECEIVE_VOICE_DATA_START -> if (client.voiceListener == null && !aiSessionOpen) {
                 Log.i(TAG, "Eyevue AI wake word started a voice stream")
                 _wakeWordEvents.tryEmit(Unit)
             }

@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.fersaiyan.cyanbridge.shared.devices.eyevue.EyevueFrame
@@ -21,6 +22,7 @@ import com.fersaiyan.cyanbridge.shared.devices.eyevue.JieliRcsp
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -58,6 +60,10 @@ class EyevueGattClient(
         private val RCSP_WRITE_UUID: UUID = UUID.fromString(JieliRcsp.WRITE_UUID)
         private val RCSP_NOTIFY_UUID: UUID = UUID.fromString(JieliRcsp.NOTIFY_UUID)
         private const val OPERATION_TIMEOUT_MS = 10_000L
+        /** Vendor sends one AA13 frame every 50 ms; going faster overruns the glasses' queue. */
+        private const val WRITE_PACING_MS = 50L
+        /** The vendor subscribes AA15 half a second after AA14, not back to back. */
+        private const val NOTIFY_SUBSCRIBE_GAP_MS = 500L
         private val ENABLE_NOTIFICATION_VALUE = byteArrayOf(0x01, 0x00)
     }
 
@@ -88,7 +94,27 @@ class EyevueGattClient(
         private set
     @Volatile internal var photoPacketListener: ((ByteArray) -> Unit)? = null
 
-    internal fun resetPhotoStream() = photoAssembler.reset()
+    // AA15 (photo channel) counters for the "Eyevue did not return a photo" diagnostics.
+    @Volatile var photoPacketCount: Int = 0
+        private set
+    @Volatile private var photoNotifyCount: Int = 0
+    @Volatile private var photoNotifyBytes: Int = 0
+    @Volatile private var photoLastCommand: Int = -1
+    @Volatile private var photoFirstNotifyHex: String? = null
+
+    internal fun resetPhotoStream() {
+        photoAssembler.reset()
+        photoPacketCount = 0
+        photoNotifyCount = 0
+        photoNotifyBytes = 0
+        photoLastCommand = -1
+        photoFirstNotifyHex = null
+    }
+
+    /** One-line state of the AA15 channel, appended to capture failures. */
+    fun photoDiagnostics(): String =
+        "AA15 notifies=$photoNotifyCount bytes=$photoNotifyBytes lastCmd=$photoLastCommand " +
+            "first=${photoFirstNotifyHex ?: "none"}"
 
     @Volatile
     private var gatt: BluetoothGatt? = null
@@ -109,6 +135,9 @@ class EyevueGattClient(
     fun markRcspAuthenticated() {
         if (gatt != null) rcspAuthenticated = true
     }
+
+    /** When the last AA13 command was written, for [WRITE_PACING_MS]. */
+    private var lastCommandWriteAt = 0L
 
     private var connectContinuation: CancellableContinuation<Unit>? = null
     private var serviceContinuation: CancellableContinuation<Unit>? = null
@@ -246,8 +275,14 @@ class EyevueGattClient(
         ) {
             val voice = voiceListener
             if (voice == null && rcspListener == null) {
-                val hex = value.joinToString("") { "%02X".format(it) }
-                Log.d(TAG, "Eyevue notify uuid=${characteristic.uuid} len=${value.size} hex=$hex")
+                if (characteristic.uuid == PHOTO_NOTIFY_UUID) {
+                    // Photo chunks are large; log their header only, not the whole payload.
+                    val command = value.getOrNull(4)?.let { "%02X".format(it) } ?: "-"
+                    Log.d(TAG, "Eyevue AA15 notify len=${value.size} cmd=$command")
+                } else {
+                    val hex = value.joinToString("") { "%02X".format(it) }
+                    Log.d(TAG, "Eyevue notify uuid=${characteristic.uuid} len=${value.size} hex=$hex")
+                }
             }
             when (characteristic.uuid) {
                 COMMAND_NOTIFY_UUID -> {
@@ -261,6 +296,14 @@ class EyevueGattClient(
                 }
                 RCSP_NOTIFY_UUID -> rcspListener?.invoke(value)
                 PHOTO_NOTIFY_UUID -> {
+                    photoPacketCount++
+                    photoNotifyCount++
+                    photoNotifyBytes += value.size
+                    if (value.size > 4) photoLastCommand = value[4].toInt() and 0xFF
+                    if (photoFirstNotifyHex == null) {
+                        photoFirstNotifyHex = value.take(16).joinToString("") { "%02X".format(it) }
+                        Log.i(TAG, "Eyevue AA15 first notify len=${value.size} head=$photoFirstNotifyHex")
+                    }
                     photoPacketListener?.invoke(value)
                     photoAssembler.append(value)?.let { image ->
                         photoListener?.invoke(image)
@@ -344,11 +387,13 @@ class EyevueGattClient(
                     val photoNotify = photoNotifyCharacteristic
                         ?: throw IOException("Eyevue AA15 photo characteristic was not found")
 
+                    requestLinkQuality(connectedGatt)
                     enableNotifications(connectedGatt, commandNotify, "AA14")
+                    // The vendor enables the photo channel in a separate step, 500 ms later.
+                    delay(NOTIFY_SUBSCRIBE_GAP_MS)
                     enableNotifications(connectedGatt, photoNotify, "AA15")
                     commandWrite.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 }
-                connectedGatt.requestMtu(512)
                 _state.value = EyevueGattState.CONNECTED
             }
             Result.success(Unit)
@@ -374,7 +419,12 @@ class EyevueGattClient(
         return operationMutex.withLock {
             val characteristic = writeCharacteristic
                 ?: return@withLock Result.failure(IOException("Eyevue AA13 characteristic is unavailable"))
+            val sinceLast = SystemClock.elapsedRealtime() - lastCommandWriteAt
+            if (lastCommandWriteAt != 0L && sinceLast in 0 until WRITE_PACING_MS) {
+                delay(WRITE_PACING_MS - sinceLast)
+            }
             writeLocked(characteristic, packet, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+                .also { lastCommandWriteAt = SystemClock.elapsedRealtime() }
         }
     }
 
@@ -477,6 +527,28 @@ class EyevueGattClient(
         } catch (_: Throwable) {
             // Permission loss during lifecycle cleanup should not escape.
         }
+    }
+
+    /**
+     * Vendor connection settings: MTU 512, 2M PHY and HIGH connection priority right after
+     * service discovery. Each request is best effort (older firmware or a busy controller may
+     * refuse one without failing the connection).
+     */
+    @SuppressLint("MissingPermission")
+    private fun requestLinkQuality(currentGatt: BluetoothGatt) {
+        val mtuRequested = runCatching { currentGatt.requestMtu(512) }.getOrDefault(false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                currentGatt.setPreferredPhy(
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_LE_2M_MASK,
+                    BluetoothDevice.PHY_OPTION_NO_PREFERRED,
+                )
+            }.onFailure { Log.w(TAG, "Eyevue 2M PHY request failed: ${it.message}") }
+        }
+        runCatching { currentGatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
+            .onFailure { Log.w(TAG, "Eyevue connection priority request failed: ${it.message}") }
+        Log.i(TAG, "Eyevue link quality requested: mtu512=$mtuRequested 2M PHY, priority HIGH")
     }
 
     private fun resolveCharacteristics(currentGatt: BluetoothGatt) {

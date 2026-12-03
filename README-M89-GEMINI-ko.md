@@ -35,7 +35,7 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 | `ai/live/GeminiLiveRelayReporter.kt` | `reservationId == "direct"`면 릴레이 호출 전부 차단 |
 | `shared/.../prefs/AssistantPrefs.kt` | `DirectGemini`, `DirectGeminiSecrets`(Keystore) 추가 |
 | `shared/.../ui/settings/SettingsScreen.kt`, `agent/DirectGeminiSettingsDestination.kt`, `ui/nav/AppRoute.kt` | 설정 화면 카드와 키 입력 UI |
-| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.1-m89g` |
+| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.2-m89g-photo` |
 | `.github/workflows/android-apk.yml` | ubuntu-latest에서 arm64 debug APK 빌드 → artifact + `apk-latest` 릴리스 |
 
 ## 요금·한도
@@ -45,6 +45,6 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 
 ## 아직 안 되는 것
 
-- **AI 사진(0x22/0x31 → AA15)**: M89-S 실기기에서 실패. Genimiro(HCI 스누프) 대조로 촬영 시퀀스를 확정한 뒤 2차 패치로 얹습니다. 음성·Live는 영향 없습니다.
+- **AI 사진(0x22/0x31 → AA15)**: Genimiro APK 정적 분석 결과를 반영한 2차 패치(2.5.2-m89g-photo)를 넣었지만 실기기 검증은 아직입니다. 연결 직후 핸드셰이크(0x64/0x95/0x55/0x59), 2M PHY·연결 우선순위, AA14→500 ms→AA15 구독, AI 세션(0x57) 후 0x22 0x31, 청크 간 6초/전체 30초 타임아웃, AA15 수신 진단 로그까지 들어갔습니다. `logcat -s EyevueGatt EyevueManager`로 확인하세요. 음성·Live는 영향 없습니다.
 - 릴레이 전용 기능(채팅 텍스트, 통역 플러그인 일부)은 직결 빌드에서 동작하지 않습니다.
 - 안경 마이크를 Live 입력으로 쓰는 2단계 패치는 아직 넣지 않았습니다(현재는 폰 마이크/SCO).
