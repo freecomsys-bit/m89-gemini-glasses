@@ -1,0 +1,262 @@
+package com.parkjunuk.m89assistant.live
+
+import android.content.Context
+import android.util.Log
+import com.parkjunuk.m89assistant.ble.GlassesManager
+import com.parkjunuk.m89assistant.prefs.AppPrefs
+import com.parkjunuk.m89assistant.prefs.AssistantMode
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * One place that ties the Live session, the glasses and what the screen shows.
+ *
+ * The Activity, the foreground service and the auto-photo path all go through here, so a session
+ * started for "지금 보는 것 물어보기" is the same session the mic button later stops.
+ */
+object LiveController : GeminiLiveSession.Listener {
+    data class TranscriptLine(val input: Boolean, val text: String, val atMillis: Long)
+
+    data class UiState(
+        val live: GeminiLiveSession.State = GeminiLiveSession.State.IDLE,
+        val detail: String = "",
+        val error: String? = null,
+        val transcript: List<TranscriptLine> = emptyList(),
+        val speaking: Boolean = false,
+        val capturingPhoto: Boolean = false,
+        val lastPhotoPath: String? = null,
+        val lastPhotoAtMillis: Long = 0L,
+        val mode: AssistantMode = AssistantMode.GENERAL,
+        /** True while the precise REST vision model is working on the last photo. */
+        val analyzing: Boolean = false,
+        val analysis: String? = null,
+        val analysisModel: String? = null,
+        val analysisError: String? = null,
+    )
+
+    private const val TAG = "LiveController"
+    private const val MAX_TRANSCRIPT_LINES = 40
+    private const val AUTO_PHOTO_MIN_INTERVAL_MS = 8_000L
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var appContext: Context? = null
+    private var session: GeminiLiveSession? = null
+    private var lastAutoPhotoAt = 0L
+
+    fun init(context: Context) {
+        if (appContext == null) {
+            val app = context.applicationContext
+            appContext = app
+            _state.update { it.copy(mode = AppPrefs.get(app).mode, lastPhotoPath = AppPrefs.get(app).lastPhotoPath) }
+        }
+    }
+
+    private fun context(): Context? = appContext
+
+    private fun prefs(): AppPrefs? = appContext?.let(AppPrefs::get)
+
+    /** Starts (or keeps) the session; the caller has already put the foreground service up. */
+    fun beginSession() {
+        val app = context() ?: return
+        val current = session
+        if (current != null &&
+            current.state != GeminiLiveSession.State.ERROR &&
+            current.state != GeminiLiveSession.State.IDLE
+        ) {
+            return
+        }
+        current?.stop()
+        val newSession = GeminiLiveSession(app, AppPrefs.get(app), this)
+        session = newSession
+        newSession.start()
+    }
+
+    fun endSession() {
+        session?.stop()
+        session = null
+        _state.update { it.copy(live = GeminiLiveSession.State.IDLE, detail = "", speaking = false) }
+    }
+
+    fun requestStop() {
+        context()?.let(LiveService::stop)
+        endSession()
+    }
+
+    /** The mic button: start listening, or stop everything. */
+    fun toggle() {
+        if (state.value.live == GeminiLiveSession.State.IDLE || state.value.live == GeminiLiveSession.State.ERROR) {
+            context()?.let(LiveService::start)
+        } else {
+            requestStop()
+        }
+    }
+
+    /** 📸: take one glasses photo and ask the model about it. */
+    fun askPhoto(question: String? = null) {
+        val app = context() ?: return
+        if (state.value.capturingPhoto) return
+        _state.update { it.copy(capturingPhoto = true, error = null) }
+        if (session == null) {
+            // The photo needs a session to answer in; start it while the shutter runs.
+            LiveService.start(app)
+        }
+        scope.launch {
+            try {
+                val jpeg = GlassesManager.get(app).capturePhotoForAi()
+                val path = savePhoto(app, jpeg)
+                _state.update {
+                    it.copy(
+                        capturingPhoto = false,
+                        lastPhotoPath = path,
+                        lastPhotoAtMillis = System.currentTimeMillis(),
+                    )
+                }
+                val mode = prefs()?.mode ?: AssistantMode.GENERAL
+                session?.askAboutPhoto(jpeg, question ?: mode.imagePrompt())
+                    ?: run {
+                        _state.update { it.copy(error = "Live 세션이 준비되지 않았습니다") }
+                    }
+            } catch (error: Exception) {
+                Log.w(TAG, "photo question failed: ${error.message}")
+                _state.update {
+                    it.copy(capturingPhoto = false, error = error.message ?: "사진 촬영에 실패했습니다")
+                }
+            }
+        }
+    }
+
+    /**
+     * 🔍 정밀 사진 분석: one glasses photo to a full vision model over REST, shown large and read
+     * aloud. It is deliberately separate from the realtime session, so a running Live session is
+     * stopped first — the TTS answer would otherwise be picked up by the Live microphone.
+     */
+    fun analyzePhoto() {
+        val app = context() ?: return
+        if (state.value.capturingPhoto || state.value.analyzing) return
+        if (state.value.live != GeminiLiveSession.State.IDLE) requestStop()
+        TtsSpeaker.stop()
+        _state.update {
+            it.copy(
+                capturingPhoto = true,
+                analyzing = true,
+                analysis = null,
+                analysisModel = null,
+                analysisError = null,
+                error = null,
+            )
+        }
+        scope.launch {
+            try {
+                val jpeg = GlassesManager.get(app).capturePhotoForAi()
+                val path = savePhoto(app, jpeg)
+                _state.update {
+                    it.copy(capturingPhoto = false, lastPhotoPath = path, lastPhotoAtMillis = System.currentTimeMillis())
+                }
+                val mode = prefs()?.mode ?: AssistantMode.GENERAL
+                val key = prefs()?.apiKey.orEmpty()
+                val result = VisionAnalyzer.analyze(key, jpeg, mode.analysisPrompt())
+                if (result.ok) {
+                    _state.update {
+                        it.copy(analyzing = false, analysis = result.text, analysisModel = result.model)
+                    }
+                    TtsSpeaker.speak(app, result.text)
+                } else {
+                    _state.update { it.copy(analyzing = false, analysisError = result.error ?: "분석에 실패했습니다") }
+                }
+            } catch (error: Exception) {
+                Log.w(TAG, "precise analysis failed: ${error.message}")
+                _state.update {
+                    it.copy(
+                        capturingPhoto = false,
+                        analyzing = false,
+                        analysisError = error.message ?: "사진 촬영에 실패했습니다",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Reads the last analysis again. */
+    fun repeatAnalysis() {
+        val app = context() ?: return
+        state.value.analysis?.let { TtsSpeaker.speak(app, it) }
+    }
+
+    fun dismissAnalysis() {
+        TtsSpeaker.stop()
+        _state.update { it.copy(analysis = null, analysisModel = null, analysisError = null) }
+    }
+
+    fun switchMode(mode: AssistantMode) {
+        appContext?.let { AppPrefs.get(it).mode = mode }
+        _state.update { it.copy(mode = mode) }
+        if (state.value.live == GeminiLiveSession.State.READY) {
+            session?.sendText("[모드 변경] ${mode.instruction()}")
+        }
+    }
+
+    fun sendTyped(text: String) {
+        session?.sendText(text) ?: run {
+            context()?.let(LiveService::start)
+            _state.update { it.copy(error = "세션을 여는 중입니다. 잠시 뒤 다시 시도하세요.") }
+        }
+    }
+
+    fun clearError() = _state.update { it.copy(error = null) }
+
+    fun refreshMode() {
+        val mode = prefs()?.mode ?: return
+        _state.update { it.copy(mode = mode) }
+    }
+
+    // ── GeminiLiveSession.Listener ───────────────────────────────────────────
+
+    override fun onState(state: GeminiLiveSession.State, detail: String) {
+        _state.update { it.copy(live = state, detail = detail) }
+    }
+
+    override fun onTranscript(input: Boolean, text: String) {
+        val line = TranscriptLine(input, text, System.currentTimeMillis())
+        _state.update { it.copy(transcript = (it.transcript + line).takeLast(MAX_TRANSCRIPT_LINES)) }
+    }
+
+    override fun onSpeechStart() {
+        val app = context() ?: return
+        val prefs = AppPrefs.get(app)
+        if (!prefs.autoPhotoOnSpeech) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoPhotoAt < AUTO_PHOTO_MIN_INTERVAL_MS) return
+        if (state.value.capturingPhoto) return
+        if (!GlassesManager.get(app).isConnected()) return
+        lastAutoPhotoAt = now
+        askPhoto()
+    }
+
+    override fun onError(message: String) {
+        _state.update { it.copy(error = message, speaking = false) }
+    }
+
+    override fun onSetupComplete() {
+        _state.update { it.copy(error = null) }
+    }
+
+    private fun savePhoto(context: Context, jpeg: ByteArray): String {
+        val dir = File(context.filesDir, "photos").apply { mkdirs() }
+        val file = File(dir, "glasses-${System.currentTimeMillis()}.jpg")
+        runCatching { file.writeBytes(jpeg) }
+        // Keep only the last dozen photos so the app stays small.
+        dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(12)?.forEach { it.delete() }
+        AppPrefs.get(context).lastPhotoPath = file.absolutePath
+        return file.absolutePath
+    }
+}

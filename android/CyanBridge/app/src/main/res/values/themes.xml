@@ -1,24 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.CyanBridgeManager" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <!-- CyanBridge AI branding (MVP) -->
-        <item name="colorPrimary">@color/cyan_accent</item>
-        <item name="colorPrimaryVariant">@color/card_bg</item>
-        <item name="colorSecondary">@color/cyan_accent</item>
-
-        <item name="android:windowBackground">@color/bg_dark</item>
-        <item name="android:statusBarColor">@color/bg_dark</item>
-        <item name="android:navigationBarColor">@color/card_bg</item>
-
-        <item name="windowActionBar">false</item>
-        <item name="windowNoTitle">true</item>
-    </style>
-
-    <!-- The Gemini Live start-failure report: a dimmed card over whatever is open, no history. -->
-    <style name="Theme.CyanBridgeManager.Dialog" parent="Theme.CyanBridgeManager">
-        <item name="android:windowIsTranslucent">true</item>
-        <item name="android:windowBackground">@android:color/transparent</item>
-        <item name="android:backgroundDimEnabled">true</item>
-        <item name="android:windowNoTitle">true</item>
+    <style name="Theme.M89Assistant" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0B0F14</item>
+        <item name="android:navigationBarColor">#0B0F14</item>
+        <item name="android:windowBackground">#0B0F14</item>
+        <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>

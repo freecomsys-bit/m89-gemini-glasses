@@ -69,6 +69,6 @@ if [ -n "${GH_TOKEN:-}" ]; then
   cp "$apk" m89-gemini-debug.apk
   gh release delete apk-latest --yes --cleanup-tag || true
   gh release create apk-latest m89-gemini-debug.apk \
-    --title "M89 Gemini APK (latest)" \
-    --notes "Debug APK, arm64-v8a, applicationId com.parkjunuk.m89gemini. Built from ${GITHUB_SHA:-local}."
+    --title "M89 비서 APK (latest)" \
+    --notes "Debug APK, arm64-v8a, applicationId com.parkjunuk.m89assistant (M89 비서 1.0.0-m89). Built from ${GITHUB_SHA:-local}."
 fi

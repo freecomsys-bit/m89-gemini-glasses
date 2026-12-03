@@ -1,0 +1,203 @@
+package com.parkjunuk.m89assistant.prefs
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import com.parkjunuk.m89assistant.live.TranslateLanguage
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * The personal Gemini API key, encrypted with an Android Keystore AES-GCM key before it is written
+ * to the app's preferences. The raw key never sits in a plain preference file or in a log.
+ */
+object SecretStore {
+    private const val KEY_ALIAS = "m89_assistant_api_key"
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+
+    private fun secretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    fun encrypt(plain: String): String? = runCatching {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val encrypted = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+    }.getOrNull()
+
+    fun decrypt(blob: String): String? = runCatching {
+        val bytes = Base64.decode(blob, Base64.NO_WRAP)
+        if (bytes.size <= IV_BYTES) {
+            null
+        } else {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                secretKey(),
+                GCMParameterSpec(TAG_BITS, bytes, 0, IV_BYTES),
+            )
+            String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES), Charsets.UTF_8)
+        }
+    }.getOrNull()
+}
+
+/** The app's settings: personal key, Live model/voice/language, one-touch mode and prompt. */
+class AppPrefs private constructor(context: Context) {
+    companion object {
+        const val DEFAULT_MODEL = "gemini-4-live"
+        const val DEFAULT_VOICE = "Kore"
+        const val DEFAULT_LANGUAGE = "ko-KR"
+
+        val MODELS = listOf(
+            "gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+        )
+        val VOICES = listOf("Kore", "Puck", "Charon", "Sulafat", "Fenrir", "Aoede", "Leda", "Orus")
+        val LANGUAGES = listOf(
+            "ko-KR" to "한국어",
+            "ja-JP" to "日本語",
+            "en-US" to "English",
+        )
+
+        val DEFAULT_SYSTEM_PROMPT = """
+            너는 박준욱 님의 AI 안경 비서다. 항상 한국어로, 또렷하고 짧게(보통 1~3문장) 말한다.
+            안경 사진이 함께 오면 가장 중요한 것부터 말하고, 필요하면 가격·메뉴·간판·표지판의 글자를 그대로 읽어 준다.
+            모르면 추측하지 말고 "확실하지 않습니다"라고 말한다. 의료·법률·금융은 단정하지 않는다.
+        """.trimIndent()
+
+        @Volatile
+        private var instance: AppPrefs? = null
+
+        fun get(context: Context): AppPrefs =
+            instance ?: synchronized(this) {
+                instance ?: AppPrefs(context.applicationContext).also { instance = it }
+            }
+    }
+
+    private val prefs = context.getSharedPreferences("m89_assistant", Context.MODE_PRIVATE)
+
+    var apiKey: String
+        get() = prefs.getString("api_key_enc", null)?.let(SecretStore::decrypt).orEmpty()
+        set(value) {
+            val trimmed = value.trim()
+            if (trimmed.isBlank()) {
+                prefs.edit().remove("api_key_enc").apply()
+            } else {
+                prefs.edit().putString("api_key_enc", SecretStore.encrypt(trimmed)).apply()
+            }
+        }
+
+    fun hasKey(): Boolean = apiKey.isNotBlank()
+
+    var model: String
+        get() = prefs.getString("model", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
+        set(value) = prefs.edit().putString("model", value.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }).apply()
+
+    var voice: String
+        get() = prefs.getString("voice", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE
+        set(value) = prefs.edit().putString("voice", value.trim().ifBlank { DEFAULT_VOICE }).apply()
+
+    var language: String
+        get() = prefs.getString("language", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
+        set(value) = prefs.edit().putString("language", value.trim().ifBlank { DEFAULT_LANGUAGE }).apply()
+
+    /** [AssistantMode.name]; the one-touch mode button writes this. */
+    var mode: AssistantMode
+        get() = runCatching { AssistantMode.valueOf(prefs.getString("mode", null) ?: "") }
+            .getOrDefault(AssistantMode.GENERAL)
+        set(value) = prefs.edit().putString("mode", value.name).apply()
+
+    var autoPhotoOnSpeech: Boolean
+        get() = prefs.getBoolean("auto_photo", false)
+        set(value) = prefs.edit().putBoolean("auto_photo", value).apply()
+
+    var customPrompt: String
+        get() = prefs.getString("custom_prompt", "").orEmpty()
+        set(value) = prefs.edit().putString("custom_prompt", value.trim().take(4_000)).apply()
+
+    /** Partner language of the interpreter tab. */
+    var translateLanguage: TranslateLanguage
+        get() = runCatching { TranslateLanguage.valueOf(prefs.getString("translate_lang", null) ?: "") }
+            .getOrDefault(TranslateLanguage.JAPANESE)
+        set(value) = prefs.edit().putString("translate_lang", value.name).apply()
+
+    var lastPhotoPath: String?
+        get() = prefs.getString("last_photo", null)
+        set(value) = prefs.edit().putString("last_photo", value).apply()
+
+    /** The prompt a Live session actually uses: the user's text plus the mode's instruction. */
+    fun systemPrompt(): String {
+        val base = customPrompt.ifBlank { AppPrefs.DEFAULT_SYSTEM_PROMPT }
+        return (base + "\n\n" + mode.instruction()).trim()
+    }
+
+    val systemPromptBase: String get() = customPrompt.ifBlank { AppPrefs.DEFAULT_SYSTEM_PROMPT }
+
+}
+
+/** The three one-touch modes on the main screen. */
+enum class AssistantMode {
+    GENERAL,
+    TRANSLATE_JA,
+    READ_MENU;
+
+    fun label(): String = when (this) {
+        GENERAL -> "일반 비서"
+        TRANSLATE_JA -> "일본어 통역"
+        READ_MENU -> "메뉴·가격 읽기"
+    }
+
+    fun emoji(): String = when (this) {
+        GENERAL -> "💬"
+        TRANSLATE_JA -> "🇯🇵"
+        READ_MENU -> "📖"
+    }
+
+    fun instruction(): String = when (this) {
+        GENERAL -> "지금은 일반 비서 모드다. 사용자의 말에 바로 답한다."
+        TRANSLATE_JA -> "지금은 한↔일 통역 모드다. 일본어로 들리면 자연스러운 일본어로 답하고 이어서 한국어로 한 줄 요약을 덧붙인다. 한국어로 들리면 자연스러운 일본어로 통역해 준다."
+        READ_MENU -> "지금은 메뉴·가격 읽기 모드다. 사진 속 메뉴와 가격을 위에서부터 빠짐없이 읽고, 한국어로 품목과 가격을 정리해 준다. 추천이 필요하면 가장 무난한 것 하나를 짚어 준다."
+    }
+
+    /** Prompt for the precise REST vision model: accuracy over conversation speed. */
+    fun analysisPrompt(): String = """
+        안경 카메라로 방금 찍은 사진이다. 사진에 실제로 보이는 것만 근거로, 한국어로 정확하고 자세하게 답해라.
+        - 먼저 한 문장으로 무엇을 보고 있는지 요약한다.
+        - 그다음 보이는 글자(메뉴, 가격, 간판, 안내문, 라벨)를 읽은 그대로 옮겨 적는다. 숫자와 단위를 틀리지 않는다.
+        - 가격이 있으면 품목과 가격을 짝지어 정리한다. 흐리거나 잘린 글자는 추측하지 말고 "흐려서 읽기 어려움"이라고 적는다.
+        - 마지막에 사용자가 바로 쓸 수 있는 핵심 조언을 한두 문장 덧붙인다.
+        ${when (this) {
+            GENERAL -> ""
+            TRANSLATE_JA -> "일본어 글은 원문과 한국어 번역을 함께 적는다."
+            READ_MENU -> "메뉴판이면 모든 항목과 가격을 빠짐없이 정리하고, 가장 무난한 메뉴 하나를 추천한다."
+        }}
+    """.trimIndent()
+
+    fun imagePrompt(): String = when (this) {
+        GENERAL -> "지금 안경으로 본 것을 설명해 줘."
+        TRANSLATE_JA -> "이 사진에 있는 일본어를 읽고 한국어로 번역해 줘. 메뉴나 안내문이면 자연스럽게 통역해 줘."
+        READ_MENU -> "이 사진의 메뉴와 가격을 읽고 한국어로 정리해 줘."
+    }
+}
