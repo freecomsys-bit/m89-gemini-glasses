@@ -423,7 +423,7 @@ class GeminiLiveClient(
         connectStage = STAGE_HANDSHAKE
         setState(
             if (session.reconnectAttempt == 0) GeminiLiveState.CONNECTING else GeminiLiveState.RECONNECTING,
-            "Connecting to Google",
+            if (routeFallbackTried) "Connecting to Google (retry on the default network route)" else "Connecting to Google",
         )
         imageTurns.onConnecting()
         val request = GeminiLiveProtocol.buildConnectRequest(
@@ -536,6 +536,14 @@ class GeminiLiveClient(
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (!session.active.get()) {
                 webSocket.close(1000, "stopped")
+                return
+            }
+            // A socket that a retry already replaced must not take the session back over (its setup
+            // would then be sent on a cancelled socket and fail the start for nothing).
+            val current = socket
+            if (current != null && current !== webSocket) {
+                Log.i(TAG, "Ignoring the open of a replaced Live socket")
+                runCatching { webSocket.close(1000, "replaced") }
                 return
             }
             socket = webSocket
