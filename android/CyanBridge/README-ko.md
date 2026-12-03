@@ -34,6 +34,9 @@ APK: `android/CyanBridge/app/build/outputs/apk/debug/app-debug.apk`
 
 ### 1.0.1-m89 변경
 
+- 서명 키를 프로젝트에 고정했습니다(`android/CyanBridge/debug.keystore`, 공개 디버그 키).
+  GitHub 러너는 빌드할 때마다 새 디버그 키를 만들어서, 그전에는 새 APK를 이전 APK 위에
+  설치할 수 없었습니다(설정·API 키를 매번 잃음).
 - 배포용 debug APK는 **R8 축소를 끄고** 빌드합니다(arm64 단일 ABI). 1.0.0-m89은 debug에서도
   R8 축소·난독화·최적화를 켠 채 배포했고, 실기기에서 탭을 열면 앱이 닫혔습니다. 케이블 없이
   확인할 수 없는 기기라 축소가 만드는 위험을 남기지 않습니다. 대신 파일은 8.9MB → 약 34MB입니다.
