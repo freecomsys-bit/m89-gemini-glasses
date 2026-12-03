@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import com.parkjunuk.m89assistant.MainActivity
 import com.parkjunuk.m89assistant.R
 
@@ -28,8 +29,12 @@ class LiveService : Service() {
         const val ACTION_STOP = "com.parkjunuk.m89assistant.live.STOP"
 
         fun start(context: Context) {
-            val intent = Intent(context, LiveService::class.java).setAction(ACTION_START)
-            context.startForegroundService(intent)
+            // Android 12+ throws when a foreground service may not start; the screen reports the
+            // failure instead of the process dying.
+            runCatching {
+                val intent = Intent(context, LiveService::class.java).setAction(ACTION_START)
+                context.startForegroundService(intent)
+            }.onFailure { Log.w("LiveService", "start failed: ${it.message}") }
         }
 
         fun stop(context: Context) {
@@ -48,19 +53,27 @@ class LiveService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                LiveController.endSession()
-                releaseWakeLock()
+        runCatching {
+            when (intent?.action) {
+                ACTION_STOP -> {
+                    LiveController.endSession()
+                    releaseWakeLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                else -> {
+                    startInForeground()
+                    LiveController.init(applicationContext)
+                    LiveController.beginSession()
+                    acquireWakeLock()
+                }
+            }
+        }.onFailure {
+            Log.w("LiveService", "start command failed: ${it.message}")
+            runCatching {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
-                return START_NOT_STICKY
-            }
-            else -> {
-                startInForeground()
-                LiveController.init(applicationContext)
-                LiveController.beginSession()
-                acquireWakeLock()
             }
         }
         return START_NOT_STICKY

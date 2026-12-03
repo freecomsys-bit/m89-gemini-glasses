@@ -31,3 +31,14 @@ CI(`.github/workflows/android-apk.yml` → `scripts/ci/build_apk.sh`)가 그대�
 ```
 
 APK: `android/CyanBridge/app/build/outputs/apk/debug/app-debug.apk`
+
+### 1.0.1-m89 변경
+
+- 배포용 debug APK는 **R8 축소를 끄고** 빌드합니다(arm64 단일 ABI). 1.0.0-m89은 debug에서도
+  R8 축소·난독화·최적화를 켠 채 배포했고, 실기기에서 탭을 열면 앱이 닫혔습니다. 케이블 없이
+  확인할 수 없는 기기라 축소가 만드는 위험을 남기지 않습니다. 대신 파일은 8.9MB → 약 34MB입니다.
+  release 빌드는 축소만 하고 이름 변경·최적화는 하지 않습니다(`-dontobfuscate -dontoptimize`).
+- 예기치 않게 앱이 닫히면 `CrashLog`가 스택을 기기에 저장하고, 다음 실행 때 복사할 수 있는
+  대화상자로 보여 줍니다(‘연결·설정’ 맨 아래 ‘마지막 오류 기록 보기’).
+- TTS·오디오 라우팅·블루투스·Keystore·환경설정 호출을 `runCatching`으로 감쌌습니다.
+- `원터치 모드`/`상대 언어` 칩 라벨을 짧게(일반·일본어·메뉴·가격) 바꾸고 한 줄로 고정했습니다.

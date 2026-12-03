@@ -52,19 +52,33 @@ object TranslateController {
     private var lastDirection: Direction? = null
 
     fun init(context: Context) {
-        if (appContext == null) {
-            appContext = context.applicationContext
-            _state.update { it.copy(target = AppPrefs.get(context.applicationContext).translateLanguage) }
-        }
+        runCatching {
+            if (appContext == null) {
+                appContext = context.applicationContext
+                _state.update { it.copy(target = AppPrefs.get(context.applicationContext).translateLanguage) }
+            }
+        }.onFailure { Log.w(TAG, "init failed: ${it.message}") }
     }
 
     fun setTarget(language: TranslateLanguage) {
-        appContext?.let { AppPrefs.get(it).translateLanguage = language }
-        _state.update { it.copy(target = language) }
+        runCatching {
+            appContext?.let { AppPrefs.get(it).translateLanguage = language }
+            _state.update { it.copy(target = language) }
+        }.onFailure { Log.w(TAG, "setTarget failed: ${it.message}") }
     }
 
     /** Starts recording, or stops and translates when that direction is already recording. */
     fun toggle(direction: Direction) {
+        runCatching { toggleInternal(direction) }.onFailure { error ->
+            Log.w(TAG, "toggle failed: ${error.message}")
+            runCatching { recorder.cancel() }
+            _state.update {
+                it.copy(recording = null, busy = false, micLevel = 0f, error = "통역을 시작하지 못했습니다: ${error.message}")
+            }
+        }
+    }
+
+    private fun toggleInternal(direction: Direction) {
         val app = appContext ?: return
         if (_state.value.busy) return
         if (_state.value.recording == direction) {
@@ -171,35 +185,45 @@ object TranslateController {
     }
 
     fun replay(direction: Direction) {
-        val app = appContext ?: return
-        val current = _state.value
-        when (direction) {
-            Direction.MINE -> current.myTranslation?.let { speakMyTranslation(app, it, current.target) }
-            Direction.PARTNER -> current.partnerTranslation?.let { speakPartnerTranslation(app, it) }
-        }
+        runCatching {
+            val app = appContext ?: return
+            val current = _state.value
+            when (direction) {
+                Direction.MINE -> current.myTranslation?.let { speakMyTranslation(app, it, current.target) }
+                Direction.PARTNER -> current.partnerTranslation?.let { speakPartnerTranslation(app, it) }
+            }
+        }.onFailure { Log.w(TAG, "replay failed: ${it.message}") }
     }
 
     fun stopEverything() {
-        autoStopJob?.cancel()
-        autoStopJob = null
-        recorder.cancel()
-        TtsSpeaker.stop()
-        appContext?.let { AudioRouting.release(it) }
-        _state.update { it.copy(recording = null, busy = false, micLevel = 0f, privateRoute = false) }
+        runCatching {
+            autoStopJob?.cancel()
+            autoStopJob = null
+            levelJob?.cancel()
+            levelJob = null
+            recorder.cancel()
+            TtsSpeaker.stop()
+            appContext?.let { AudioRouting.release(it) }
+            _state.update { it.copy(recording = null, busy = false, micLevel = 0f, privateRoute = false) }
+        }.onFailure { Log.w(TAG, "stopEverything failed: ${it.message}") }
     }
 
-    fun clearError() = _state.update { it.copy(error = null) }
+    fun clearError() {
+        runCatching { _state.update { it.copy(error = null) } }
+    }
 
     fun clearAll() {
         stopEverything()
-        _state.update {
-            it.copy(
-                myTranscript = null,
-                myTranslation = null,
-                partnerTranscript = null,
-                partnerTranslation = null,
-                error = null,
-            )
+        runCatching {
+            _state.update {
+                it.copy(
+                    myTranscript = null,
+                    myTranslation = null,
+                    partnerTranscript = null,
+                    partnerTranslation = null,
+                    error = null,
+                )
+            }
         }
     }
 }

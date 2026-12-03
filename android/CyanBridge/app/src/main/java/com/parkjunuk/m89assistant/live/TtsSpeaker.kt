@@ -33,6 +33,23 @@ object TtsSpeaker {
             onDone?.invoke()
             return
         }
+        runCatching { speakInternal(context.applicationContext, clean, languageTag, stream, onDone) }
+            .onFailure {
+                // A phone with no Korean TTS engine, not yet initialised, or busy: never let the
+                // speaker take the screen down, and always release the caller's route hook.
+                Log.w(TAG, "TTS failed: ${it.message}")
+                onDoneHook = null
+                runCatching { onDone?.invoke() }
+            }
+    }
+
+    private fun speakInternal(
+        context: Context,
+        clean: String,
+        languageTag: String,
+        stream: Int,
+        onDone: (() -> Unit)?,
+    ) {
         onDoneHook = onDone
         val engine = tts
         if (engine != null && ready) {
@@ -41,7 +58,7 @@ object TtsSpeaker {
         }
         pending = Pending(clean, languageTag, stream)
         if (engine != null) return
-        tts = TextToSpeech(context.applicationContext) { status ->
+        tts = TextToSpeech(context) { status ->
             ready = status == TextToSpeech.SUCCESS
             val current = tts
             if (!ready || current == null) {
@@ -50,42 +67,46 @@ object TtsSpeaker {
                 onDoneHook = null
                 return@TextToSpeech
             }
-            current.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
+            runCatching {
+                current.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
 
-                override fun onDone(utteranceId: String?) {
-                    val hook = onDoneHook
-                    onDoneHook = null
-                    hook?.invoke()
-                }
+                    override fun onDone(utteranceId: String?) {
+                        val hook = onDoneHook
+                        onDoneHook = null
+                        runCatching { hook?.invoke() }
+                    }
 
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    val hook = onDoneHook
-                    onDoneHook = null
-                    hook?.invoke()
-                }
-            })
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        val hook = onDoneHook
+                        onDoneHook = null
+                        runCatching { hook?.invoke() }
+                    }
+                })
+            }
             pending?.let { queued ->
                 pending = null
-                utter(current, queued.text, queued.languageTag, queued.stream)
+                runCatching { utter(current, queued.text, queued.languageTag, queued.stream) }
             }
         }
     }
 
     private fun utter(engine: TextToSpeech, text: String, languageTag: String, stream: Int) {
         runCatching { engine.language = Locale.forLanguageTag(languageTag) }
-        engine.setSpeechRate(0.95f)
+        runCatching { engine.setSpeechRate(0.95f) }
         val params = android.os.Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, stream)
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
         sequence++
-        val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "m89-$sequence")
+        val result = runCatching {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, "m89-$sequence")
+        }.getOrDefault(TextToSpeech.ERROR)
         if (result != TextToSpeech.SUCCESS) {
             val hook = onDoneHook
             onDoneHook = null
-            hook?.invoke()
+            runCatching { hook?.invoke() }
         }
     }
 

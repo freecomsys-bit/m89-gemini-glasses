@@ -139,6 +139,14 @@ class GlassesManager private constructor(private val appContext: Context) {
 
     @SuppressLint("MissingPermission")
     fun startScan() {
+        runCatching { startScanInternal() }.onFailure { error ->
+            Log.w(TAG, "scan failed: ${error.message}")
+            _state.update { state -> state.copy(scanning = false, error = "블루투스 검색 실패: ${error.message}") }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startScanInternal() {
         if (!hasScanPermission()) {
             _state.update { it.copy(error = "블루투스 검색 권한이 필요합니다") }
             return
@@ -189,6 +197,11 @@ class GlassesManager private constructor(private val appContext: Context) {
 
     @SuppressLint("MissingPermission")
     fun stopScan() {
+        runCatching { stopScanInternal() }.onFailure { error -> Log.w(TAG, "stopScan failed: ${error.message}") }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopScanInternal() {
         scanJob?.cancel()
         scanJob = null
         val callback = scanCallback ?: return
@@ -204,6 +217,15 @@ class GlassesManager private constructor(private val appContext: Context) {
     // ── connect ──────────────────────────────────────────────────────────────
 
     fun connect(address: String? = null, name: String? = null) {
+        runCatching { connectInternal(address, name) }.onFailure { error ->
+            Log.w(TAG, "connect failed: ${error.message}")
+            _state.update { state ->
+                state.copy(connection = GlassesState.Connection.ERROR, error = "안경 연결 실패: ${error.message}")
+            }
+        }
+    }
+
+    private fun connectInternal(address: String?, name: String?) {
         val target = (address ?: _state.value.address)?.trim().orEmpty()
         if (target.isBlank()) {
             _state.update { it.copy(error = "연결할 안경을 먼저 검색하세요") }
@@ -244,6 +266,10 @@ class GlassesManager private constructor(private val appContext: Context) {
     }
 
     fun disconnect() {
+        runCatching { disconnectInternal() }.onFailure { error -> Log.w(TAG, "disconnect failed: ${error.message}") }
+    }
+
+    private fun disconnectInternal() {
         connectJob?.cancel()
         connectJob = null
         batteryJob?.cancel()
@@ -289,9 +315,14 @@ class GlassesManager private constructor(private val appContext: Context) {
     /** 📸 일반 사진 찍기: `AB 55 00 03 22 30 52`, saved to the glasses' own storage. */
     fun takeManualPhoto() {
         scope.launch {
-            val sent = sendNow(EyevueProtocol.buildManualPhotoPacket(), "take photo")
-            _state.update {
-                it.copy(cameraNotice = if (sent) "안경에 사진을 저장했습니다" else "사진 명령을 보내지 못했습니다")
+            runCatching {
+                val sent = sendNow(EyevueProtocol.buildManualPhotoPacket(), "take photo")
+                _state.update {
+                    it.copy(cameraNotice = if (sent) "안경에 사진을 저장했습니다" else "사진 명령을 보내지 못했습니다")
+                }
+            }.onFailure { error ->
+                Log.w(TAG, "take photo failed: ${error.message}")
+                _state.update { state -> state.copy(cameraNotice = "사진 명령을 보내지 못했습니다: ${error.message}") }
             }
         }
     }
@@ -299,17 +330,22 @@ class GlassesManager private constructor(private val appContext: Context) {
     /** 🎥 동영상 녹화 시작/중지: cmd `0x23` / `0x24`, payload 0. */
     fun toggleVideoRecording() {
         scope.launch {
-            val start = !_state.value.isRecording
-            val packet = if (start) EyevueProtocol.buildStartVideoPacket() else EyevueProtocol.buildStopVideoPacket()
-            if (sendNow(packet, if (start) "start recording" else "stop recording")) {
-                _state.update {
-                    it.copy(
-                        isRecording = start,
-                        cameraNotice = if (start) "녹화를 시작했습니다" else "녹화를 멈췄습니다",
-                    )
+            runCatching {
+                val start = !_state.value.isRecording
+                val packet = if (start) EyevueProtocol.buildStartVideoPacket() else EyevueProtocol.buildStopVideoPacket()
+                if (sendNow(packet, if (start) "start recording" else "stop recording")) {
+                    _state.update {
+                        it.copy(
+                            isRecording = start,
+                            cameraNotice = if (start) "녹화를 시작했습니다" else "녹화를 멈췄습니다",
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(cameraNotice = "녹화 명령을 보내지 못했습니다") }
                 }
-            } else {
-                _state.update { it.copy(cameraNotice = "녹화 명령을 보내지 못했습니다") }
+            }.onFailure { error ->
+                Log.w(TAG, "recording toggle failed: ${error.message}")
+                _state.update { state -> state.copy(cameraNotice = "녹화 명령을 보내지 못했습니다: ${error.message}") }
             }
         }
     }

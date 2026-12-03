@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,6 +34,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.m89assistant.ble.GlassesState
@@ -260,19 +262,34 @@ internal fun AnalysisCard(
 @Composable
 private fun ModeCard(selected: AssistantMode, onMode: (AssistantMode) -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("원터치 모드", fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 AssistantMode.entries.forEach { mode ->
-                    val chosen = selected == mode
-                    if (chosen) {
-                        Button(onClick = { }, enabled = false, modifier = Modifier.weight(1f)) {
-                            Text("${mode.emoji()} ${mode.label()}", fontSize = 11.sp, maxLines = 1)
-                        }
+                    val chip: @Composable () -> Unit = {
+                        Text(
+                            "${mode.emoji()} ${mode.shortLabel()}",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (selected == mode) {
+                        Button(
+                            onClick = { },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                        ) { chip() }
                     } else {
-                        OutlinedButton(onClick = { onMode(mode) }, modifier = Modifier.weight(1f)) {
-                            Text("${mode.emoji()} ${mode.label()}", fontSize = 11.sp, maxLines = 1)
-                        }
+                        OutlinedButton(
+                            onClick = { onMode(mode) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                        ) { chip() }
                     }
                 }
             }

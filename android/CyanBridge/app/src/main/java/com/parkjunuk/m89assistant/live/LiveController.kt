@@ -54,11 +54,13 @@ object LiveController : GeminiLiveSession.Listener {
     private var lastAutoPhotoAt = 0L
 
     fun init(context: Context) {
-        if (appContext == null) {
-            val app = context.applicationContext
-            appContext = app
-            _state.update { it.copy(mode = AppPrefs.get(app).mode, lastPhotoPath = AppPrefs.get(app).lastPhotoPath) }
-        }
+        runCatching {
+            if (appContext == null) {
+                val app = context.applicationContext
+                appContext = app
+                _state.update { it.copy(mode = AppPrefs.get(app).mode, lastPhotoPath = AppPrefs.get(app).lastPhotoPath) }
+            }
+        }.onFailure { Log.w(TAG, "init failed: ${it.message}") }
     }
 
     private fun context(): Context? = appContext
@@ -94,15 +96,29 @@ object LiveController : GeminiLiveSession.Listener {
 
     /** The mic button: start listening, or stop everything. */
     fun toggle() {
-        if (state.value.live == GeminiLiveSession.State.IDLE || state.value.live == GeminiLiveSession.State.ERROR) {
-            context()?.let(LiveService::start)
-        } else {
-            requestStop()
+        runCatching {
+            if (state.value.live == GeminiLiveSession.State.IDLE || state.value.live == GeminiLiveSession.State.ERROR) {
+                context()?.let(LiveService::start)
+            } else {
+                requestStop()
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "toggle failed: ${error.message}")
+            _state.update { state -> state.copy(error = "실시간 대화를 시작하지 못했습니다: ${error.message}") }
         }
     }
 
     /** 📸: take one glasses photo and ask the model about it. */
     fun askPhoto(question: String? = null) {
+        runCatching { askPhotoInternal(question) }.onFailure { error ->
+            Log.w(TAG, "askPhoto failed: ${error.message}")
+            _state.update { state ->
+                state.copy(capturingPhoto = false, error = "사진 촬영을 시작하지 못했습니다: ${error.message}")
+            }
+        }
+    }
+
+    private fun askPhotoInternal(question: String?) {
         val app = context() ?: return
         if (state.value.capturingPhoto) return
         _state.update { it.copy(capturingPhoto = true, error = null) }
@@ -141,6 +157,15 @@ object LiveController : GeminiLiveSession.Listener {
      * stopped first — the TTS answer would otherwise be picked up by the Live microphone.
      */
     fun analyzePhoto() {
+        runCatching { analyzePhotoInternal() }.onFailure { error ->
+            Log.w(TAG, "analyzePhoto failed: ${error.message}")
+            _state.update { state ->
+                state.copy(capturingPhoto = false, analyzing = false, analysisError = "분석을 시작하지 못했습니다: ${error.message}")
+            }
+        }
+    }
+
+    private fun analyzePhotoInternal() {
         val app = context() ?: return
         if (state.value.capturingPhoto || state.value.analyzing) return
         if (state.value.live != GeminiLiveSession.State.IDLE) requestStop()
@@ -188,20 +213,29 @@ object LiveController : GeminiLiveSession.Listener {
 
     /** Reads the last analysis again. */
     fun repeatAnalysis() {
-        val app = context() ?: return
-        state.value.analysis?.let { TtsSpeaker.speak(app, it) }
+        runCatching {
+            val app = context() ?: return
+            state.value.analysis?.let { TtsSpeaker.speak(app, it) }
+        }.onFailure { Log.w(TAG, "repeatAnalysis failed: ${it.message}") }
     }
 
     fun dismissAnalysis() {
-        TtsSpeaker.stop()
-        _state.update { it.copy(analysis = null, analysisModel = null, analysisError = null) }
+        runCatching {
+            TtsSpeaker.stop()
+            _state.update { it.copy(analysis = null, analysisModel = null, analysisError = null) }
+        }
     }
 
     fun switchMode(mode: AssistantMode) {
-        appContext?.let { AppPrefs.get(it).mode = mode }
-        _state.update { it.copy(mode = mode) }
-        if (state.value.live == GeminiLiveSession.State.READY) {
-            session?.sendText("[모드 변경] ${mode.instruction()}")
+        runCatching {
+            appContext?.let { AppPrefs.get(it).mode = mode }
+            _state.update { it.copy(mode = mode) }
+            if (state.value.live == GeminiLiveSession.State.READY) {
+                session?.sendText("[모드 변경] ${mode.instruction()}")
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "switchMode failed: ${error.message}")
+            _state.update { state -> state.copy(mode = mode) }
         }
     }
 

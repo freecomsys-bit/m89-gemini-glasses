@@ -38,7 +38,11 @@ object AudioRouting {
     /** Returns true when a Bluetooth device actually took the audio. */
     fun glasses(context: Context): Boolean {
         val manager = audioManager(context) ?: return false
-        val bluetooth = bluetoothOutput(manager)
+        // Listing the communication devices touches the audio service and the BLE stack; a phone
+        // without the BLUETOOTH_CONNECT grant throws here, so the lookup itself is guarded.
+        val bluetooth = runCatching { bluetoothOutput(manager) }
+            .onFailure { Log.w(TAG, "bluetooth lookup failed: ${it.message}") }
+            .getOrNull()
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 manager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -91,12 +95,12 @@ object AudioRouting {
             return candidates.firstOrNull { it.type in types }
         }
         @Suppress("DEPRECATION")
-        val devices = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val devices = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return null
         return devices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
         }
     }
 
     private fun audioManager(context: Context): AudioManager? =
-        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
 }

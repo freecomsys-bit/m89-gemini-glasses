@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -16,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -25,7 +27,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -34,17 +38,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.parkjunuk.m89assistant.CrashLog
 import com.parkjunuk.m89assistant.ble.GlassesState
 import com.parkjunuk.m89assistant.live.LiveProbe
 import com.parkjunuk.m89assistant.prefs.AppPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import android.widget.Toast
 
 /** Tab 4 — glasses connection plus the app's Gemini settings. */
 @Composable
@@ -58,7 +66,10 @@ fun SettingsTab(
     onDisconnect: () -> Unit,
     onPromptChanged: () -> Unit,
 ) {
-    var keyDraft by remember { mutableStateOf(prefs.apiKey) }
+    // The API key lives behind Android Keystore: read it off the main thread so opening this tab
+    // never blocks on (or dies with) the Keystore.
+    var keyDraft by remember { mutableStateOf("") }
+    var keyTouched by remember { mutableStateOf(false) }
     var model by remember { mutableStateOf(prefs.model) }
     var voice by remember { mutableStateOf(prefs.voice) }
     var language by remember { mutableStateOf(prefs.language) }
@@ -68,7 +79,14 @@ fun SettingsTab(
     var keyResult by remember { mutableStateOf<String?>(null) }
     var keyResultOk by remember { mutableStateOf(false) }
     var savedNote by remember { mutableStateOf<String?>(null) }
+    var crashReport by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(Unit) {
+        runCatching { withContext(Dispatchers.IO) { prefs.apiKey } }
+            .onSuccess { stored -> if (!keyTouched) keyDraft = stored }
+    }
 
     Column(
         modifier = Modifier
@@ -91,7 +109,7 @@ fun SettingsTab(
                 )
                 OutlinedTextField(
                     value = keyDraft,
-                    onValueChange = { keyDraft = it; savedNote = null },
+                    onValueChange = { keyDraft = it; keyTouched = true; savedNote = null },
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("API 키 (AIza…)") },
                     singleLine = true,
@@ -224,11 +242,44 @@ fun SettingsTab(
         }
 
         Text(
-            "M89 비서 1.0.0-m89 · com.parkjunuk.m89assistant\n안경 m89-s21c5 · Gemini Live 직접 연결",
+            "M89 비서 1.0.1-m89 · com.parkjunuk.m89assistant\n안경 m89-s21c5 · Gemini Live 직접 연결",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = {
+                val report = runCatching { CrashLog.last(context) }.getOrNull()
+                if (report == null) {
+                    Toast.makeText(context, "저장된 오류 기록이 없습니다", Toast.LENGTH_SHORT).show()
+                } else {
+                    crashReport = report
+                }
+            }) { Text("마지막 오류 기록 보기", fontSize = 13.sp) }
+        }
         Spacer(Modifier.height(16.dp))
+    }
+
+    crashReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = { crashReport = null },
+            title = { Text("마지막 오류 기록") },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        report,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    CrashLog.copy(context, report)
+                    Toast.makeText(context, "오류 기록을 복사했습니다", Toast.LENGTH_SHORT).show()
+                }) { Text("복사") }
+            },
+            dismissButton = { TextButton(onClick = { crashReport = null }) { Text("닫기") } },
+        )
     }
 }
 

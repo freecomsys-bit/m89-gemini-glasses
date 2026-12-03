@@ -98,54 +98,65 @@ class AppPrefs private constructor(context: Context) {
 
     private val prefs = context.getSharedPreferences("m89_assistant", Context.MODE_PRIVATE)
 
+    // Every read is defensive: a preference file that a partial write or an OS upgrade left odd
+    // must not throw while a Compose screen is reading it.
+    private fun str(key: String): String? = runCatching { prefs.getString(key, null) }.getOrNull()
+
+    private fun flag(key: String, fallback: Boolean): Boolean =
+        runCatching { prefs.getBoolean(key, fallback) }.getOrDefault(fallback)
+
+    private fun write(block: android.content.SharedPreferences.Editor.() -> Unit) {
+        runCatching { prefs.edit().apply(block).apply() }
+    }
+
     var apiKey: String
-        get() = prefs.getString("api_key_enc", null)?.let(SecretStore::decrypt).orEmpty()
-        set(value) {
+        get() = runCatching { str("api_key_enc")?.let(SecretStore::decrypt) }.getOrNull().orEmpty()
+        set(value) = write {
             val trimmed = value.trim()
             if (trimmed.isBlank()) {
-                prefs.edit().remove("api_key_enc").apply()
+                remove("api_key_enc")
             } else {
-                prefs.edit().putString("api_key_enc", SecretStore.encrypt(trimmed)).apply()
+                SecretStore.encrypt(trimmed)?.let { putString("api_key_enc", it) }
             }
         }
 
     fun hasKey(): Boolean = apiKey.isNotBlank()
 
     var model: String
-        get() = prefs.getString("model", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
-        set(value) = prefs.edit().putString("model", value.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }).apply()
+        get() = str("model")?.takeIf { it.isNotBlank() } ?: DEFAULT_MODEL
+        set(value) = write { putString("model", value.trim().removePrefix("models/").ifBlank { DEFAULT_MODEL }) }
 
     var voice: String
-        get() = prefs.getString("voice", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE
-        set(value) = prefs.edit().putString("voice", value.trim().ifBlank { DEFAULT_VOICE }).apply()
+        get() = str("voice")?.takeIf { it.isNotBlank() } ?: DEFAULT_VOICE
+        set(value) = write { putString("voice", value.trim().ifBlank { DEFAULT_VOICE }) }
 
     var language: String
-        get() = prefs.getString("language", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
-        set(value) = prefs.edit().putString("language", value.trim().ifBlank { DEFAULT_LANGUAGE }).apply()
+        get() = str("language")?.takeIf { it.isNotBlank() } ?: DEFAULT_LANGUAGE
+        set(value) = write { putString("language", value.trim().ifBlank { DEFAULT_LANGUAGE }) }
 
     /** [AssistantMode.name]; the one-touch mode button writes this. */
     var mode: AssistantMode
-        get() = runCatching { AssistantMode.valueOf(prefs.getString("mode", null) ?: "") }
+        get() = runCatching { AssistantMode.valueOf(str("mode") ?: "") }
             .getOrDefault(AssistantMode.GENERAL)
-        set(value) = prefs.edit().putString("mode", value.name).apply()
+        set(value) = write { putString("mode", value.name) }
 
     var autoPhotoOnSpeech: Boolean
-        get() = prefs.getBoolean("auto_photo", false)
-        set(value) = prefs.edit().putBoolean("auto_photo", value).apply()
+        get() = flag("auto_photo", false)
+        set(value) = write { putBoolean("auto_photo", value) }
 
     var customPrompt: String
-        get() = prefs.getString("custom_prompt", "").orEmpty()
-        set(value) = prefs.edit().putString("custom_prompt", value.trim().take(4_000)).apply()
+        get() = str("custom_prompt").orEmpty()
+        set(value) = write { putString("custom_prompt", value.trim().take(4_000)) }
 
     /** Partner language of the interpreter tab. */
     var translateLanguage: TranslateLanguage
-        get() = runCatching { TranslateLanguage.valueOf(prefs.getString("translate_lang", null) ?: "") }
+        get() = runCatching { TranslateLanguage.valueOf(str("translate_lang") ?: "") }
             .getOrDefault(TranslateLanguage.JAPANESE)
-        set(value) = prefs.edit().putString("translate_lang", value.name).apply()
+        set(value) = write { putString("translate_lang", value.name) }
 
     var lastPhotoPath: String?
-        get() = prefs.getString("last_photo", null)
-        set(value) = prefs.edit().putString("last_photo", value).apply()
+        get() = str("last_photo")
+        set(value) = write { putString("last_photo", value) }
 
     /** The prompt a Live session actually uses: the user's text plus the mode's instruction. */
     fun systemPrompt(): String {
@@ -167,6 +178,13 @@ enum class AssistantMode {
         GENERAL -> "일반 비서"
         TRANSLATE_JA -> "일본어 통역"
         READ_MENU -> "메뉴·가격 읽기"
+    }
+
+    /** Chip-sized name for the one-touch row: it has to fit on one line in a third of the screen. */
+    fun shortLabel(): String = when (this) {
+        GENERAL -> "일반"
+        TRANSLATE_JA -> "일본어"
+        READ_MENU -> "메뉴·가격"
     }
 
     fun emoji(): String = when (this) {

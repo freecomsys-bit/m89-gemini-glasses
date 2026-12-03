@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -15,7 +17,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
@@ -34,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -93,26 +100,36 @@ private fun AppRoot() {
     var permissionsOk by remember { mutableStateOf(hasAllPermissions(context)) }
     var tabName by rememberSaveable { mutableStateOf(Tab.CHAT.name) }
     val tab = runCatching { Tab.valueOf(tabName) }.getOrDefault(Tab.CHAT)
+    var crashReport by remember { mutableStateOf<String?>(null) }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permissionsOk = hasAllPermissions(context)
-        if (permissionsOk) manager.autoConnectIfPossible()
+        if (permissionsOk) runCatching { manager.autoConnectIfPossible() }
     }
 
+    // Read the last crash off the main thread: it is a small file, but the screen must not wait.
     LaunchedEffect(Unit) {
-        TranslateController.init(context)
+        runCatching { TranslateController.init(context) }
+            .onFailure { Log.w("MainActivity", "translate init failed: ${it.message}") }
+        crashReport = runCatching { CrashLog.last(context) }.getOrNull()
         if (!hasAllPermissions(context)) launcher.launch(requiredPermissions().toTypedArray())
     }
     LaunchedEffect(permissionsOk) {
-        if (permissionsOk) manager.autoConnectIfPossible()
-    }
-    LaunchedEffect(tab) {
-        if (tab != Tab.TRANSLATE) TranslateController.stopEverything()
+        if (permissionsOk) runCatching { manager.autoConnectIfPossible() }
     }
 
     val glasses by manager.state.collectAsState()
     val live by LiveController.state.collectAsState()
     val translate by TranslateController.state.collectAsState()
+
+    /** Tab changes go through here, so nothing a controller does can take the screen down. */
+    fun selectTab(next: Tab) {
+        if (next == tab) return
+        runCatching {
+            tabName = next.name
+            if (next != Tab.TRANSLATE) TranslateController.stopEverything()
+        }.onFailure { Log.w("MainActivity", "tab switch to ${next.name} failed: ${it.message}") }
+    }
 
     Scaffold(
         bottomBar = {
@@ -120,7 +137,7 @@ private fun AppRoot() {
                 Tab.entries.forEach { item ->
                     NavigationBarItem(
                         selected = tab == item,
-                        onClick = { tabName = item.name },
+                        onClick = { selectTab(item) },
                         icon = { Text(item.emoji, fontSize = 18.sp) },
                         label = { Text(item.label, fontSize = 11.sp) },
                     )
@@ -138,41 +155,45 @@ private fun AppRoot() {
                         glasses = glasses,
                         live = live,
                         onConnect = {
-                            if (glasses.address == null) manager.startScan()
-                            else manager.connect(glasses.address, glasses.deviceName)
+                            runCatching {
+                                if (glasses.address == null) manager.startScan()
+                                else manager.connect(glasses.address, glasses.deviceName)
+                            }
                         },
                         onToggleLive = {
-                            if (permissionsOk) LiveController.toggle()
+                            if (permissionsOk) runCatching { LiveController.toggle() }
                             else launcher.launch(requiredPermissions().toTypedArray())
                         },
                         onAskPhoto = { askPhoto(permissionsOk, glasses, manager) { launcher.launch(it) } },
                         onAnalyzePrecise = { analyzePhoto(permissionsOk, glasses, manager) { launcher.launch(it) } },
-                        onRepeatAnalysis = { LiveController.repeatAnalysis() },
-                        onDismissAnalysis = { LiveController.dismissAnalysis() },
-                        onMode = { mode -> LiveController.switchMode(mode) },
-                        onDismissError = { LiveController.clearError() },
+                        onRepeatAnalysis = { runCatching { LiveController.repeatAnalysis() } },
+                        onDismissAnalysis = { runCatching { LiveController.dismissAnalysis() } },
+                        onMode = { mode -> runCatching { LiveController.switchMode(mode) } },
+                        onDismissError = { runCatching { LiveController.clearError() } },
                     )
 
                     Tab.TRANSLATE -> TranslateTab(
                         state = translate,
-                        onTarget = { TranslateController.setTarget(it) },
+                        onTarget = { runCatching { TranslateController.setTarget(it) } },
                         onToggle = { direction ->
-                            if (permissionsOk) TranslateController.toggle(direction)
+                            if (permissionsOk) runCatching { TranslateController.toggle(direction) }
                             else launcher.launch(requiredPermissions().toTypedArray())
                         },
-                        onReplay = { TranslateController.replay(it) },
-                        onClear = { TranslateController.clearAll() },
-                        onDismissError = { TranslateController.clearError() },
+                        onReplay = { runCatching { TranslateController.replay(it) } },
+                        onClear = { runCatching { TranslateController.clearAll() } },
+                        onDismissError = { runCatching { TranslateController.clearError() } },
                     )
 
                     Tab.CAMERA -> CameraTab(
                         glasses = glasses,
                         onConnect = {
-                            if (glasses.address == null) manager.startScan()
-                            else manager.connect(glasses.address, glasses.deviceName)
+                            runCatching {
+                                if (glasses.address == null) manager.startScan()
+                                else manager.connect(glasses.address, glasses.deviceName)
+                            }
                         },
-                        onTakePhoto = { manager.takeManualPhoto() },
-                        onToggleRecording = { manager.toggleVideoRecording() },
+                        onTakePhoto = { runCatching { manager.takeManualPhoto() } },
+                        onToggleRecording = { runCatching { manager.toggleVideoRecording() } },
                     )
 
                     Tab.SETTINGS -> SettingsTab(
@@ -180,15 +201,57 @@ private fun AppRoot() {
                         prefs = prefs,
                         hasPermissions = permissionsOk,
                         onRequestPermissions = { launcher.launch(requiredPermissions().toTypedArray()) },
-                        onScan = { manager.startScan() },
-                        onConnect = { address, name -> manager.connect(address, name) },
-                        onDisconnect = { manager.disconnect() },
+                        onScan = { runCatching { manager.startScan() } },
+                        onConnect = { address, name -> runCatching { manager.connect(address, name) } },
+                        onDisconnect = { runCatching { manager.disconnect() } },
                         onPromptChanged = {},
                     )
                 }
             }
         }
+        crashReport?.let { report ->
+            CrashDialog(
+                report = report,
+                onClose = {
+                    runCatching { CrashLog.clear(context) }
+                    crashReport = null
+                },
+            )
+        }
     }
+}
+
+/** The report of the last crash, with the 복사 button the phone has no other way to give us. */
+@Composable
+private fun CrashDialog(report: String, onClose: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("앱이 한 번 종료되었습니다") },
+        text = {
+            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    "아래 기록을 '복사'로 복사해 보내 주시면 원인을 바로 찾을 수 있습니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    report,
+                    modifier = Modifier.padding(top = 8.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    CrashLog.copy(context, report)
+                    Toast.makeText(context, "오류 기록을 복사했습니다", Toast.LENGTH_SHORT).show()
+                },
+            ) { Text("복사") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("닫기") } },
+    )
 }
 
 private fun askPhoto(
@@ -197,13 +260,15 @@ private fun askPhoto(
     manager: GlassesManager,
     requestPermissions: (Array<String>) -> Unit,
 ) {
-    when {
-        !permissionsOk -> requestPermissions(requiredPermissions().toTypedArray())
-        glasses.connection != GlassesState.Connection.CONNECTED -> {
-            LiveController.clearError()
-            manager.startScan()
+    runCatching {
+        when {
+            !permissionsOk -> requestPermissions(requiredPermissions().toTypedArray())
+            glasses.connection != GlassesState.Connection.CONNECTED -> {
+                LiveController.clearError()
+                manager.startScan()
+            }
+            else -> LiveController.askPhoto()
         }
-        else -> LiveController.askPhoto()
     }
 }
 
@@ -213,13 +278,15 @@ private fun analyzePhoto(
     manager: GlassesManager,
     requestPermissions: (Array<String>) -> Unit,
 ) {
-    when {
-        !permissionsOk -> requestPermissions(requiredPermissions().toTypedArray())
-        glasses.connection != GlassesState.Connection.CONNECTED -> {
-            LiveController.clearError()
-            manager.startScan()
+    runCatching {
+        when {
+            !permissionsOk -> requestPermissions(requiredPermissions().toTypedArray())
+            glasses.connection != GlassesState.Connection.CONNECTED -> {
+                LiveController.clearError()
+                manager.startScan()
+            }
+            else -> LiveController.analyzePhoto()
         }
-        else -> LiveController.analyzePhoto()
     }
 }
 

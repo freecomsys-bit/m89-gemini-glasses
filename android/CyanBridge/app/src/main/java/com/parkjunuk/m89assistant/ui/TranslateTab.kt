@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.m89assistant.live.TranslateController
@@ -106,16 +108,32 @@ private fun LanguagePicker(selected: TranslateLanguage, onTarget: (TranslateLang
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("상대 언어", fontWeight = FontWeight.SemiBold)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 TranslateLanguage.entries.forEach { language ->
+                    val chip: @Composable () -> Unit = {
+                        Text(
+                            "${language.flag} ${language.label}",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     if (language == selected) {
-                        Button(onClick = { }, enabled = false, modifier = Modifier.weight(1f)) {
-                            Text("${language.flag} ${language.label}", fontSize = 13.sp)
-                        }
+                        Button(
+                            onClick = { },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                        ) { chip() }
                     } else {
-                        OutlinedButton(onClick = { onTarget(language) }, modifier = Modifier.weight(1f)) {
-                            Text("${language.flag} ${language.label}", fontSize = 13.sp)
-                        }
+                        OutlinedButton(
+                            onClick = { onTarget(language) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+                        ) { chip() }
                     }
                 }
             }
