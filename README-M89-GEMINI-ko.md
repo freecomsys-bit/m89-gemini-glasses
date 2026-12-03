@@ -35,7 +35,7 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 | `ai/live/GeminiLiveRelayReporter.kt` | `reservationId == "direct"`면 릴레이 호출 전부 차단 |
 | `shared/.../prefs/AssistantPrefs.kt` | `DirectGemini`, `DirectGeminiSecrets`(Keystore) 추가 |
 | `shared/.../ui/settings/SettingsScreen.kt`, `agent/DirectGeminiSettingsDestination.kt`, `ui/nav/AppRoute.kt` | 설정 화면 카드와 키 입력 UI |
-| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.4-m89g-fix` |
+| `app/build.gradle` | `applicationId` 분리, `versionName 2.5.5-m89g-rx` |
 | `.github/workflows/android-apk.yml` | ubuntu-latest에서 arm64 debug APK 빌드 → artifact + `apk-latest` 릴리스 |
 
 ## 요금·한도
@@ -45,6 +45,6 @@ CyanBridge 계정·릴레이 서버 없이 Gemini Live(실시간 음성 대화)�
 
 ## 아직 안 되는 것
 
-- **AI 사진(0x22/0x31 → AA15)**: 4차 패치(2.5.4-m89g-fix)는 촬영이 `Glasses are busy with another operation`으로 막히던 문제를 고쳤습니다. 원인은 안경이 아니라 앱의 **안경 사용권(세션 락)** 이었습니다. HeyCyan SDK 전용 명령(0x02 0x01 0x0b, 자기 AI 오디오 정지)을 EyeVue가 선택된 상태에서도 보냈고, 그 링크가 없어 명령이 조용히 버려지면서 응답 콜백이 영영 오지 않아 **일회성 사용권이 영구히 잠겼습니다**. 이제 (1) EyeVue/TuneBuds에서는 HeyCyan 전용 명령을 보내지 않고, (2) 일회성 사용권에는 수명(18초)이 붙어 응답이 없으면 스스로 반납되며, (3) EyeVue가 연결되면 남아 있던 HeyCyan 일회성 사용권을 정리합니다. 막힐 경우 실패 문구에 `lease=… bg=[…]`로 **누가 잡고 있는지와 잡은 시간**이 함께 표시됩니다. 진단 요약에는 `link=connected/gatt=open/chr=ok/mtu=512`(실제 GATT가 살아있는지)와 `err=`(촬영 시작 시 초기화, 경과 시간 표시)가 추가됐습니다. 사진 자체가 AA15로 오는지는 여전히 실기기 검증이 필요합니다.
+- **AI 사진(0x22/0x31 → AA15)**: 5차 패치(2.5.5-m89g-rx)에서 안경이 실제 사진 13,762바이트(30패킷)를 AA15로 보내는 것까지 확인했고, 그 바이트의 프레임 형식을 Genimiro APK의 `v05` 수신 파서로 확정했습니다. AA15 프레임은 `52 58 | len(빅엔디안, payload+2) | cmd | payload | crc8 | crc16(2)`이고 **프레임 길이는 len+6**, `crc8 = (cmd + Σpayload) & 0xFF`입니다(실측 첫 패킷 `52 58 00 07 97 00 00 34 5C 02 29 58 52`에서 0x29가 정확히 그 CRC). 맨 끝 `58 52`는 "XR" 구분자가 아니라 CRC16입니다. 이제 (1) AA15를 이 길이 기준으로 잘라 여러 프레임이 한 notify에 붙거나 한 프레임이 여러 notify로 쪼개져도 조립하고, (2) 0x98 청크의 4바이트 청크 주소를 건너뛴 뒤 JPEG/PNG 시그니처가 실제로 나오는 조립을 고르며(프리픽스 0/2/8도 시도), (3) 앞뒤 잡음은 컨테이너 경계로 잘라내고 BitmapFactory 디코드까지 통과한 것만 씁니다. 실패하면 진단에 `rx[frames=.. crc=../.. chunks=.. payloadBytes=.. declared=.. prefix=.. size=.. container=.. head=.. tail=.. unwrappedFirst=..]`가 찍힙니다. 4차 패치(2.5.4-m89g-fix)의 세션 락 수정은 그대로 유지됩니다.
 - 릴레이 전용 기능(채팅 텍스트, 통역 플러그인 일부)은 직결 빌드에서 동작하지 않습니다.
 - 안경 마이크를 Live 입력으로 쓰는 2단계 패치는 아직 넣지 않았습니다(현재는 폰 마이크/SCO).

@@ -344,57 +344,221 @@ class EyevueFrameDecoder {
     }
 }
 
-/** Reassembles the AA15 photo stream used by the vendor's AI-photo path. */
+/**
+ * One AA15 file-channel frame as the M89-S sends it.
+ *
+ * `52 58 lenH lenL cmd payload.. crc8 crc16H crc16L`, `len = payload.size + 2` (`len` therefore
+ * covers command + payload + crc8) and the frame is `len + 6` bytes, so the payload starts at 5.
+ * The vendor parses every notify this way (`v05.recoverBytesToDatagram`: cmd at index 4, payload
+ * `5 .. size-4`, three trailing CRC bytes) and only ever needs one frame per notify.
+ */
+data class EyevueRxFrame(
+    val commandId: Int,
+    val payload: ByteArray,
+    /** False when the notify came without the `52 58` header (legacy raw 0x97/0x98/0x99 stream). */
+    val framed: Boolean,
+    /** `crc8 == (cmd + sum(payload)) & 0xFF`, the same checksum the glasses use outbound. */
+    val crcOk: Boolean,
+    val raw: ByteArray,
+)
+
+/**
+ * Splits the AA15 photo channel into the vendor's `RX` (`52 58`) frames.
+ *
+ * A notify usually carries exactly one frame, but the decoder also joins a frame split across
+ * notifies and separates several frames packed into one notify, so a chunk boundary can never
+ * leak header bytes into the image. A notify with no `52 58` anywhere is treated as one legacy
+ * frame, which keeps the older raw `0x97/0x98/0x99` Eyevue firmware working.
+ */
+class EyevueRxFrameDecoder(private val maxFrameBytes: Int = 0xFFFF) {
+    private var buffer = ByteArray(0)
+
+    fun append(chunk: ByteArray): List<EyevueRxFrame> {
+        if (chunk.isEmpty()) return emptyList()
+        buffer += chunk
+        val frames = mutableListOf<EyevueRxFrame>()
+        var cursor = 0
+        while (true) {
+            if (buffer.size - cursor < 6) break
+            if (!isMagic(cursor)) {
+                // Not an RX stream: the vendor and older firmware send a bare frame per notify
+                // (cmd at index 4, payload to size-4). Never scan ahead for a header inside image
+                // bytes, a 0x52 0x58 pair can occur there by chance.
+                frames += legacyFrame(buffer.copyOfRange(cursor, buffer.size))
+                cursor = buffer.size
+                break
+            }
+            val length = ((buffer[cursor + 2].toInt() and 0xFF) shl 8) or (buffer[cursor + 3].toInt() and 0xFF)
+            val frameSize = length + RX_FRAME_OVERHEAD
+            if (length < 2 || frameSize > maxFrameBytes) {
+                cursor += 2
+                continue
+            }
+            if (buffer.size - cursor < frameSize) break
+            val frame = parseFramed(buffer.copyOfRange(cursor, cursor + frameSize))
+            if (!frame.crcOk) {
+                // A 52 58 that is not a real header (image bytes can contain it): treat the whole
+                // notify the way the vendor does, one bare frame.
+                frames += legacyFrame(buffer.copyOfRange(cursor, buffer.size))
+                cursor = buffer.size
+                break
+            }
+            frames += frame
+            cursor += frameSize
+        }
+        buffer = buffer.copyOfRange(cursor, buffer.size)
+        if (buffer.size > MAX_BUFFER_BYTES) buffer = buffer.copyOfRange(buffer.size - MAX_BUFFER_BYTES, buffer.size)
+        return frames
+    }
+
+    fun reset() {
+        buffer = ByteArray(0)
+    }
+
+    private fun isMagic(at: Int): Boolean =
+        buffer[at] == RX_MAGIC_HI.toByte() && buffer[at + 1] == RX_MAGIC_LO.toByte()
+
+    private fun parseFramed(raw: ByteArray): EyevueRxFrame {
+        val commandId = raw[4].toInt() and 0xFF
+        val payload = raw.copyOfRange(RX_HEADER_BYTES, raw.size - RX_TRAILER_BYTES)
+        var sum = commandId
+        payload.forEach { sum += it.toInt() and 0xFF }
+        val crcOk = (sum and 0xFF) == (raw[raw.size - RX_TRAILER_BYTES].toInt() and 0xFF)
+        return EyevueRxFrame(commandId, payload, framed = true, crcOk = crcOk, raw = raw)
+    }
+
+    private fun legacyFrame(raw: ByteArray): EyevueRxFrame {
+        if (raw.size < 8) return EyevueRxFrame(-1, ByteArray(0), framed = false, crcOk = false, raw = raw)
+        val commandId = raw[4].toInt() and 0xFF
+        val payload = raw.copyOfRange(RX_HEADER_BYTES, raw.size - RX_TRAILER_BYTES)
+        return EyevueRxFrame(commandId, payload, framed = false, crcOk = false, raw = raw)
+    }
+
+    private companion object {
+        const val RX_MAGIC_HI = 0x52
+        const val RX_MAGIC_LO = 0x58
+        /** header (2 magic + 2 length + 1 command) */
+        const val RX_HEADER_BYTES = 5
+        /** crc8 + crc16 */
+        const val RX_TRAILER_BYTES = 3
+        /** frame size = len + 6: the 4 header bytes before the length field and the 2 crc16 bytes after it. */
+        const val RX_FRAME_OVERHEAD = 6
+        const val MAX_BUFFER_BYTES = 64 * 1024
+    }
+}
+
+/**
+ * Reassembles the AA15 photo stream used by the vendor's AI-photo path.
+ *
+ * The vendor app takes the whole notify as one frame, drops three trailing CRC bytes and, for a
+ * chunk, the four-byte chunk address after the command. The image it writes is exactly this
+ * concatenation, so the container has to be found there. Two things are added here:
+ * real frame framing (see [EyevueRxFrameDecoder]) and a container probe: the four-byte chunk
+ * address is what the vendor assumes, but a firmware that streams the image without it, or with
+ * a different prefix, is recovered by trying the plausible prefix sizes and keeping the assembly
+ * that actually starts with a JPEG/PNG signature and ends with its terminator.
+ */
 class EyevuePhotoAssembler(private val maxImageBytes: Int = GlassesPhotoLimits.MAX_IMAGE_BYTES) {
     private val lock = SynchronizedObject()
+    private val decoder = EyevueRxFrameDecoder()
     private val chunks = mutableListOf<ByteArray>()
     private var size = 0
     private var receiving = false
+    private var announcedBytes = 0
+    private var frameCount = 0
+    private var crcGood = 0
+    private var starts = 0
+    private var firstFrameHex: String? = null
+    private var verdict: String = "none"
+    private var chosenPrefix = PHOTO_CHUNK_PREFIX_BYTES
+    private var container: String = "none"
+    private var imageSize = 0
+    private var imageHead: String = "none"
+    private var imageTail: String = "none"
 
-    fun append(packet: ByteArray): ByteArray? {
-        return synchronized(lock) {
-            if (packet.size < 8) return null
-            val payloadEnd = packet.size - 3
-            when (packet[4].toInt() and 0xFF) {
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START -> {
-                    clear()
-                    receiving = true
-                    null
-                }
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA -> {
-                    // Each photo-data payload starts with a four-byte chunk address.
-                    val imageStart = 9
-                    if (receiving && payloadEnd > imageStart) {
-                        if (size + payloadEnd - imageStart > maxImageBytes) {
-                            reset()
-                            return null
-                        }
-                        chunks += packet.copyOfRange(imageStart, payloadEnd)
-                        size += payloadEnd - imageStart
-                    }
-                    null
-                }
-                EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END -> {
-                    if (!receiving) return null
-                    receiving = false
-                    val image = ByteArray(size)
-                    var offset = 0
-                    chunks.forEach { chunk ->
-                        chunk.copyInto(image, offset)
-                        offset += chunk.size
-                    }
-                    clear()
-                    image.takeIf { it.isNotEmpty() }
-                }
-                else -> null
-            }
+    /** One-line account of the stream so far, appended to capture diagnostics. */
+    val diagnostics: String get() = synchronized(lock) {
+        buildString {
+            append("rx[frames=").append(frameCount)
+            append(" crc=").append(crcGood).append('/').append(frameCount)
+            append(" starts=").append(starts)
+            append(" chunks=").append(chunks.size)
+            append(" payloadBytes=").append(chunks.sumOf { it.size })
+            append(" declared=").append(announcedBytes)
+            append(" prefix=").append(chosenPrefix)
+            append(" size=").append(imageSize)
+            append(" container=").append(container)
+            append(" ").append(verdict)
+            append(" head=").append(imageHead)
+            append(" tail=").append(imageTail)
+            append(" unwrappedFirst=").append(firstFrameHex ?: "none")
+            append(']')
         }
     }
 
+    fun append(packet: ByteArray): ByteArray? {
+        return synchronized(lock) {
+            var finished: ByteArray? = null
+            decoder.append(packet).forEach { frame ->
+                if (frame.commandId < 0) return@forEach
+                frameCount++
+                if (frame.crcOk) crcGood++
+                if (firstFrameHex == null) firstFrameHex = hexPreview(frame.raw, 16)
+                when (frame.commandId) {
+                    EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START -> {
+                        clear()
+                        receiving = true
+                        starts++
+                        announcedBytes = bigEndian32(frame.payload, 0)
+                    }
+                    EyevueProtocol.CMD_RECEIVE_PHOTO_DATA -> {
+                        if (!receiving) return@forEach
+                        val payload = frame.payload
+                        val dataBytes = (payload.size - PHOTO_CHUNK_PREFIX_BYTES).coerceAtLeast(0)
+                        if (size + dataBytes > maxImageBytes) {
+                            // A runaway or corrupt stream must not grow the buffer.
+                            clear()
+                            receiving = false
+                            verdict = "overflow"
+                            imageSize = 0
+                            imageHead = "none"
+                            imageTail = "none"
+                            return@forEach
+                        }
+                        chunks += payload
+                        size += dataBytes
+                    }
+                    EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END -> {
+                        if (!receiving) return@forEach
+                        receiving = false
+                        finished = finish()
+                    }
+                    else -> Unit // e.g. 0x9B status frames between chunks
+                }
+            }
+            finished
+        }
+    }
+
+    /** A new capture starts clean: buffer, counters and the last report all belong to one photo. */
     fun reset() {
         synchronized(lock) {
             receiving = false
             clear()
+            // Only a fresh capture drops the decoder buffer; a mid-stream 0x97 must keep a frame
+            // that was split across notifications.
+            decoder.reset()
+            frameCount = 0
+            crcGood = 0
+            starts = 0
+            announcedBytes = 0
+            firstFrameHex = null
+            verdict = "none"
+            chosenPrefix = PHOTO_CHUNK_PREFIX_BYTES
+            container = "none"
+            imageSize = 0
+            imageHead = "none"
+            imageTail = "none"
         }
     }
 
@@ -402,4 +566,160 @@ class EyevuePhotoAssembler(private val maxImageBytes: Int = GlassesPhotoLimits.M
         chunks.clear()
         size = 0
     }
+
+    private fun finish(): ByteArray? {
+        val payloads = chunks.toList()
+        var best: ByteArray? = null
+        var bestScore = 0
+        var bestPrefix = PHOTO_CHUNK_PREFIX_BYTES
+        var bestContainer = "none"
+        for (prefix in PHOTO_CHUNK_PREFIXES) {
+            val joined = join(payloads, prefix) ?: continue
+            if (joined.isEmpty() || joined.size > maxImageBytes) continue
+            val slice = containerSlice(joined)
+            if (slice.score > bestScore) {
+                bestScore = slice.score
+                best = slice.bytes
+                bestPrefix = prefix
+                bestContainer = slice.container
+            }
+            if (bestScore >= 5) break // complete container starting at byte 0
+        }
+        if (best == null) {
+            // No container signature anywhere: hand the vendor-exact assembly over anyway so the
+            // bitmap decoder gets its own chance, and say so in the diagnostics.
+            best = join(payloads, PHOTO_CHUNK_PREFIX_BYTES)?.takeIf { it.isNotEmpty() }
+            bestPrefix = PHOTO_CHUNK_PREFIX_BYTES
+        }
+        verdict = when {
+            bestScore >= 5 -> "ok"
+            bestScore > 0 -> "partial"
+            best == null -> "empty"
+            else -> "no-magic"
+        }
+        chosenPrefix = bestPrefix
+        container = bestContainer
+        imageSize = best?.size ?: 0
+        imageHead = best?.let { hexPreview(it, 12) } ?: "none"
+        imageTail = best?.let { hexPreviewTail(it, 8) } ?: "none"
+        return best
+    }
+
+    private fun join(payloads: List<ByteArray>, prefix: Int): ByteArray? {
+        if (payloads.any { it.size < prefix }) return null
+        val joined = ByteArray(payloads.sumOf { it.size - prefix })
+        var offset = 0
+        payloads.forEach { payload ->
+            val length = payload.size - prefix
+            payload.copyInto(joined, offset, prefix, payload.size)
+            offset += length
+        }
+        return joined
+    }
+
+    private fun bigEndian32(payload: ByteArray, offset: Int): Int {
+        if (payload.size < offset + 4) return 0
+        return ((payload[offset].toInt() and 0xFF) shl 24) or
+            ((payload[offset + 1].toInt() and 0xFF) shl 16) or
+            ((payload[offset + 2].toInt() and 0xFF) shl 8) or
+            (payload[offset + 3].toInt() and 0xFF)
+    }
+
+    private class Slice(val bytes: ByteArray, val container: String, val score: Int)
+
+    /** Trims leading noise up to the container signature and trailing noise after its terminator. */
+    private fun containerSlice(bytes: ByteArray): Slice {
+        val jpegStart = jpegStart(bytes)
+        if (jpegStart >= 0) {
+            val end = jpegEnd(bytes, jpegStart)
+            val slice = bytes.copyOfRange(jpegStart, if (end > 0) end else bytes.size)
+            var score = 2
+            if (jpegStart == 0) score += 2
+            if (end > 0) score += 1
+            return Slice(slice, "jpeg", score)
+        }
+        val pngStart = pngStart(bytes)
+        if (pngStart >= 0) {
+            val end = pngEnd(bytes, pngStart)
+            val slice = bytes.copyOfRange(pngStart, if (end > 0) end else bytes.size)
+            var score = 2
+            if (pngStart == 0) score += 2
+            if (end > 0) score += 1
+            return Slice(slice, "png", score)
+        }
+        return Slice(bytes, "none", 0)
+    }
+
+    private fun jpegStart(bytes: ByteArray): Int {
+        val limit = (bytes.size - 3).coerceAtMost(CONTAINER_SEARCH_BYTES)
+        var i = 0
+        while (i <= limit) {
+            if (bytes[i] == 0xFF.toByte() && bytes[i + 1] == 0xD8.toByte() && bytes[i + 2] == 0xFF.toByte()) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun jpegEnd(bytes: ByteArray, from: Int): Int {
+        var i = bytes.size - 2
+        while (i > from) {
+            if (bytes[i] == 0xFF.toByte() && bytes[i + 1] == 0xD9.toByte()) return i + 2
+            i--
+        }
+        return -1
+    }
+
+    private fun pngStart(bytes: ByteArray): Int {
+        val signature = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val limit = (bytes.size - signature.size).coerceAtMost(CONTAINER_SEARCH_BYTES)
+        var i = 0
+        while (i <= limit) {
+            if (signature.indices.all { bytes[i + it] == signature[it] }) return i
+            i++
+        }
+        return -1
+    }
+
+    private fun pngEnd(bytes: ByteArray, from: Int): Int {
+        val iend = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
+        var i = bytes.size - iend.size
+        while (i > from) {
+            if (iend.indices.all { bytes[i + it] == iend[it] }) return i + iend.size
+            i--
+        }
+        return -1
+    }
+
+    private companion object {
+        /** The vendor skips this four-byte chunk address after the command of a 0x98 frame. */
+        const val PHOTO_CHUNK_PREFIX_BYTES = 4
+        /** Tried in order until an assembly shows an image container. */
+        val PHOTO_CHUNK_PREFIXES = intArrayOf(4, 0, 2, 8, 1)
+        /** How far into the assembly a container signature may hide. */
+        const val CONTAINER_SEARCH_BYTES = 512
+    }
+}
+
+
+/** Uppercase hex of the first [count] bytes, platform independent (commonMain has no String.format). */
+private fun hexPreview(bytes: ByteArray, count: Int): String {
+    val size = minOf(count, bytes.size)
+    val out = StringBuilder(size * 2)
+    for (i in 0 until size) out.appendHexByte(bytes[i])
+    return out.toString()
+}
+
+private fun hexPreviewTail(bytes: ByteArray, count: Int): String {
+    val size = minOf(count, bytes.size)
+    val out = StringBuilder(size * 2)
+    for (i in bytes.size - size until bytes.size) out.appendHexByte(bytes[i])
+    return out.toString()
+}
+
+private const val HEX_DIGITS = "0123456789ABCDEF"
+
+private fun StringBuilder.appendHexByte(value: Byte): StringBuilder {
+    val v = value.toInt() and 0xFF
+    append(HEX_DIGITS[v ushr 4]).append(HEX_DIGITS[v and 0x0F])
+    return this
 }

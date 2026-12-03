@@ -217,4 +217,91 @@ class EyevueProtocolTest {
         assembler.append(data)
         assertContentEquals(byteArrayOf(1, 2, 3), assembler.append(end))
     }
+
+    /**
+     * The M89-S photo stream as one real device sent it: `52 58 00 07 97 00 00 34 5C 02 29 58 52`.
+     * len = 7 = payload(5) + 2, crc8 = 0x97 + 0x92 = 0x29 and the last two bytes are the crc16, not
+     * an "XR" terminator.
+     */
+    @Test
+    fun rxDecoderUnwrapsTheObservedM89Frame() {
+        val observed = "52580007970000345C02295852".hexToBytes()
+        val frames = EyevueRxFrameDecoder().append(observed)
+
+        assertEquals(1, frames.size)
+        assertEquals(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START, frames.single().commandId)
+        assertContentEquals(byteArrayOf(0x00, 0x00, 0x34, 0x5C, 0x02), frames.single().payload)
+        assertTrue(frames.single().framed)
+        assertTrue(frames.single().crcOk)
+    }
+
+    @Test
+    fun photoAssemblerUnwrapsRxFramesAndJoinsChunks() {
+        val assembler = EyevuePhotoAssembler()
+        val head = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 1, 2, 3, 4)
+        val tail = byteArrayOf(5, 6, 7, 0xFF.toByte(), 0xD9.toByte())
+
+        assertEquals(null, assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START, byteArrayOf(0, 0, 0x34, 0x5C, 0x02))))
+        assertEquals(null, assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, byteArrayOf(0, 0, 0, 0) + head)))
+        assertEquals(null, assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, byteArrayOf(0, 0, 0, 8) + tail)))
+        val image = assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END, byteArrayOf()))
+
+        assertContentEquals(head + tail, image)
+        assertTrue(assembler.diagnostics.contains("container=jpeg"))
+        assertTrue(assembler.diagnostics.contains("prefix=4"))
+    }
+
+    @Test
+    fun photoAssemblerJoinsFramesPackedInOneNotifyAndDropsTrailingPadding() {
+        val assembler = EyevuePhotoAssembler()
+        val start = rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START, byteArrayOf(0, 0, 0, 0, 0x02))
+        val chunk = rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, byteArrayOf(0, 0, 0, 0, 0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte(), 0, 0))
+        val end = rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END, byteArrayOf())
+
+        // One notification carrying all three frames, then a frame split across two notifications.
+        val image = assembler.append(start + chunk + end)
+        assertContentEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()), image)
+
+        val split = EyevuePhotoAssembler()
+        split.append(start)
+        val second = rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, byteArrayOf(0, 0, 0, 0, 0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()))
+        assertEquals(null, split.append(second.copyOfRange(0, 6)))
+        assertEquals(null, split.append(second.copyOfRange(6, second.size)))
+        assertContentEquals(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte()), split.append(end))
+    }
+
+    @Test
+    fun photoAssemblerRecoversAStreamWithoutChunkAddress() {
+        val assembler = EyevuePhotoAssembler()
+        val head = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE1.toByte(), 9, 9)
+        val tail = byteArrayOf(8, 8, 0xFF.toByte(), 0xD9.toByte())
+
+        assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_START, byteArrayOf()))
+        assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, head))
+        assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA, tail))
+        val image = assembler.append(rxFrame(EyevueProtocol.CMD_RECEIVE_PHOTO_DATA_END, byteArrayOf()))
+
+        assertContentEquals(head + tail, image)
+        assertTrue(assembler.diagnostics.contains("prefix=0"))
+    }
+
+    /** `52 58 lenH lenL cmd payload crc8 crc16H crc16L`, len = payload + 2. */
+    private fun rxFrame(commandId: Int, payload: ByteArray): ByteArray {
+        val length = payload.size + 2
+        var sum = commandId
+        payload.forEach { sum += it.toInt() and 0xFF }
+        var crc16 = 0
+        payload.forEach { crc16 += it.toInt() and 0xFF }
+        return byteArrayOf(
+            0x52, 0x58,
+            ((length shr 8) and 0xFF).toByte(), (length and 0xFF).toByte(),
+            commandId.toByte(),
+        ) + payload + byteArrayOf(
+            (sum and 0xFF).toByte(),
+            ((crc16 shr 8) and 0xFF).toByte(), (crc16 and 0xFF).toByte(),
+        )
+    }
+
+    private fun String.hexToBytes(): ByteArray =
+        chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 }

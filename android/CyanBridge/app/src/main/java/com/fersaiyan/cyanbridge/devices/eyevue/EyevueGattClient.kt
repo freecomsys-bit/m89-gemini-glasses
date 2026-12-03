@@ -239,6 +239,7 @@ class EyevueGattClient(
             append(" notify=").append(notify)
             append(" afterShutter[").append(shutterLabel.ifEmpty { "none" }).append("]=").append(afterShutter)
             append(" last=").append(lastNotifyChannel ?: "none")
+            append(" ").append(photoAssembler.diagnostics)
             append(" ").append(linkState())
             append(" gatt=").append(channelInventory.ifEmpty { "not-discovered" })
             val error = lastLinkError
