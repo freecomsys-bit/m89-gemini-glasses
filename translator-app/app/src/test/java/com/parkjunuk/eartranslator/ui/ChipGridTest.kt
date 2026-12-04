@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.ui
 
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -77,6 +78,31 @@ class ChipGridTest {
     @Test
     fun anEmptyListHasNoRows() {
         assertTrue(gridRows(emptyList<String>(), columns = 3).isEmpty())
+    }
+
+    // ── 1.0.8 원터치 모드 6종 ──────────────────────────────────────────────────────────────────
+
+    @Test
+    fun theOneTouchModesAreTwoLinesOfTwoAndFour() {
+        val rows = oneTouchRows()
+        assertEquals(2, rows.size)
+        assertEquals(listOf(OneTouchMode.GENERAL, OneTouchMode.MENU), rows[0])
+        assertEquals(
+            listOf(
+                OneTouchMode.ENGLISH,
+                OneTouchMode.JAPANESE,
+                OneTouchMode.CHINESE,
+                OneTouchMode.FILIPINO,
+            ),
+            rows[1],
+        )
+    }
+
+    @Test
+    fun everyOneTouchModeIsOnTheGridExactlyOnce() {
+        val flat = oneTouchRows().flatten()
+        assertEquals(OneTouchMode.entries.size, flat.size)
+        assertEquals(OneTouchMode.entries.toList(), flat)
     }
 
     @Test(expected = IllegalArgumentException::class)

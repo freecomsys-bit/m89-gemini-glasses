@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.parkjunuk.eartranslator.prefs.OneTouchMode
 
 /**
  * Splits [items] into the rows of an evenly weighted grid of [columns] cells.
@@ -21,6 +22,19 @@ internal fun <T> gridRows(items: List<T>, columns: Int): List<List<T>> {
     require(columns > 0) { "columns must be positive" }
     return if (items.isEmpty()) emptyList() else items.chunked(columns)
 }
+
+/**
+ * The six 원터치 모드 chips on the two lines 1.0.8 asks for: the two question styles (💬 일반 ·
+ * 📖 메뉴·가격) across the card at half width each, then the four languages (🇺🇸 영어 · 🇯🇵 일본어 ·
+ * 🇨🇳 중국어 · 🇵🇭 필리핀어) at a quarter each under them.
+ *
+ * `gridRows` cannot express this (its rows all have the same number of cells), and the split is
+ * worth pinning: a chip dropped by an edit would leave a language the user cannot choose.
+ */
+internal fun oneTouchRows(): List<List<OneTouchMode>> = listOf(
+    listOf(OneTouchMode.GENERAL, OneTouchMode.MENU),
+    listOf(OneTouchMode.ENGLISH, OneTouchMode.JAPANESE, OneTouchMode.CHINESE, OneTouchMode.FILIPINO),
+)
 
 /**
  * A grid whose cells all share one width: each row is a [Row] of [Modifier.weight] cells, and an

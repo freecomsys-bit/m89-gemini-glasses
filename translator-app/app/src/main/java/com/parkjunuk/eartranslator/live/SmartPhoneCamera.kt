@@ -7,15 +7,17 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Matrix
-import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -23,6 +25,9 @@ import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -37,6 +42,23 @@ import kotlinx.coroutines.withContext
  * decoded, turned upright with the sensor orientation, scaled to [MAX_DIMENSION] and compressed
  * back to JPEG. Nothing is shown on screen and no file is written to the gallery.
  *
+ * 1.0.8 fixes the black picture: 1.0.5–1.0.7 warmed an off-screen `SurfaceTexture` for a fixed
+ * 350 ms and then shot, which on a Galaxy and many other phones is before auto-exposure has raised
+ * the sensor gain — the JPEG came out a solid black rectangle and the vision model answered
+ * "완전히 검은 단색 화면만 보입니다". The warm-up now waits for what actually matters:
+ *
+ *  - the preview runs on an [ImageReader] whose frames are read and closed as they arrive, so the
+ *    stream never stalls on a full buffer queue and auto-exposure keeps running for the whole
+ *    warm-up (a `SurfaceTexture` nobody draws counts a few frames and then stops);
+ *  - it waits for at least [MIN_PREVIEW_FRAMES] real frames **and** a `CONTROL_AE_STATE` of
+ *    CONVERGED/LOCKED, which normally happens between [MIN_WARM_UP_MS] and [MAX_WARM_UP_MS];
+ *  - never less than [MIN_WARM_UP_MS], and never more than [MAX_WARM_UP_MS] even if AE refuses to
+ *    converge (a dark room still has to produce a picture);
+ *  - the still request itself names AE and AF, with auto flash when the phone has one;
+ *  - and a frame that still averages under [PhotoBrightness.NEARLY_BLACK_LUMA] of 255 is not
+ *    returned as it is: the preview runs [DARK_RETRY_DELAY_MS] longer, then one retake is made with
+ *    +2 EV of compensation.
+ *
  * Every step has a timeout and every handle is released in `finally`: a camera that is slow, busy
  * or refused must give the AI 비서 `null` (the model then says it could not see) instead of
  * blocking the conversation or crashing the app.
@@ -50,7 +72,22 @@ object SmartPhoneCamera {
     private const val OPEN_TIMEOUT_S = 4L
     private const val SESSION_TIMEOUT_S = 4L
     private const val CAPTURE_TIMEOUT_S = 6L
-    private const val WARM_UP_MS = 350L
+
+    /** Preview frames that must reach the surface before the still: fewer is the black frame. */
+    const val MIN_PREVIEW_FRAMES = 4
+
+    /** The shortest and longest warm-up: AE converges quickly in daylight, never this quickly. */
+    const val MIN_WARM_UP_MS = 700L
+    const val MAX_WARM_UP_MS = 1_200L
+    private const val WARM_UP_POLL_MS = 50L
+
+    /** After a black frame: this much more preview light, then exactly one retake. */
+    const val DARK_RETRY_DELAY_MS = 400L
+    const val MAX_DARK_RETRIES = 1
+
+    /** +2 EV on the retake: 4× the light of a frame that was black, still the same scene. */
+    private const val DARK_RETRY_EXPOSURE_STEPS = 2
+
     private const val MAX_SENSOR_PIXELS = 2_000_000
 
     /** One captured picture and the size it ended up as, for the "최근 사진" card. */
@@ -61,6 +98,16 @@ object SmartPhoneCamera {
     fun hasPermission(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Whether the preview has done its job, as plain arithmetic so the rule has a unit test.
+     *
+     * [MIN_WARM_UP_MS] is unconditional; after that, either enough frames arrived *and* AE says it
+     * converged, or [MAX_WARM_UP_MS] has passed and the photo is taken with whatever AE reached.
+     */
+    fun warmUpDone(previewFrames: Int, aeSettled: Boolean, elapsedMs: Long): Boolean =
+        elapsedMs >= MIN_WARM_UP_MS &&
+            ((previewFrames >= MIN_PREVIEW_FRAMES && aeSettled) || elapsedMs >= MAX_WARM_UP_MS)
 
     /**
      * Takes one photo. Serialized by a mutex because a phone has one camera: 📸, 🔍 and the AI's
@@ -77,6 +124,46 @@ object SmartPhoneCamera {
         }
     }
 
+    /** One still capture in flight: the ImageReader thread fills [jpeg] and opens [latch]. */
+    private class Shot {
+        val latch = CountDownLatch(1)
+
+        @Volatile var jpeg: ByteArray? = null
+    }
+
+    /** One already-configured capture session, or `null` when the device refused the targets. */
+    private fun openSession(
+        camera: CameraDevice,
+        targets: List<Surface>,
+        handler: Handler,
+    ): CameraCaptureSession? {
+        val latch = CountDownLatch(1)
+        val holder = AtomicReference<CameraCaptureSession?>(null)
+        val opened = runCatching {
+            camera.createCaptureSession(
+                targets,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(configured: CameraCaptureSession) {
+                        holder.set(configured)
+                        latch.countDown()
+                    }
+
+                    override fun onConfigureFailed(failed: CameraCaptureSession) {
+                        Log.w(TAG, "capture session configure failed (${targets.size} targets)")
+                        latch.countDown()
+                    }
+                },
+                handler,
+            )
+        }.onFailure { Log.w(TAG, "createCaptureSession threw: ${it.message}") }.isSuccess
+        if (!opened) return null
+        if (!latch.await(SESSION_TIMEOUT_S, TimeUnit.SECONDS)) {
+            Log.w(TAG, "capture session timed out")
+            return null
+        }
+        return holder.get()
+    }
+
     private fun captureLocked(context: Context, maxDimension: Int): Photo? {
         if (!hasPermission(context)) {
             Log.w(TAG, "no CAMERA permission")
@@ -87,28 +174,34 @@ object SmartPhoneCamera {
         val characteristics = manager.getCameraCharacteristics(cameraId)
         val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
         val size = pickSize(map.getOutputSizes(ImageFormat.JPEG)) ?: return null
-        val previewSize = pickPreviewSize(map.getOutputSizes(SurfaceTexture::class.java))
+        val previewSize = pickPreviewSize(map.getOutputSizes(ImageFormat.YUV_420_888))
         val sensorOrientation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        val compensationUpper = runCatching {
+            characteristics.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.upper ?: 0
+        }.getOrDefault(0)
 
         val thread = HandlerThread("phone-camera-capture").apply { start() }
         val handler = Handler(thread.looper)
-        var texture: SurfaceTexture? = null
-        var previewSurface: Surface? = null
+        var previewReader: ImageReader? = null
         var reader: ImageReader? = null
         var device: CameraDevice? = null
         var session: CameraCaptureSession? = null
-        var jpeg: ByteArray? = null
+        val shots = AtomicReference<Shot?>(null)
+        val frames = AtomicInteger(0)
         try {
-            val latch = CountDownLatch(1)
             reader = ImageReader.newInstance(size.width, size.height, ImageFormat.JPEG, 2).also { target ->
                 target.setOnImageAvailableListener({ source ->
                     val image = runCatching { source.acquireLatestImage() }.getOrNull()
                     if (image != null) {
                         image.use {
                             val buffer = it.planes[0].buffer
-                            jpeg = ByteArray(buffer.remaining()).also { out -> buffer.get(out) }
+                            val bytes = ByteArray(buffer.remaining()).also { out -> buffer.get(out) }
+                            shots.get()?.let { shot ->
+                                shot.jpeg = bytes
+                                shot.latch.countDown()
+                            }
                         }
-                        latch.countDown()
                     }
                 }, handler)
             }
@@ -139,78 +232,175 @@ object SmartPhoneCamera {
                 return null
             }
             val camera = device ?: return null
-            val sessionLatch = CountDownLatch(1)
             val surface = reader.surface
-            // A preview surface is what lets auto-exposure and auto-focus settle before the still
-            // capture; it is never shown (a SurfaceTexture with no view attached).
+            // The preview is what lets auto-exposure and auto-focus settle before the still. Its
+            // frames are never shown and never encoded: each one is dropped as soon as it arrives,
+            // which is also what keeps the buffer queue empty so the stream keeps producing.
             previewSize?.let { previewSizeValue ->
-                runCatching {
-                    SurfaceTexture(0).also { created ->
-                        texture = created
-                        created.setDefaultBufferSize(previewSizeValue.width, previewSizeValue.height)
-                        previewSurface = Surface(created)
+                previewReader = runCatching {
+                    ImageReader.newInstance(
+                        previewSizeValue.width,
+                        previewSizeValue.height,
+                        ImageFormat.YUV_420_888,
+                        3,
+                    ).also { target ->
+                        target.setOnImageAvailableListener({ source ->
+                            val image = runCatching { source.acquireLatestImage() }.getOrNull()
+                            if (image != null) {
+                                image.close()
+                                frames.incrementAndGet()
+                            }
+                        }, handler)
                     }
-                }.getOrNull()
+                }.onFailure { Log.w(TAG, "no preview reader: ${it.message}") }.getOrNull()
             }
-            val targets = listOfNotNull(surface, previewSurface)
-            camera.createCaptureSession(
-                targets,
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(configured: CameraCaptureSession) {
-                        session = configured
-                        sessionLatch.countDown()
-                    }
+            val previewSurface = previewReader?.surface
+            var configured = openSession(camera, listOfNotNull(surface, previewSurface), handler)
+            if (configured == null && previewSurface != null) {
+                // A device that refuses the preview stream still has to give one photo.
+                Log.w(TAG, "retrying the session without preview")
+                configured = openSession(camera, listOf(surface), handler)
+            }
+            val active = configured ?: return null
+            session = active
 
-                    override fun onConfigureFailed(failed: CameraCaptureSession) {
-                        Log.w(TAG, "capture session configure failed")
-                        sessionLatch.countDown()
+            // ── warm-up: real frames and a converged auto-exposure, not a fixed sleep ──────────
+            val aeSettled = AtomicBoolean(false)
+            val aeCallback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult,
+                ) {
+                    val state = result.get(CaptureResult.CONTROL_AE_STATE)
+                    if (state == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        state == CaptureResult.CONTROL_AE_STATE_LOCKED
+                    ) {
+                        aeSettled.set(true)
                     }
-                },
-                handler,
-            )
-            if (!sessionLatch.await(SESSION_TIMEOUT_S, TimeUnit.SECONDS)) {
-                Log.w(TAG, "capture session timed out")
-                return null
-            }
-            val configured = session ?: return null
-            // A short repeating preview lets the auto-exposure and auto-focus settle: a still
-            // request sent the instant the session is configured is often dark or out of focus.
-            if (previewSurface != null) {
-                runCatching {
-                    val warmUp = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                        addTarget(previewSurface!!)
-                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                    }.build()
-                    configured.setRepeatingRequest(warmUp, null, handler)
                 }
             }
-            if (WARM_UP_MS > 0) runCatching { Thread.sleep(WARM_UP_MS) }
-            runCatching { configured.stopRepeating() }
-            val request: CaptureRequest = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(surface)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
-                // The picture is rotated in software below, so the JPEG stays in sensor order.
-                set(CaptureRequest.JPEG_ORIENTATION, 0)
-                set(CaptureRequest.JPEG_QUALITY, 95)
-            }.build()
-            configured.capture(request, null, handler)
-            if (!latch.await(CAPTURE_TIMEOUT_S, TimeUnit.SECONDS)) {
-                Log.w(TAG, "capture timed out")
+            val startWarmUp = {
+                if (previewSurface != null) {
+                    runCatching {
+                        val warmUp = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(previewSurface)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        }.build()
+                        active.setRepeatingRequest(warmUp, aeCallback, handler)
+                    }.onFailure { Log.w(TAG, "warm-up request failed: ${it.message}") }
+                }
+            }
+            startWarmUp()
+            val startedAt = SystemClock.elapsedRealtime()
+            while (!warmUpDone(frames.get(), aeSettled.get(), SystemClock.elapsedRealtime() - startedAt)) {
+                Thread.sleep(WARM_UP_POLL_MS)
+            }
+            Log.i(
+                TAG,
+                "warm-up done: frames=${frames.get()} aeSettled=${aeSettled.get()} " +
+                    "elapsed=${SystemClock.elapsedRealtime() - startedAt}ms",
+            )
+            runCatching { active.stopRepeating() }
+
+            var raw = shoot(camera, active, surface, handler, shots, hasFlash, 0)
+            if (raw == null) {
+                Log.w(TAG, "capture produced no JPEG")
                 return null
             }
-            val raw = jpeg ?: return null
+            val firstLuminance = lumaOfJpeg(raw)
+            if (PhotoBrightness.needsRetake(firstLuminance)) {
+                Log.w(TAG, "first frame is nearly black (luma=$firstLuminance); retaking once")
+                // Let AE raise the gain again through the preview before the one retake.
+                startWarmUp()
+                runCatching { Thread.sleep(DARK_RETRY_DELAY_MS) }
+                runCatching { active.stopRepeating() }
+                val steps = if (compensationUpper >= DARK_RETRY_EXPOSURE_STEPS) DARK_RETRY_EXPOSURE_STEPS else 0
+                val retake = shoot(camera, active, surface, handler, shots, hasFlash, steps)
+                if (retake != null) {
+                    Log.i(TAG, "retake luma=${lumaOfJpeg(retake)} (first $firstLuminance)")
+                    raw = retake
+                }
+            }
             return reduce(raw, sensorOrientation, maxDimension)
         } finally {
             runCatching { session?.close() }
             runCatching { device?.close() }
             runCatching { reader?.close() }
-            runCatching { previewSurface?.release() }
-            runCatching { texture?.release() }
+            runCatching { previewReader?.close() }
             runCatching { thread.quitSafely() }
         }
+    }
+
+    /**
+     * One still capture on an already configured session. AE and AF are named explicitly so the
+     * shot itself is metered for a still (and the flash fires by itself in a dark room when the
+     * phone has one), and [exposureSteps] only moves on the retake of a black frame.
+     */
+    private fun shoot(
+        camera: CameraDevice,
+        session: CameraCaptureSession,
+        surface: Surface,
+        handler: Handler,
+        shots: AtomicReference<Shot?>,
+        hasFlash: Boolean,
+        exposureSteps: Int,
+    ): ByteArray? {
+        val shot = Shot().also { shots.set(it) }
+        val request = runCatching {
+            camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(surface)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    if (hasFlash) {
+                        CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                    } else {
+                        CaptureRequest.CONTROL_AE_MODE_ON
+                    },
+                )
+                if (exposureSteps != 0) {
+                    set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureSteps)
+                }
+                set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
+                // The picture is rotated in software below, so the JPEG stays in sensor order.
+                set(CaptureRequest.JPEG_ORIENTATION, 0)
+                set(CaptureRequest.JPEG_QUALITY, 95)
+            }.build()
+        }.getOrNull() ?: return null
+        runCatching { session.capture(request, null, handler) }
+            .onFailure { Log.w(TAG, "still capture failed: ${it.message}") }
+        if (!shot.latch.await(CAPTURE_TIMEOUT_S, TimeUnit.SECONDS)) {
+            Log.w(TAG, "capture timed out")
+            return null
+        }
+        return shot.jpeg
+    }
+
+    /**
+     * The average luminance of a captured JPEG, or `null` when it cannot be sampled.
+     *
+     * The picture is decoded at roughly 96 px on the long side — the mean of a few thousand pixels
+     * separates a black frame from a dim room as well as the whole 12 MP would, and costs nothing
+     * while the user waits for the answer.
+     */
+    private fun lumaOfJpeg(jpeg: ByteArray): Double? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 96) sample *= 2
+        val small = BitmapFactory.decodeByteArray(
+            jpeg,
+            0,
+            jpeg.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        val pixels = IntArray(small.width * small.height)
+        small.getPixels(pixels, 0, small.width, 0, 0, small.width, small.height)
+        small.recycle()
+        return PhotoBrightness.averageLuminance(pixels)
     }
 
     /** The smallest preview size at least 640 px wide: warming the sensor, not showing a picture. */

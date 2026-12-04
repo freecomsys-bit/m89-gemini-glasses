@@ -62,10 +62,47 @@ object VisionAnalyzer {
 
     fun analyze(prefs: EarPrefs, jpeg: ByteArray, prompt: String): Result {
         if (jpeg.isEmpty()) return Result(false, "", error = "사진이 비어 있습니다.")
-        return when (prefs.engine) {
+        val result = when (prefs.engine) {
             AiEngine.OPENAI -> analyzeOpenAi(prefs.openAiKey, jpeg, prompt)
             AiEngine.GEMINI -> analyzeGemini(prefs.geminiKey, jpeg, prompt)
         }
+        // The card shows this text and the speaker reads it out: markup is noise either way.
+        return if (result.ok) result.copy(text = cleanMarkdown(result.text)) else result
+    }
+
+    /**
+     * The answer as plain text, without the markdown a vision model likes to answer in.
+     *
+     * 1.0.7's report showed `* **요약:**` verbatim in the 분석 카드: the asterisks are read as
+     * characters on a small phone and are spoken as nothing by TTS, so every mode's prompt also
+     * asks for plain sentences and this pass removes what still slips through — `**bold**`,
+     * `__bold__`, `#` headings, backticks, and `*`/`-`/`+` list markers turned into `•`.
+     */
+    fun cleanMarkdown(raw: String): String {
+        if (raw.isBlank()) return ""
+        val heading = Regex("^(\\s*)#{1,6}\\s+")
+        val bullet = Regex("^(\\s*)[*\\-+]\\s+")
+        val lines = raw.lines().map { line ->
+            var body = line.trimEnd()
+            body = body.replace(heading, "$1")
+            body = body.replace(bullet, "$1• ")
+            body = body.replace("**", "").replace("__", "")
+            body = body.replace("`", "")
+            body.replace("*", "")
+        }
+        val out = StringBuilder()
+        var blankRun = 0
+        for (line in lines) {
+            if (line.isBlank()) {
+                blankRun++
+                if (blankRun > 1) continue
+            } else {
+                blankRun = 0
+            }
+            if (out.isNotEmpty()) out.append('\n')
+            out.append(line)
+        }
+        return out.toString().trim()
     }
 
     // ── Gemini ───────────────────────────────────────────────────────────────

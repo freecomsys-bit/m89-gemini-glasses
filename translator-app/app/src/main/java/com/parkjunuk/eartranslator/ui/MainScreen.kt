@@ -1027,47 +1027,84 @@ private fun PhotoCard(
     }
 }
 
-/** Card 2: the three one-touch modes the photo prompts follow, in the same pill as the tabs. */
+/**
+ * Card 2: the six one-touch modes the photo prompts follow, on the two-line grid of 1.0.8.
+ *
+ * The two question styles keep the half-width cell they had in 1.0.6; the four languages share a
+ * quarter each under them, so 영어·일본어·중국어·필리핀어 all fit without a scroll and without a
+ * truncated chip on a 360 dp phone. A 320 dp phone halves that quarter cell, so there the four
+ * languages lose the flag and keep the name — the same rule the top tab pill already follows.
+ */
 @Composable
 private fun OneTouchCard(selected: OneTouchMode, onMode: (OneTouchMode) -> Unit) {
     SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Caption("원터치 모드")
-            Row(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(13.dp))
                     .background(EarPalette.SurfaceMuted)
                     .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                OneTouchMode.entries.forEach { mode ->
-                    val active = selected == mode
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(34.dp)
-                            .then(
-                                if (active) Modifier.shadow(1.dp, RoundedCornerShape(10.dp)) else Modifier,
-                            )
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) EarPalette.Surface else Color.Transparent)
-                            .clickable(role = Role.RadioButton) { onMode(mode) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = mode.chip,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            color = if (active) EarPalette.Primary else EarPalette.TextSecondary,
-                        )
+                // 300 dp of card content is where "🇵🇭 필리핀어" at 11 sp stops fitting a quarter.
+                val withEmoji = maxWidth >= 300.dp
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    oneTouchRows().forEachIndexed { index, row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            row.forEach { mode ->
+                                OneTouchCell(
+                                    text = if (index == 0 || withEmoji) mode.chip else mode.label,
+                                    selected = selected == mode,
+                                    onClick = { onMode(mode) },
+                                    modifier = Modifier.weight(1f),
+                                    // The four-language line has half the width of the two-chip line.
+                                    fontSize = if (index == 0) 12.sp else 11.sp,
+                                    horizontalPadding = if (index == 0) 4.dp else 2.dp,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+/** One cell of the 원터치 모드 grid: the selected one is the white, slightly raised segment. */
+@Composable
+private fun OneTouchCell(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    fontSize: TextUnit = 12.sp,
+    horizontalPadding: Dp = 4.dp,
+) {
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .then(
+                if (selected) Modifier.shadow(1.dp, RoundedCornerShape(10.dp)) else Modifier,
+            )
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) EarPalette.Surface else Color.Transparent)
+            .clickable(role = Role.RadioButton) { onClick() }
+            .padding(horizontal = horizontalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = fontSize,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) EarPalette.Primary else EarPalette.TextSecondary,
+        )
     }
 }
 
