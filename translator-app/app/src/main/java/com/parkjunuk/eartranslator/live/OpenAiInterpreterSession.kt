@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.live
 
 import android.content.Context
 import android.util.Log
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -48,6 +49,8 @@ class OpenAiInterpreterSession(
     private var active = false
     private var reconnects = 0
     private var shapeRetried = false
+    /** Set when the account refused the Search tool: the assistant then starts without it. */
+    private var toolsRetried = false
     private var shape = OpenAiInterpreterProtocol.SessionShape.FULL
     private var modelIndex = 0
     private var muted = false
@@ -76,6 +79,7 @@ class OpenAiInterpreterSession(
         ready = false
         reconnects = 0
         shapeRetried = false
+        toolsRetried = false
         shape = OpenAiInterpreterProtocol.SessionShape.FULL
         modelIndex = 0
         resampler.reset()
@@ -233,6 +237,14 @@ class OpenAiInterpreterSession(
         Log.w(TAG, "error code=${event.code} param=${event.param} message=$message")
         if (!ready) {
             if (isModelProblem(text) && retryWithNextModel(message)) return
+            // A refused Search tool must not cost the user the assistant: resend the same session
+            // without tools, which is the 1.0.2 session that already worked with this key.
+            if (prefs.mode == AssistantMode.ASSISTANT && !toolsRetried) {
+                toolsRetried = true
+                Log.i(TAG, "session.update refused with the search tool; retrying without it")
+                sendSessionUpdate()
+                return
+            }
             if (isShapeProblem(text) && !shapeRetried) {
                 shapeRetried = true
                 shape = OpenAiInterpreterProtocol.SessionShape.MINIMAL
@@ -255,6 +267,7 @@ class OpenAiInterpreterSession(
                 transcribeModel = prefs.openAiTranscribeModel,
                 shape = shape,
                 mode = prefs.mode,
+                searchTools = !toolsRetried,
             ),
         )
     }

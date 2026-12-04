@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.live
 
 import android.content.Context
 import android.util.Log
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +54,12 @@ class GeminiInterpreterSession(
     private var muted = false
     private var setupWatchdog: Job? = null
 
+    /**
+     * Set when a key or model refused the Search tool: the assistant then starts without it (the
+     * 1.0.2 behaviour) instead of not starting at all.
+     */
+    private var toolsDropped = false
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -76,6 +83,7 @@ class GeminiInterpreterSession(
         reconnects = 0
         profile = GeminiInterpreterProtocol.SetupProfile.FULL
         resumeHandle = null
+        toolsDropped = false
         openSocket()
     }
 
@@ -128,16 +136,7 @@ class GeminiInterpreterSession(
                 return
             }
             Log.i(TAG, "socket open; setup profile=$profile model=$model listen=$listen mode=$mode")
-            webSocket.send(
-                GeminiInterpreterProtocol.buildSetup(
-                    model = model,
-                    listen = listen,
-                    voice = voice,
-                    profile = profile,
-                    resumeHandle = resumeHandle,
-                    mode = mode,
-                ),
-            )
+            sendSetup(webSocket)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -207,7 +206,9 @@ class GeminiInterpreterSession(
     private fun onServerError(event: InterpreterEvent.Error) {
         val detail = event.message.ifBlank { event.raw.take(300) }
         if (!ready) {
-            if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
+            if (mode == AssistantMode.ASSISTANT && !toolsDropped) {
+                retryWithoutTools("setup 거부: $detail")
+            } else if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
                 lowerProfile("setup 거부: $detail")
             } else {
                 fail(detail)
@@ -248,17 +249,52 @@ class GeminiInterpreterSession(
         socket?.send(GeminiInterpreterProtocol.buildAudio(chunk))
     }
 
+    private fun sendSetup(webSocket: WebSocket) {
+        webSocket.send(
+            GeminiInterpreterProtocol.buildSetup(
+                model = model,
+                listen = listen,
+                voice = voice,
+                profile = profile,
+                resumeHandle = resumeHandle,
+                mode = mode,
+                searchTools = !toolsDropped,
+            ),
+        )
+    }
+
     private fun startSetupWatchdog() {
         setupWatchdog?.cancel()
         setupWatchdog = scope.launch {
             delay(SETUP_TIMEOUT_MS)
             if (!ready && active) {
-                if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
+                if (mode == AssistantMode.ASSISTANT && !toolsDropped) {
+                    retryWithoutTools("세션 설정 응답이 ${SETUP_TIMEOUT_MS / 1000}초 안에 오지 않았습니다")
+                } else if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
                     lowerProfile("세션 설정 응답이 ${SETUP_TIMEOUT_MS / 1000}초 안에 오지 않았습니다")
                 } else {
                     fail("세션 설정에 실패했습니다: 서버가 setupComplete를 보내지 않았습니다")
                 }
             }
+        }
+    }
+
+    /**
+     * A refused Search tool must not cost the user the assistant: the same setup is sent again
+     * without tools, which is exactly the 1.0.2 session that already worked with this key.
+     */
+    private fun retryWithoutTools(reason: String) {
+        Log.w(TAG, "assistant setup rejected ($reason); retrying without the search tool")
+        toolsDropped = true
+        setupWatchdog?.cancel()
+        setupWatchdog = null
+        val current = socket
+        socket = null
+        runCatching { current?.cancel() }
+        if (!active) return
+        scope.launch {
+            delay(400)
+            if (active) openSocket()
         }
     }
 

@@ -108,6 +108,7 @@ object OpenAiInterpreterProtocol {
         transcribeModel: String,
         shape: SessionShape = SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
+        searchTools: Boolean = true,
     ): String {
         val transcription = JSONObject()
             .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
@@ -148,8 +149,9 @@ object OpenAiInterpreterProtocol {
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
         // The assistant may search the live web; the interpreter gets no tool, because a tool
-        // would let it act instead of translating.
-        if (mode == AssistantMode.ASSISTANT) {
+        // would let it act instead of translating. [searchTools] false is the retry for an
+        // account or model that refuses the tool.
+        if (mode == AssistantMode.ASSISTANT && searchTools) {
             session.put("tools", assistantTools())
             session.put("tool_choice", "auto")
         }

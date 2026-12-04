@@ -22,6 +22,7 @@ class GeminiInterpreterProtocolTest {
         listen: ListenLanguage = ListenLanguage.AUTO,
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
+        searchTools: Boolean = true,
     ): JSONObject = JSONObject(
         GeminiInterpreterProtocol.buildSetup(
             model = "gemini-4-live",
@@ -30,6 +31,7 @@ class GeminiInterpreterProtocolTest {
             profile = profile,
             resumeHandle = resumeHandle,
             mode = mode,
+            searchTools = searchTools,
         ),
     ).getJSONObject("setup")
 
@@ -138,6 +140,12 @@ class GeminiInterpreterProtocolTest {
         assertEquals("generativelanguage.googleapis.com", request.url.host)
         assertEquals("AIza-test", request.url.queryParameter("key"))
         assertTrue(request.url.isHttps)
+    }
+
+    @Test
+    fun theAssistantCanBeOpenedWithoutTheSearchToolWhenTheKeyRefusesIt() {
+        // The fallback keeps the assistant usable instead of failing setup outright.
+        assertNull(setup(mode = AssistantMode.ASSISTANT, searchTools = false).optJSONArray("tools"))
     }
 
     @Test

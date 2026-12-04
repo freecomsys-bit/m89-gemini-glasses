@@ -18,6 +18,7 @@ class OpenAiInterpreterProtocolTest {
         listen: ListenLanguage = ListenLanguage.AUTO,
         shape: OpenAiInterpreterProtocol.SessionShape = OpenAiInterpreterProtocol.SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
+        searchTools: Boolean = true,
     ): JSONObject = JSONObject(
         OpenAiInterpreterProtocol.buildSessionUpdate(
             listen = listen,
@@ -25,6 +26,7 @@ class OpenAiInterpreterProtocolTest {
             transcribeModel = "gpt-4o-mini-transcribe",
             shape = shape,
             mode = mode,
+            searchTools = searchTools,
         ),
     ).getJSONObject("session")
 
@@ -194,6 +196,13 @@ class OpenAiInterpreterProtocolTest {
         // The strict interpreter must not be able to search instead of translating.
         assertNull(session(mode = AssistantMode.INTERPRET).optJSONArray("tools"))
         assertNull(session(mode = AssistantMode.INTERPRET).optString("tool_choice").takeIf { it.isNotBlank() })
+    }
+
+    @Test
+    fun theAssistantCanBeOpenedWithoutTheSearchToolWhenTheAccountRefusesIt() {
+        assertNull(
+            session(mode = AssistantMode.ASSISTANT, searchTools = false).optJSONArray("tools"),
+        )
     }
 
     @Test

@@ -78,6 +78,7 @@ object GeminiInterpreterProtocol {
         profile: SetupProfile = SetupProfile.FULL,
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
+        searchTools: Boolean = true,
     ): String {
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -135,7 +136,8 @@ object GeminiInterpreterProtocol {
         setup.put("sessionResumption", resumption)
         // The assistant answers questions about the world, so it gets Google Search grounding. The
         // interpreter stays tool-free on purpose: a tool would let it act instead of translate.
-        if (mode == AssistantMode.ASSISTANT) {
+        // [searchTools] false is the retry for a key or model that refuses the tool.
+        if (mode == AssistantMode.ASSISTANT && searchTools) {
             setup.put("tools", assistantTools())
         }
         return JSONObject().put("setup", setup).toString()
