@@ -31,8 +31,6 @@ object VisionAnalyzer {
         val text: String,
         val model: String = "",
         val error: String? = null,
-        /** 1.0.9: what this analysis is estimated to have cost, added to the saved total by the caller. */
-        val costUsd: Double = 0.0,
     )
 
     /**
@@ -168,12 +166,7 @@ object VisionAnalyzer {
     }
 
     private sealed interface Attempt {
-        data class Ok(
-            val text: String,
-            val model: String,
-            /** 1.0.9: the tokens this answer reported, when the server reports them. */
-            val usage: UsageTracker.TokenUsage? = null,
-        ) : Attempt
+        data class Ok(val text: String, val model: String) : Attempt
         data class ModelMissing(val message: String) : Attempt
         /** HTTP 400: the body was refused (grounding not on this plan, or the thinking setting). */
         data class Rejected(val message: String) : Attempt
@@ -193,12 +186,7 @@ object VisionAnalyzer {
             var busyRetries = 0
             while (true) {
                 when (val attempt = requestGemini(key, model, jpeg, prompt, useSearch, useThinking)) {
-                    is Attempt.Ok -> return Result(
-                        ok = true,
-                        text = attempt.text,
-                        model = attempt.model,
-                        costUsd = UsageTracker.geminiVisionCostUsd(attempt.model, attempt.usage),
-                    )
+                    is Attempt.Ok -> return Result(true, attempt.text, attempt.model)
                     is Attempt.ModelMissing -> {
                         lastError = attempt.message
                         break
@@ -273,7 +261,7 @@ object VisionAnalyzer {
             return if (text.isBlank()) {
                 Attempt.Failed("모델이 빈 답변을 보냈습니다")
             } else {
-                Attempt.Ok(text, model, parseUsage(raw))
+                Attempt.Ok(text, model)
             }
         }
     }
@@ -386,32 +374,10 @@ object VisionAnalyzer {
                 return if (text.isBlank()) {
                     Result(false, "", model, "모델이 빈 답변을 보냈습니다")
                 } else {
-                    Result(
-                        ok = true,
-                        text = text,
-                        model = model,
-                        costUsd = UsageTracker.openAiVisionCostUsd(model, parseOpenAiUsage(raw)),
-                    )
+                    Result(true, text, model)
                 }
             }
         }
         return Result(false, "", error = lastError)
     }
-
-    /** `usageMetadata` of one `generateContent` answer (the picture is most of the prompt). */
-    fun parseUsage(raw: String): UsageTracker.TokenUsage? = runCatching {
-        GeminiInterpreterProtocol.parseUsageMetadata(JSONObject(raw).optJSONObject("usageMetadata"))
-    }.getOrNull()
-
-    /** `usage` of one `chat/completions` vision answer. */
-    fun parseOpenAiUsage(raw: String): UsageTracker.TokenUsage? = runCatching {
-        val usage = JSONObject(raw).optJSONObject("usage") ?: return null
-        val prompt = usage.optLong("prompt_tokens", 0L)
-        val completion = usage.optLong("completion_tokens", 0L)
-        if (prompt <= 0L && completion <= 0L) {
-            null
-        } else {
-            UsageTracker.TokenUsage(inputTextTokens = prompt, outputTextTokens = completion)
-        }
-    }.getOrNull()
 }

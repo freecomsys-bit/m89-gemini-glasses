@@ -1,9 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import android.content.Context
-import android.os.SystemClock
 import android.util.Log
-import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import java.util.Collections
@@ -43,12 +41,6 @@ class GeminiInterpreterSession(
         private const val GO_AWAY_PAUSE_MS = 1_500L
         /** How long a video frame gets to be ingested before the text-only tool result follows. */
         private const val IMAGE_FRAME_INGEST_WAIT_MS = 1_200L
-
-        /**
-         * 1.0.9: how often the running estimate is written to the saved total while listening, so
-         * an app that is killed mid-session still shows what it spent.
-         */
-        private const val USAGE_FLUSH_MS = 30_000L
 
         /**
          * The setup shapes tried in order. The interpreter is tool-free; the AI 비서 keeps the camera
@@ -100,13 +92,6 @@ class GeminiInterpreterSession(
     private var muted = false
     private var setupWatchdog: Job? = null
 
-    // ── 1.0.9: what this session spent ──────────────────────────────────────
-    /** Microphone seconds in, model speech seconds out, measured by the session itself. */
-    private val usageMeter = LiveUsageMeter()
-    /** True once the server reported `usageMetadata`: its token prices replace the estimate. */
-    private var sawTokenUsage = false
-    private var usageFlusher: Job? = null
-
     /** Tool calls the model withdrew before the photo was ready. */
     private val cancelledCalls: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     /** Tool calls already being answered, so a repeated call is not photographed twice. */
@@ -153,7 +138,6 @@ class GeminiInterpreterSession(
         ready = false
         setupWatchdog?.cancel()
         setupWatchdog = null
-        stopUsageTracking()
         val current = socket
         socket = null
         runCatching { current?.close(1000, "user stop") }
@@ -166,10 +150,6 @@ class GeminiInterpreterSession(
     override fun setMuted(muted: Boolean) {
         this.muted = muted
         audio?.muted = muted
-        // A muted microphone sends nothing, so it is not billed: close or reopen the segment.
-        if (muted) usageMeter.pauseSegment(SystemClock.elapsedRealtime()) else if (ready) {
-            usageMeter.startSegment(SystemClock.elapsedRealtime())
-        }
     }
 
     override fun sendText(text: String) {
@@ -356,7 +336,6 @@ class GeminiInterpreterSession(
                     if (active) reconnectOrFail("세션이 곧 갱신됩니다", pauseMs = GO_AWAY_PAUSE_MS)
                 }
                 is InterpreterEvent.ToolCall -> onToolCall(event)
-                is InterpreterEvent.Usage -> onTokenUsage(event.usage)
                 is InterpreterEvent.ToolCallCancellation -> event.ids.forEach { id ->
                     cancelledCalls += id
                     callsInFlight.remove(id)
@@ -370,10 +349,7 @@ class GeminiInterpreterSession(
                     listener.onTranslationDelta(event.text)
                 }
                 InterpreterEvent.Interrupted -> audio?.interrupt()
-                is InterpreterEvent.Audio -> {
-                    usageMeter.addOutputPcm(event.pcm.size)
-                    audio?.play(event.pcm)
-                }
+                is InterpreterEvent.Audio -> audio?.play(event.pcm)
                 InterpreterEvent.TurnComplete -> {
                     // 1.0.4: in the dual-ear mode this releases the line still waiting for its ear.
                     audio?.finishUtterance()
@@ -426,8 +402,6 @@ class GeminiInterpreterSession(
             current.muted = muted
             current.startCapture()
         }
-        usageMeter.startSegment(SystemClock.elapsedRealtime())
-        startUsageFlush()
         setState(InterpreterSession.State.LISTENING, "듣고 있어요")
     }
 
@@ -479,8 +453,6 @@ class GeminiInterpreterSession(
             return
         }
         attempt = next
-        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
-        settleUsage()
         Log.w(TAG, "setup refused ($reason); retrying profile=$profile tools=$toolProfile")
         setupWatchdog?.cancel()
         setupWatchdog = null
@@ -496,10 +468,6 @@ class GeminiInterpreterSession(
 
     private fun reconnectOrFail(reason: String, pauseMs: Long = 0L) {
         ready = false
-        // The microphone stops with the socket: the running estimate is settled and the segment
-        // stays closed until the next setup completes.
-        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
-        settleUsage()
         val current = socket
         socket = null
         runCatching { current?.cancel() }
@@ -521,7 +489,6 @@ class GeminiInterpreterSession(
         ready = false
         setupWatchdog?.cancel()
         setupWatchdog = null
-        stopUsageTracking()
         val current = socket
         socket = null
         runCatching { current?.cancel() }
@@ -534,50 +501,5 @@ class GeminiInterpreterSession(
     private fun setState(next: InterpreterSession.State, detail: String) {
         state = next
         listener.onState(next, detail)
-    }
-
-    // ── 1.0.9: usage and its estimate ────────────────────────────────────────
-
-    /**
-     * The server priced this turn itself (audio and text tokens apart). From here on the session
-     * is billed by what it reports and not by the per-second guess, so the two are never added.
-     */
-    private fun onTokenUsage(usage: UsageTracker.TokenUsage) {
-        sawTokenUsage = true
-        val usd = UsageTracker.geminiLiveCostUsd(usage)
-        if (usd > 0.0) prefs.addUsage(AiEngine.GEMINI, usd)
-    }
-
-    /**
-     * Writes what the microphone and the model's audio have cost since the previous flush. Every
-     * 30 s while listening, and once more when the session ends.
-     */
-    private fun settleUsage() {
-        val sample = usageMeter.sample(SystemClock.elapsedRealtime())
-        if (sawTokenUsage || sample.isEmpty) return
-        val usd = UsageTracker.liveSecondsCostUsd(
-            AiEngine.GEMINI,
-            sample.inputSeconds,
-            sample.outputSeconds,
-        )
-        if (usd > 0.0) prefs.addUsage(AiEngine.GEMINI, usd)
-    }
-
-    private fun startUsageFlush() {
-        usageFlusher?.cancel()
-        usageFlusher = scope.launch {
-            while (true) {
-                delay(USAGE_FLUSH_MS)
-                settleUsage()
-            }
-        }
-    }
-
-    /** Closes the listening segment, saves what it cost, and stops the periodic flush. */
-    private fun stopUsageTracking() {
-        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
-        settleUsage()
-        usageFlusher?.cancel()
-        usageFlusher = null
     }
 }

@@ -27,8 +27,6 @@ object Translator {
         val translation: String = "",
         val model: String = "",
         val error: String? = null,
-        /** 1.0.9: what this call is estimated to have cost, added to the saved total by the caller. */
-        val costUsd: Double = 0.0,
     )
 
     private const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -160,13 +158,7 @@ object Translator {
                 when (val attempt = requestGemini(key, model, prompt(target), wav)) {
                     is Attempt.Ok -> {
                         val parsed = parseJson(attempt.text)
-                        return Result(
-                            ok = true,
-                            transcript = parsed.first,
-                            translation = parsed.second,
-                            model = attempt.model,
-                            costUsd = UsageTracker.geminiTranslateCostUsd(attempt.model, attempt.usage),
-                        )
+                        return Result(true, parsed.first, parsed.second, attempt.model)
                     }
                     is Attempt.Missing -> {
                         lastError = attempt.message
@@ -200,13 +192,7 @@ object Translator {
         var lastError = "번역에 실패했습니다"
         for (model in geminiModels) {
             when (val attempt = requestGemini(key, model, textPrompt(text, target), audio = null)) {
-                is Attempt.Ok -> return Result(
-                    ok = true,
-                    transcript = text,
-                    translation = attempt.text.trim(),
-                    model = attempt.model,
-                    costUsd = UsageTracker.geminiTranslateCostUsd(attempt.model, attempt.usage),
-                )
+                is Attempt.Ok -> return Result(true, text, attempt.text.trim(), attempt.model)
                 is Attempt.Missing -> lastError = attempt.message
                 is Attempt.Busy -> lastError = attempt.message
                 is Attempt.Failed -> {
@@ -219,12 +205,7 @@ object Translator {
     }
 
     private sealed interface Attempt {
-        data class Ok(
-            val text: String,
-            val model: String,
-            /** 1.0.9: the tokens the answer reported, when this server generation reports them. */
-            val usage: UsageTracker.TokenUsage? = null,
-        ) : Attempt
+        data class Ok(val text: String, val model: String) : Attempt
         data class Missing(val message: String) : Attempt
         data class Busy(val message: String) : Attempt
         /**
@@ -290,7 +271,7 @@ object Translator {
             }
             val answer = extractGeminiText(raw)
             if (answer.isBlank()) return Attempt.Failed("모델이 빈 답변을 보냈습니다")
-            return Attempt.Ok(answer, model, parseUsage(raw))
+            return Attempt.Ok(answer, model)
         }
     }
 
@@ -318,7 +299,6 @@ object Translator {
             transcript = parsed.first.ifBlank { transcript },
             translation = parsed.second.ifBlank { chat.text.trim() },
             model = chat.model,
-            costUsd = UsageTracker.openAiTranslateCostUsd(chat.model, chat.usage),
         )
     }
 
@@ -327,26 +307,13 @@ object Translator {
         if (key.isBlank()) return Result(false, error = "OpenAI API 키가 없습니다. 설정에서 키를 입력해 주세요.")
         val chat = chat(key, textPrompt(text, target))
         return if (chat.ok) {
-            Result(
-                ok = true,
-                transcript = text,
-                translation = chat.text.trim(),
-                model = chat.model,
-                costUsd = UsageTracker.openAiTranslateCostUsd(chat.model, chat.usage),
-            )
+            Result(true, text, chat.text.trim(), chat.model)
         } else {
             Result(false, error = chat.error)
         }
     }
 
-    private data class TextResult(
-        val ok: Boolean,
-        val text: String = "",
-        val model: String = "",
-        val error: String? = null,
-        /** 1.0.9: billed tokens of the chat completion, when the server reports them. */
-        val usage: UsageTracker.TokenUsage? = null,
-    )
+    private data class TextResult(val ok: Boolean, val text: String = "", val model: String = "", val error: String? = null)
 
     private fun transcribe(apiKey: String, wav: ByteArray, model: String): TextResult {
         val body = MultipartBody.Builder()
@@ -414,7 +381,7 @@ object Translator {
             return if (text.isBlank()) {
                 TextResult(false, error = "모델이 빈 답변을 보냈습니다")
             } else {
-                TextResult(true, text, OPENAI_CHAT_MODEL, usage = parseOpenAiUsage(raw))
+                TextResult(true, text, OPENAI_CHAT_MODEL)
             }
         }
     }
@@ -466,23 +433,4 @@ object Translator {
     private fun openAiError(raw: String): String = runCatching {
         JSONObject(raw).optJSONObject("error")?.optString("message")
     }.getOrNull().orEmpty().ifBlank { "알 수 없는 오류" }
-
-    /** `usageMetadata` of one `generateContent` answer, or null when it reported none. */
-    fun parseUsage(raw: String): UsageTracker.TokenUsage? = runCatching {
-        GeminiInterpreterProtocol.parseUsageMetadata(JSONObject(raw).optJSONObject("usageMetadata"))
-    }.getOrNull()
-
-    /** `usage` of one `chat/completions` answer, or null when the server reported none. */
-    fun parseOpenAiUsage(raw: String): UsageTracker.TokenUsage? = runCatching {
-        val usage = JSONObject(raw).optJSONObject("usage") ?: return null
-        val prompt = usage.optLong("prompt_tokens", 0L)
-        val completion = usage.optLong("completion_tokens", 0L)
-        if (prompt <= 0L && completion <= 0L) {
-            null
-        } else {
-            // A chat turn has no audio tokens: the prompt is text (the transcript is text too) and
-            // the answer is text.
-            UsageTracker.TokenUsage(inputTextTokens = prompt, outputTextTokens = completion)
-        }
-    }.getOrNull()
 }
