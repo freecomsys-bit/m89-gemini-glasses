@@ -18,7 +18,7 @@ import org.json.JSONObject
  * accurately by a REST model that has the whole picture and no conversation to keep up with. It is
  * the pattern `M89 비서`'s `VisionAnalyzer` verified, with this app's own keys and engine setting:
  *
- *  - Gemini `generateContent` with Google Search grounding (`gemini-2.5-flash` first), and
+ *  - Gemini `generateContent` with Google Search grounding (`gemini-3.8-flash` first), and
  *  - OpenAI `chat/completions` with `gpt-4o-mini` / `gpt-4o` vision.
  *
  * Both walk a model chain so a busy (503/429) or retired (404) model does not lose the photo. The
@@ -33,11 +33,17 @@ object VisionAnalyzer {
         val error: String? = null,
     )
 
-    /** Precision models, best first. The brief names `gemini-2.5-flash` for this path. */
+    /**
+     * Precision models, best first. 3.8 Flash reads a menu or small print most accurately; 3.5
+     * Flash-Lite is the fast fallback, 3.6 Flash and 3 Flash follow, and 2.5 Flash-Lite stays as a
+     * last resort for a key that still has it (2.5 Flash itself and 2.5 Pro are retired in 1.0.7).
+     */
     val GEMINI_MODELS = listOf(
-        "gemini-2.5-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
         "gemini-2.5-flash-lite",
-        "gemini-2.5-pro",
     )
 
     /** OpenAI vision models, cheapest first: reading a photo does not need the largest model. */
@@ -64,7 +70,35 @@ object VisionAnalyzer {
 
     // ── Gemini ───────────────────────────────────────────────────────────────
 
-    fun buildGeminiBody(jpeg: ByteArray, prompt: String, useSearch: Boolean = true): JSONObject {
+    /**
+     * The body of one `generateContent` call.
+     *
+     * [useSearch] adds Google Search grounding; [useThinking] adds the thinking setting each model
+     * documents — `thinkingLevel` for Gemini 3, the retired `thinkingBudget: 0` for a 2.5 fallback.
+     * `temperature` is a deprecated sampling parameter for Gemini 3 (ignored now, rejected later), so
+     * the app does not send it. Both switches exist so a refused 400 body can be narrowed down.
+     */
+    fun buildGeminiBody(
+        jpeg: ByteArray,
+        prompt: String,
+        useSearch: Boolean = true,
+        useThinking: Boolean = true,
+        model: String = GEMINI_MODELS.first(),
+    ): JSONObject {
+        val generationConfig = JSONObject()
+            .put("maxOutputTokens", MAX_OUTPUT_TOKENS)
+        if (useThinking) {
+            generationConfig.put(
+                "thinkingConfig",
+                if (model.startsWith("gemini-2.5")) {
+                    JSONObject().put("thinkingBudget", 0)
+                } else {
+                    // LOW keeps some reasoning for a menu or small print without the MEDIUM default's
+                    // latency on the 90 s read timeout.
+                    JSONObject().put("thinkingLevel", "LOW")
+                },
+            )
+        }
         val body = JSONObject()
             .put(
                 "contents",
@@ -86,12 +120,7 @@ object VisionAnalyzer {
                         ),
                 ),
             )
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.2)
-                    .put("maxOutputTokens", MAX_OUTPUT_TOKENS),
-            )
+            .put("generationConfig", generationConfig)
         if (useSearch) {
             // Live Google Search grounding: a menu's prices or a shop's name can be checked.
             body.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
@@ -102,7 +131,8 @@ object VisionAnalyzer {
     private sealed interface Attempt {
         data class Ok(val text: String, val model: String) : Attempt
         data class ModelMissing(val message: String) : Attempt
-        data class ToolsRejected(val message: String) : Attempt
+        /** HTTP 400: the body was refused (grounding not on this plan, or the thinking setting). */
+        data class Rejected(val message: String) : Attempt
         data class Busy(val message: String) : Attempt
         data class Failed(val message: String) : Attempt
     }
@@ -115,19 +145,25 @@ object VisionAnalyzer {
         var lastError = "사진 분석에 실패했습니다"
         for (model in GEMINI_MODELS) {
             var useSearch = true
+            var useThinking = true
             var busyRetries = 0
             while (true) {
-                when (val attempt = requestGemini(key, model, jpeg, prompt, useSearch)) {
+                when (val attempt = requestGemini(key, model, jpeg, prompt, useSearch, useThinking)) {
                     is Attempt.Ok -> return Result(true, attempt.text, attempt.model)
                     is Attempt.ModelMissing -> {
                         lastError = attempt.message
                         break
                     }
-                    is Attempt.ToolsRejected -> {
-                        // The key or model refused Live Search grounding: send the photo again with
-                        // no tools rather than losing the analysis.
+                    is Attempt.Rejected -> {
+                        // A 400 is a refused body: Search grounding on a plan that does not include it,
+                        // or a thinking setting the model generation does not take. Drop one at a
+                        // time so the photo is still read rather than lost.
                         if (useSearch) {
                             useSearch = false
+                            continue
+                        }
+                        if (useThinking) {
+                            useThinking = false
                             continue
                         }
                         return Result(false, "", model, attempt.message)
@@ -154,12 +190,13 @@ object VisionAnalyzer {
         jpeg: ByteArray,
         prompt: String,
         useSearch: Boolean,
+        useThinking: Boolean,
     ): Attempt {
         val request = Request.Builder()
             .url(GEMINI_ENDPOINT + model + ":generateContent")
             .header("x-goog-api-key", apiKey)
             .post(
-                buildGeminiBody(jpeg, prompt, useSearch).toString()
+                buildGeminiBody(jpeg, prompt, useSearch, useThinking, model).toString()
                     .toRequestBody("application/json; charset=utf-8".toMediaType()),
             )
             .build()
@@ -173,7 +210,7 @@ object VisionAnalyzer {
                 }.getOrNull()
                 return when (result.code) {
                     404 -> Attempt.ModelMissing("모델 $model 을(를) 찾을 수 없습니다")
-                    400 -> Attempt.ToolsRejected(
+                    400 -> Attempt.Rejected(
                         "요청이 거부되었습니다 (HTTP 400): ${serverMessage ?: "이미지나 프롬프트를 확인하세요"}",
                     )
                     401, 403 -> Attempt.Failed("이 키로는 분석을 쓸 수 없습니다 (HTTP ${result.code})")

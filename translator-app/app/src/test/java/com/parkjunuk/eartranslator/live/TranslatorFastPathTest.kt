@@ -2,42 +2,101 @@ package com.parkjunuk.eartranslator.live
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * The speed of "내 말 통역하기": what 1.0.3 removed (a model name that only ever returned 404, so
- * every translation waited for a dead round trip) and what it added (no thinking pause). The
- * request itself needs a network, so these read the settings the request is built from.
+ * The speed of "내 말 통역하기": which model is asked first (a retired name spends a dead round trip
+ * before the real model is reached) and the settings that keep a one-sentence answer quick.
+ *
+ * 1.0.7 moved the chain to the Gemini 3 generation: `gemini-2.5-flash` was withdrawn on 2026-12-01
+ * and answers 404, so the fast path starts at `gemini-3.5-flash-lite`, and the thinking pause is
+ * asked for with `thinkingLevel` (MINIMAL) rather than the retired `thinkingBudget: 0`.
  */
 class TranslatorFastPathTest {
 
     @Test
     fun theFastestModelIsTriedFirst() {
         val chain = Translator.geminiModelChain()
-        assertEquals("gemini-2.5-flash-lite", chain.first())
-        assertEquals("gemini-2.5-flash", chain[1])
+        assertEquals("gemini-3.5-flash-lite", chain.first())
+        assertEquals("gemini-3.8-flash", chain[1])
     }
 
     @Test
-    fun noImaginaryModelIsAskedFor() {
-        val chain = Translator.geminiModelChain()
-        assertTrue(chain.none { it.contains("3.8") })
-        assertTrue(chain.none { it.contains("4-live") })
-        assertEquals(2, chain.size)
+    fun theChainOnlyHoldsModelsGoogleStillServes() {
+        assertEquals(
+            listOf(
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite",
+            ),
+            Translator.geminiModelChain(),
+        )
+        // The name that returned 404 on every translation in 1.0.6 must not be asked at all.
+        assertFalse(Translator.geminiModelChain().contains("gemini-2.5-flash"))
     }
 
     @Test
     fun theModelIsToldNotToThinkBeforeAnswering() {
-        val config = Translator.generationConfig()
-        val thinking = JSONObject(config.toString()).getJSONObject("thinkingConfig")
+        val thinking = Translator.generationConfig().getJSONObject("thinkingConfig")
+        assertEquals("MINIMAL", thinking.getString("thinkingLevel"))
+        assertFalse(thinking.has("thinkingBudget"))
+    }
+
+    @Test
+    fun a25FallbackStillGetsTheRetiredBudgetForm() {
+        // A 2.5 model refuses thinkingLevel; it is the last resort and keeps its old form.
+        val thinking = Translator.generationConfig("gemini-2.5-flash-lite")
+            .getJSONObject("thinkingConfig")
         assertEquals(0, thinking.getInt("thinkingBudget"))
+        assertFalse(thinking.has("thinkingLevel"))
+    }
+
+    @Test
+    fun aRejectedBodyIsRetriedOnceWithoutTheThinkingBlock() {
+        val config = Translator.generationConfig()
+        assertTrue(Translator.retriesWithoutThinking(400, config))
+        assertFalse(Translator.retriesWithoutThinking(400, Translator.plainGenerationConfig()))
+        assertFalse(Translator.retriesWithoutThinking(404, config))
+        assertFalse(Translator.retriesWithoutThinking(429, config))
+    }
+
+    @Test
+    fun theRetryKeepsTheRestOfTheFastSettings() {
+        val plain = Translator.plainGenerationConfig()
+        assertFalse(plain.has("thinkingConfig"))
+        assertEquals(600, plain.getInt("maxOutputTokens"))
     }
 
     @Test
     fun theAnswerIsSmallEnoughToComeBackQuickly() {
         val config = Translator.generationConfig()
         assertEquals(600, config.getInt("maxOutputTokens"))
-        assertEquals(0.2, config.getDouble("temperature"), 0.0001)
+        // Deprecated sampling parameter: ignored on Gemini 3 today, an error in later generations.
+        assertFalse(config.has("temperature"))
+    }
+
+    @Test
+    fun theAudioGoesInTheSameRequestAsThePrompt() {
+        val body = Translator.buildGeminiBody("번역해라", byteArrayOf(1, 2, 3))
+        val parts = body.getJSONArray("contents").getJSONObject(0).getJSONArray("parts")
+        assertEquals("번역해라", parts.getJSONObject(0).getString("text"))
+        assertEquals(
+            "audio/wav",
+            parts.getJSONObject(1).getJSONObject("inlineData").getString("mimeType"),
+        )
+        assertEquals(600, body.getJSONObject("generationConfig").getInt("maxOutputTokens"))
+        // A typed retry carries no audio at all.
+        val typed = Translator.buildGeminiBody("번역해라", null)
+        assertEquals(1, typed.getJSONArray("contents").getJSONObject(0).getJSONArray("parts").length())
+        assertEquals(
+            "MINIMAL",
+            typed.getJSONObject("generationConfig")
+                .getJSONObject("thinkingConfig")
+                .getString("thinkingLevel"),
+        )
     }
 }

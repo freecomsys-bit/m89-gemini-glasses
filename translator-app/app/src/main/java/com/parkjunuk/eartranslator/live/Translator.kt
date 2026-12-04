@@ -37,12 +37,19 @@ object Translator {
     /**
      * The fastest Gemini models for one spoken sentence, tried in this order.
      *
-     * 1.0.3 drops the names that were only guesses (`gemini-3.8-flash` and friends went straight
-     * to 404, and each 404 was a full round trip before the real model was tried): that dead first
-     * attempt was most of the "번역이 너무 오래 걸린다" the user reported. flash-lite answers a short
-     * utterance fastest, flash is the fallback when it is busy.
+     * 1.0.7 leaves the retired 2.5 names behind: `gemini-2.5-flash` was withdrawn and answers 404
+     * on this key, and `gemini-2.5-flash-lite` is now limited to keys that already used it. Google's
+     * own migration path takes a 2.5 Flash caller to `gemini-3.5-flash-lite`, whose default thinking
+     * level is already MINIMAL, so the fastest model is the first one tried; 3.8 Flash and 3.6 Flash
+     * follow for throughput, and 2.5 Flash-Lite stays as a last resort for a key that still has it.
      */
-    private val geminiModels = listOf("gemini-2.5-flash-lite", "gemini-2.5-flash")
+    private val geminiModels = listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+    )
 
     /**
      * Timeouts tuned for a one-sentence request: 5 s to connect and 20 s to read is already
@@ -86,11 +93,58 @@ object Translator {
     /** The model chain is the speed contract: the fastest first, no guessed names. Tested. */
     fun geminiModelChain(): List<String> = geminiModels
 
-    /** The request settings that keep a one-sentence translation fast (no thinking pause). */
-    fun generationConfig(): JSONObject = JSONObject()
-        .put("temperature", 0.2)
-        .put("maxOutputTokens", 600)
-        .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+    /**
+     * The request settings that keep a one-sentence translation fast (no thinking pause).
+     *
+     * Gemini 3 controls the pause with `thinkingLevel`; the 2.5-era `thinkingBudget: 0` is deprecated
+     * for those models and is refused intermittently (HTTP 400), so each generation gets the form it
+     * documents. `temperature` is a deprecated sampling parameter that Gemini 3 ignores today and
+     * rejects in later generations, so the app no longer sends it.
+     */
+    fun generationConfig(model: String = geminiModels.first()): JSONObject {
+        val config = JSONObject().put("maxOutputTokens", 600)
+        if (model.startsWith("gemini-2.5")) {
+            config.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        } else {
+            config.put("thinkingConfig", JSONObject().put("thinkingLevel", "MINIMAL"))
+        }
+        return config
+    }
+
+    /** The same request with no thinking block: the retry when a model refuses it (HTTP 400). */
+    fun plainGenerationConfig(): JSONObject = JSONObject().put("maxOutputTokens", 600)
+
+    /**
+     * Whether a refused request should be sent once more with [plainGenerationConfig].
+     *
+     * A 400 is a refused body, and the thinking block is the one part a model generation can refuse
+     * (thinkingLevel against a 2.5 model, or the retired budget form against a 3.x model). A bad key,
+     * a missing model or a quota is not fixed by dropping it.
+     */
+    fun retriesWithoutThinking(code: Int, config: JSONObject): Boolean =
+        code == 400 && config.has("thinkingConfig")
+
+    /** The body of one `generateContent` call; plain JSON so the tests read exactly what is sent. */
+    fun buildGeminiBody(
+        prompt: String,
+        audio: ByteArray?,
+        config: JSONObject = generationConfig(),
+    ): JSONObject {
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
+        if (audio != null) {
+            parts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "audio/wav")
+                        .put("data", Base64.encodeToString(audio, Base64.NO_WRAP)),
+                ),
+            )
+        }
+        return JSONObject()
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("generationConfig", config)
+    }
 
     // ── Gemini ───────────────────────────────────────────────────────────────
 
@@ -154,8 +208,15 @@ object Translator {
         data class Ok(val text: String, val model: String) : Attempt
         data class Missing(val message: String) : Attempt
         data class Busy(val message: String) : Attempt
-        /** [fatal] when retrying with another model cannot help (bad key, rejected request). */
-        data class Failed(val message: String, val fatal: Boolean = false) : Attempt
+        /**
+         * [fatal] when retrying with another model cannot help (bad key, rejected request), and
+         * [code] the HTTP status so a 400 can be retried without the thinking block.
+         */
+        data class Failed(
+            val message: String,
+            val fatal: Boolean = false,
+            val code: Int = 0,
+        ) : Attempt
     }
 
     private fun requestGemini(
@@ -164,24 +225,24 @@ object Translator {
         prompt: String,
         audio: ByteArray?,
     ): Attempt {
-        val parts = JSONArray().put(JSONObject().put("text", prompt))
-        if (audio != null) {
-            parts.put(
-                JSONObject().put(
-                    "inlineData",
-                    JSONObject()
-                        .put("mimeType", "audio/wav")
-                        .put("data", Base64.encodeToString(audio, Base64.NO_WRAP)),
-                ),
-            )
+        val config = generationConfig(model)
+        val first = sendGemini(apiKey, model, prompt, audio, config)
+        if (first is Attempt.Failed && retriesWithoutThinking(first.code, config)) {
+            // The model generation wants another form of the thinking setting: one more try with
+            // the plain settings is what Google's migration guide asks for.
+            return sendGemini(apiKey, model, prompt, audio, plainGenerationConfig())
         }
-        val body = JSONObject()
-            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put(
-                "generationConfig",
-                generationConfig(),
-            )
-            .toString()
+        return first
+    }
+
+    private fun sendGemini(
+        apiKey: String,
+        model: String,
+        prompt: String,
+        audio: ByteArray?,
+        config: JSONObject,
+    ): Attempt {
+        val body = buildGeminiBody(prompt, audio, config).toString()
         val request = Request.Builder()
             .url(GEMINI_ENDPOINT + model + ":generateContent")
             .header("x-goog-api-key", apiKey)
@@ -197,7 +258,11 @@ object Translator {
                 }.getOrNull()
                 return when (result.code) {
                     404 -> Attempt.Missing("모델 $model 을(를) 찾을 수 없습니다")
-                    400 -> Attempt.Failed("요청이 거부되었습니다 (HTTP 400): ${serverMessage ?: "음성 형식을 확인하세요"}", fatal = true)
+                    400 -> Attempt.Failed(
+                        "요청이 거부되었습니다 (HTTP 400): ${serverMessage ?: "음성 형식을 확인하세요"}",
+                        fatal = true,
+                        code = 400,
+                    )
                     401, 403 -> Attempt.Failed("이 키로는 번역을 쓸 수 없습니다 (HTTP ${result.code})", fatal = true)
                     429 -> Attempt.Busy("요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.")
                     500, 502, 503, 504 -> Attempt.Busy("모델 $model 이(가) 잠시 과부하입니다 (HTTP ${result.code}).")

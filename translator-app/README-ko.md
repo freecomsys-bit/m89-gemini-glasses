@@ -77,7 +77,8 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 - **카드 1** `📸 지금 보는 것 물어보기`(초록 강조): 한 장 찍어 실행 중인 라이브 세션(Gemini Live /
   OpenAI Realtime)에 사진과 질문을 **한 턴**으로 보내고 음성으로 답을 듣습니다. 세션이 꺼져 있으면
   자동으로 시작해 연결을 기다렸다가 보냅니다. `🔍 정밀 사진 분석 (글자·가격 정확히)` 는 라이브 세션과
-  별도로 고성능 비전 모델(Gemini `gemini-2.5-flash` → `-flash-lite` → `-pro`, OpenAI
+  별도로 고성능 비전 모델(Gemini `gemini-3.8-flash` → `gemini-3.5-flash-lite` → `gemini-3.6-flash` →
+  `gemini-3-flash-preview` → `gemini-2.5-flash-lite`, OpenAI
   `gpt-4o-mini` → `gpt-4o`)에 사진을 보내 정확히 읽고, 한국어 텍스트로 보여 주며 이어폰/스피커로
   한국어 음성으로 읽어 줍니다(`TtsSpeaker`). 읽는 동안에는 라이브 세션 마이크를 잠시 닫아, 폰이 자기
   소리를 다시 듣고 번역하지 않게 했습니다.

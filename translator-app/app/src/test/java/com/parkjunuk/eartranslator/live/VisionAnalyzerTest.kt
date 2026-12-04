@@ -53,6 +53,34 @@ class VisionAnalyzerTest {
     }
 
     @Test
+    fun theGeminiRequestAsksForTheThinkingSettingTheModelTakes() {
+        // A 400 is retried with the grounding or the thinking block left out, one at a time, so
+        // each switch has to be able to produce a body of its own.
+        val full = VisionAnalyzer.buildGeminiBody(jpeg, "x")
+        val thinking = full.getJSONObject("generationConfig").getJSONObject("thinkingConfig")
+        assertEquals("LOW", thinking.getString("thinkingLevel"))
+        // Deprecated sampling parameter: ignored on Gemini 3 today, an error later.
+        assertEquals(false, full.getJSONObject("generationConfig").has("temperature"))
+
+        val noThinking = VisionAnalyzer.buildGeminiBody(jpeg, "x", useThinking = false)
+        assertEquals(false, noThinking.getJSONObject("generationConfig").has("thinkingConfig"))
+        assertEquals(1, noThinking.getJSONArray("tools").length())
+
+        val neither = VisionAnalyzer.buildGeminiBody(jpeg, "x", useSearch = false, useThinking = false)
+        assertEquals(false, neither.has("tools"))
+        assertEquals(1_200, neither.getJSONObject("generationConfig").getInt("maxOutputTokens"))
+
+        // The 2.5 last resort still takes the retired budget form.
+        val old = VisionAnalyzer.buildGeminiBody(jpeg, "x", model = "gemini-2.5-flash-lite")
+        assertEquals(
+            0,
+            old.getJSONObject("generationConfig")
+                .getJSONObject("thinkingConfig")
+                .getInt("thinkingBudget"),
+        )
+    }
+
+    @Test
     fun theGeminiAnswerIsReadFromEveryCandidatePart() {
         val raw = """
             {"candidates":[{"content":{"parts":[{"text":"메뉴판이다."},{"text":"우동 8,000원"}]}}]}
@@ -83,8 +111,20 @@ class VisionAnalyzerTest {
     }
 
     @Test
-    fun theModelChainStartsWithTheModelsTheBriefNames() {
-        assertEquals("gemini-2.5-flash", VisionAnalyzer.GEMINI_MODELS.first())
+    fun theModelChainAsksForTheCurrentGoogleModels() {
+        assertEquals("gemini-3.8-flash", VisionAnalyzer.GEMINI_MODELS.first())
+        assertEquals(
+            listOf(
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.6-flash",
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite",
+            ),
+            VisionAnalyzer.GEMINI_MODELS,
+        )
+        // 2.5 Flash and 2.5 Pro are retired: a photo must not wait for their 404.
+        assertTrue(VisionAnalyzer.GEMINI_MODELS.none { it == "gemini-2.5-flash" || it == "gemini-2.5-pro" })
         assertEquals(listOf("gpt-4o-mini", "gpt-4o"), VisionAnalyzer.OPENAI_MODELS)
     }
 
