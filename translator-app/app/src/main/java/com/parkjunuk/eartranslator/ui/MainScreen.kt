@@ -80,8 +80,8 @@ fun MainScreen(
     onMode: (AssistantMode) -> Unit,
     onAsk: (String) -> Unit,
     onMyTarget: (PartnerLanguage) -> Unit,
-    onDualLeft: (ConversationLanguage) -> Unit,
-    onDualRight: (ConversationLanguage) -> Unit,
+    onLeftLanguage: (ConversationLanguage) -> Unit,
+    onRightLanguage: (ConversationLanguage) -> Unit,
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
 ) {
@@ -104,10 +104,10 @@ fun MainScreen(
         when (state.mode) {
             AssistantMode.INTERPRET -> LanguageChips(state.listen, onListen)
             AssistantMode.DUAL_EAR -> DualEarLanguageChips(
-                left = state.dualLeft,
-                right = state.dualRight,
-                onLeft = onDualLeft,
-                onRight = onDualRight,
+                left = state.leftLanguage,
+                right = state.rightLanguage,
+                onLeft = onLeftLanguage,
+                onRight = onRightLanguage,
             )
             AssistantMode.ASSISTANT -> Unit
         }
@@ -335,7 +335,7 @@ private fun DualEarGuideCard(state: InterpreterController.UiState) {
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = "L ${state.dualLeft.label}  ↔  R ${state.dualRight.label}",
+                text = "L ${state.leftLanguage.label}  ↔  R ${state.rightLanguage.label}",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary,

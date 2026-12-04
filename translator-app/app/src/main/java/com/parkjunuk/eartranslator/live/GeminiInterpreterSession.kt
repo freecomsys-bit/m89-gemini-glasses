@@ -75,8 +75,8 @@ class GeminiInterpreterSession(
     private val voice: String get() = prefs.geminiVoice
     private val listen get() = prefs.listen
     private val mode get() = prefs.mode
-    private val left get() = prefs.dualLeft
-    private val right get() = prefs.dualRight
+    private val left get() = prefs.leftLanguage
+    private val right get() = prefs.rightLanguage
 
     override fun start() {
         if (active) return

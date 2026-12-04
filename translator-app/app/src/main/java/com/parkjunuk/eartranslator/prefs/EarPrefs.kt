@@ -185,26 +185,29 @@ class EarPrefs private constructor(context: Context) {
 
     /**
      * The language of the person wearing the LEFT earbud in 👥 동시대화통역. Both of my own Korean
-     * languages are one setting each: L speaks this one, R speaks [dualRight], and the app plays
+     * languages are one setting each: L speaks this one, R speaks [rightLanguage], and the app plays
      * each translation into the ear of the person who does not understand it.
      */
-    var dualLeft: ConversationLanguage
+    var leftLanguage: ConversationLanguage
         get() = runCatching { ConversationLanguage.valueOf(str("dual_left") ?: "") }
             .getOrDefault(ConversationLanguage.KOREAN)
         set(value) = write { putString("dual_left", value.name) }
 
     /** The language of the person wearing the RIGHT earbud in 👥 동시대화통역. */
-    var dualRight: ConversationLanguage
+    var rightLanguage: ConversationLanguage
         get() = runCatching { ConversationLanguage.valueOf(str("dual_right") ?: "") }
             .getOrDefault(ConversationLanguage.ENGLISH)
         set(value) = write { putString("dual_right", value.name) }
 }
 
 /**
- * The two ways the one live session is used, switched by the tabs on the main screen.
+ * The three ways the one live session is used, switched by the tabs on the main screen.
  *
  * 1.0.2 adds [ASSISTANT]: the same engine, key and voice, but the model stops being a strict
  * interpreter and answers me in Korean instead of staying silent on my Korean.
+ *
+ * 1.0.4 adds [DUAL_EAR]: two people, one earbud each, and a translation for whichever ear did not
+ * hear the sentence.
  */
 enum class AssistantMode(val label: String, val emoji: String, val title: String) {
     INTERPRET("실시간 통역", "🎧", "실시간 통역"),

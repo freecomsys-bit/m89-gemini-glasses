@@ -28,7 +28,7 @@ import com.parkjunuk.eartranslator.prefs.PartnerLanguage
  * Switching mode restarts the live session, because the instruction is part of it.
  *
  * 1.0.4 adds 👥 동시대화통역: two people, one earbud each, so the state carries the language of
- * each ear ([UiState.dualLeft], [UiState.dualRight]) and a change of either restarts the session
+ * each ear ([UiState.leftLanguage], [UiState.rightLanguage]) and a change of either restarts the session
  * for the same reason — the two languages are half of the session's instruction.
  *
  * One live session exists at a time ([GeminiInterpreterSession] or [OpenAiInterpreterSession],
@@ -50,9 +50,9 @@ object InterpreterController : InterpreterSession.Listener {
         val listen: ListenLanguage = ListenLanguage.AUTO,
         val myTarget: PartnerLanguage = PartnerLanguage.JAPANESE,
         /** 👥 동시대화통역: the language of the person wearing the LEFT earbud. */
-        val dualLeft: ConversationLanguage = ConversationLanguage.KOREAN,
+        val leftLanguage: ConversationLanguage = ConversationLanguage.KOREAN,
         /** 👥 동시대화통역: the language of the person wearing the RIGHT earbud. */
-        val dualRight: ConversationLanguage = ConversationLanguage.ENGLISH,
+        val rightLanguage: ConversationLanguage = ConversationLanguage.ENGLISH,
         val original: String = "",
         val translation: String = "",
         val history: List<Caption> = emptyList(),
@@ -106,8 +106,8 @@ object InterpreterController : InterpreterSession.Listener {
                     mode = prefs.mode,
                     listen = prefs.listen,
                     myTarget = prefs.myTarget,
-                    dualLeft = prefs.dualLeft,
-                    dualRight = prefs.dualRight,
+                    leftLanguage = prefs.leftLanguage,
+                    rightLanguage = prefs.rightLanguage,
                 )
             }
             refreshOutput()
@@ -170,8 +170,8 @@ object InterpreterController : InterpreterSession.Listener {
                 mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
-                dualLeft = prefs.dualLeft,
-                dualRight = prefs.dualRight,
+                leftLanguage = prefs.leftLanguage,
+                rightLanguage = prefs.rightLanguage,
                 error = null,
                 original = "",
                 translation = "",
@@ -222,19 +222,19 @@ object InterpreterController : InterpreterSession.Listener {
      * The 👥 동시대화통역 languages. They live in the session instruction, so a running session is
      * replaced; with nothing running only the screen changes.
      */
-    fun setDualLeft(language: ConversationLanguage) {
+    fun setLeftLanguage(language: ConversationLanguage) {
         val app = appContext ?: return
-        if (_state.value.dualLeft == language) return
-        EarPrefs.get(app).dualLeft = language
-        _state.update { it.copy(dualLeft = language) }
+        if (_state.value.leftLanguage == language) return
+        EarPrefs.get(app).leftLanguage = language
+        _state.update { it.copy(leftLanguage = language) }
         if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) restartSession()
     }
 
-    fun setDualRight(language: ConversationLanguage) {
+    fun setRightLanguage(language: ConversationLanguage) {
         val app = appContext ?: return
-        if (_state.value.dualRight == language) return
-        EarPrefs.get(app).dualRight = language
-        _state.update { it.copy(dualRight = language) }
+        if (_state.value.rightLanguage == language) return
+        EarPrefs.get(app).rightLanguage = language
+        _state.update { it.copy(rightLanguage = language) }
         if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) restartSession()
     }
 
@@ -315,8 +315,8 @@ object InterpreterController : InterpreterSession.Listener {
                 mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
-                dualLeft = prefs.dualLeft,
-                dualRight = prefs.dualRight,
+                leftLanguage = prefs.leftLanguage,
+                rightLanguage = prefs.rightLanguage,
             )
         }
         if (_state.value.running && sessionChanged) restartSession()

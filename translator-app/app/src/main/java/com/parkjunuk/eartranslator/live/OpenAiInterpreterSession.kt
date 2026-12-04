@@ -279,8 +279,8 @@ class OpenAiInterpreterSession(
                 shape = shape,
                 mode = prefs.mode,
                 searchTools = !toolsRetried,
-                left = prefs.dualLeft,
-                right = prefs.dualRight,
+                left = prefs.leftLanguage,
+                right = prefs.rightLanguage,
             ),
         )
     }
@@ -313,7 +313,7 @@ class OpenAiInterpreterSession(
     /** 👥 동시대화통역 gets a stereo router; the other two modes play into both ears as before. */
     private fun dualEarRouter(): DualEarRouter? =
         if (prefs.mode == AssistantMode.DUAL_EAR) {
-            DualEarRouter(prefs.dualLeft, prefs.dualRight)
+            DualEarRouter(prefs.leftLanguage, prefs.rightLanguage)
         } else {
             null
         }
