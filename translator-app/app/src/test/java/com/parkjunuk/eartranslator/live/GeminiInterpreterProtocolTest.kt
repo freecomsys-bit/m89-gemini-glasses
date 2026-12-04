@@ -23,7 +23,7 @@ class GeminiInterpreterProtocolTest {
         listen: ListenLanguage = ListenLanguage.AUTO,
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
-        searchTools: Boolean = true,
+        toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
     ): JSONObject = JSONObject(
         GeminiInterpreterProtocol.buildSetup(
             model = "gemini-4-live",
@@ -32,7 +32,7 @@ class GeminiInterpreterProtocolTest {
             profile = profile,
             resumeHandle = resumeHandle,
             mode = mode,
-            searchTools = searchTools,
+            toolProfile = toolProfile,
         ),
     ).getJSONObject("setup")
 
@@ -114,9 +114,13 @@ class GeminiInterpreterProtocolTest {
     fun theAssistantDeclaresGoogleSearchGrounding() {
         val tools = setup(mode = AssistantMode.ASSISTANT).optJSONArray("tools")
         assertNotNull(tools)
-        assertEquals(1, tools!!.length())
-        // Live API shape: {"googleSearch": {}} is what enables real-time grounding.
+        // Live API shape: {"googleSearch": {}} is what enables real-time grounding, and 1.0.5 adds
+        // take_photo beside it, so the assistant can also look through the phone camera.
+        assertEquals(2, tools!!.length())
         assertNotNull(tools.getJSONObject(0).optJSONObject("googleSearch"))
+        val declarations = tools.getJSONObject(1).getJSONArray("functionDeclarations")
+        assertEquals(1, declarations.length())
+        assertEquals("take_photo", declarations.getJSONObject(0).getString("name"))
     }
 
     @Test
@@ -145,8 +149,18 @@ class GeminiInterpreterProtocolTest {
 
     @Test
     fun theAssistantCanBeOpenedWithoutTheSearchToolWhenTheKeyRefusesIt() {
-        // The fallback keeps the assistant usable instead of failing setup outright.
-        assertNull(setup(mode = AssistantMode.ASSISTANT, searchTools = false).optJSONArray("tools"))
+        // The fallback keeps the assistant usable (and keeps the camera) instead of failing setup.
+        val tools = setup(mode = AssistantMode.ASSISTANT, toolProfile = ToolProfile.CAMERA_ONLY)
+            .optJSONArray("tools")
+        assertNotNull(tools)
+        assertEquals(1, tools!!.length())
+        assertNull(tools.getJSONObject(0).optJSONObject("googleSearch"))
+        assertNotNull(tools.getJSONObject(0).optJSONArray("functionDeclarations"))
+    }
+
+    @Test
+    fun aKeyThatRefusesEveryToolStillGetsASession() {
+        assertNull(setup(mode = AssistantMode.ASSISTANT, toolProfile = ToolProfile.NONE).optJSONArray("tools"))
     }
 
     @Test
@@ -205,7 +219,7 @@ class GeminiInterpreterProtocolTest {
     @Test
     fun theAssistantModeSendsTheAssistantInstructionInsteadOfTheInterpreterRule() {
         val text = systemText(setup(mode = AssistantMode.ASSISTANT))
-        assertEquals(InterpreterPrompt.ASSISTANT, text)
+        assertEquals(InterpreterPrompt.assistant(cameraTool = true), text)
         assertTrue(!text.startsWith(InterpreterPrompt.STRICT))
     }
 

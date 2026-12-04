@@ -198,6 +198,15 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { ConversationLanguage.valueOf(str("dual_right") ?: "") }
             .getOrDefault(ConversationLanguage.ENGLISH)
         set(value) = write { putString("dual_right", value.name) }
+
+    /**
+     * 1.0.5: which one-touch mode the 🤖 AI 비서 photo cards use. It survives a restart, so the
+     * menu-reading mode chosen in a restaurant is still selected the next time the app opens.
+     */
+    var oneTouchMode: OneTouchMode
+        get() = runCatching { OneTouchMode.valueOf(str("one_touch_mode") ?: "") }
+            .getOrDefault(OneTouchMode.GENERAL)
+        set(value) = write { putString("one_touch_mode", value.name) }
 }
 
 /**

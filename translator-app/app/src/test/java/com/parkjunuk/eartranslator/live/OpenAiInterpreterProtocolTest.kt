@@ -19,7 +19,7 @@ class OpenAiInterpreterProtocolTest {
         listen: ListenLanguage = ListenLanguage.AUTO,
         shape: OpenAiInterpreterProtocol.SessionShape = OpenAiInterpreterProtocol.SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
-        searchTools: Boolean = true,
+        toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
     ): JSONObject = JSONObject(
         OpenAiInterpreterProtocol.buildSessionUpdate(
             listen = listen,
@@ -27,7 +27,7 @@ class OpenAiInterpreterProtocolTest {
             transcribeModel = "gpt-4o-mini-transcribe",
             shape = shape,
             mode = mode,
-            searchTools = searchTools,
+            toolProfile = toolProfile,
         ),
     ).getJSONObject("session")
 
@@ -163,7 +163,7 @@ class OpenAiInterpreterProtocolTest {
     @Test
     fun theAssistantModeSendsTheAssistantInstruction() {
         val instructions = session(mode = AssistantMode.ASSISTANT).getString("instructions")
-        assertEquals(InterpreterPrompt.ASSISTANT, instructions)
+        assertEquals(InterpreterPrompt.assistant(cameraTool = true), instructions)
     }
 
     @Test
@@ -185,11 +185,16 @@ class OpenAiInterpreterProtocolTest {
     @Test
     fun theAssistantRegistersTheWebSearchFunction() {
         val tools = session(mode = AssistantMode.ASSISTANT).getJSONArray("tools")
-        assertEquals(1, tools.length())
+        // 1.0.5 registers take_photo beside web_search.
+        assertEquals(2, tools.length())
         val tool = tools.getJSONObject(0)
         assertEquals("function", tool.getString("type"))
         assertEquals("web_search", tool.getString("name"))
         assertEquals("query", tool.getJSONObject("parameters").getJSONArray("required").getString(0))
+        val camera = tools.getJSONObject(1)
+        assertEquals("function", camera.getString("type"))
+        assertEquals("take_photo", camera.getString("name"))
+        assertEquals(0, camera.getJSONObject("parameters").getJSONArray("required").length())
     }
 
     @Test
@@ -201,8 +206,12 @@ class OpenAiInterpreterProtocolTest {
 
     @Test
     fun theAssistantCanBeOpenedWithoutTheSearchToolWhenTheAccountRefusesIt() {
+        val tools = session(mode = AssistantMode.ASSISTANT, toolProfile = ToolProfile.CAMERA_ONLY)
+            .getJSONArray("tools")
+        assertEquals(1, tools.length())
+        assertEquals("take_photo", tools.getJSONObject(0).getString("name"))
         assertNull(
-            session(mode = AssistantMode.ASSISTANT, searchTools = false).optJSONArray("tools"),
+            session(mode = AssistantMode.ASSISTANT, toolProfile = ToolProfile.NONE).optJSONArray("tools"),
         )
     }
 

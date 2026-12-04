@@ -113,7 +113,7 @@ object OpenAiInterpreterProtocol {
         transcribeModel: String,
         shape: SessionShape = SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
-        searchTools: Boolean = true,
+        toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
     ): String {
@@ -153,21 +153,62 @@ object OpenAiInterpreterProtocol {
             )
         val session = JSONObject()
             .put("type", "realtime")
-            .put("instructions", InterpreterPrompt.systemInstruction(mode, listen, left, right).take(8_000))
+            .put(
+                "instructions",
+                InterpreterPrompt.systemInstruction(
+                    mode = mode,
+                    listen = listen,
+                    left = left,
+                    right = right,
+                    cameraTool = mode == AssistantMode.ASSISTANT && toolProfile.camera,
+                ).take(8_000),
+            )
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
-        // The assistant may search the live web; the interpreter gets no tool, because a tool
-        // would let it act instead of translating. [searchTools] false is the retry for an
-        // account or model that refuses the tool.
-        if (mode == AssistantMode.ASSISTANT && searchTools) {
-            session.put("tools", assistantTools())
+        // The assistant may search the live web and look through the phone camera; the interpreter
+        // gets no tool, because a tool would let it act instead of translate. [toolProfile] is how
+        // an account or model that refuses a tool still gets a session.
+        if (mode == AssistantMode.ASSISTANT && (toolProfile.search || toolProfile.camera)) {
+            session.put("tools", assistantTools(toolProfile))
             session.put("tool_choice", "auto")
         }
         return JSONObject().put("type", "session.update").put("session", session).toString()
     }
 
-    /** The `web_search` function the AI 비서 mode registers on the session. */
-    fun assistantTools(): JSONArray = JSONArray().put(WebSearchTool.toolDefinition())
+    /** The functions the AI 비서 mode registers on the session: search, and the phone camera. */
+    fun assistantTools(toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA): JSONArray {
+        val tools = JSONArray()
+        if (toolProfile.search) tools.put(WebSearchTool.toolDefinition())
+        if (toolProfile.camera) tools.put(takePhotoToolDefinition())
+        return tools
+    }
+
+    /**
+     * `take_photo` as a Realtime function: no arguments. The wording is `M89 비서` 1.0.7's verified
+     * declaration — a look-at-this question always needs a NEW photo — with the phone camera in
+     * place of the glasses.
+     */
+    fun takePhotoToolDefinition(): JSONObject = JSONObject()
+        .put("type", "function")
+        .put("name", GeminiInterpreterProtocol.TAKE_PHOTO)
+        .put(
+            "description",
+            "Takes one photo with the phone's back camera and returns it. " +
+                "Call this BEFORE you answer whenever the user asks about what they are looking at: " +
+                "what something is, what is in front of them, reading a menu, sign, label or price, " +
+                "translating text they can see, or checking a person or an object. " +
+                "Such a question always needs a NEW photo: even when an earlier photo is already in " +
+                "the conversation, take a new one and answer from it, unless the user explicitly asks " +
+                "about that earlier photo. One photo is enough for one question. " +
+                "Do not call it for weather, news, general knowledge, small talk or language practice.",
+        )
+        .put(
+            "parameters",
+            JSONObject()
+                .put("type", "object")
+                .put("properties", JSONObject())
+                .put("required", JSONArray()),
+        )
 
     private fun pcmFormat(rate: Int): JSONObject = JSONObject()
         .put("type", "audio/pcm")
@@ -177,6 +218,50 @@ object OpenAiInterpreterProtocol {
     fun buildAudioAppend(pcm24k: ByteArray): String = JSONObject()
         .put("type", "input_audio_buffer.append")
         .put("audio", Base64.getEncoder().encodeToString(pcm24k))
+        .toString()
+
+    /**
+     * One user turn with the phone photo, mirrored as `input_image` + `input_text` — the GA shape
+     * `M89 비서` verified: `image_url` as a `data:` URI and `detail: high` for small print.
+     */
+    fun buildImageTurn(image: ByteArray, text: String): String {
+        val content = JSONArray()
+            .put(
+                JSONObject()
+                    .put("type", "input_image")
+                    .put(
+                        "image_url",
+                        "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(image),
+                    )
+                    .put("detail", "high"),
+            )
+            .put(JSONObject().put("type", "input_text").put("text", text.take(2_000)))
+        val item = JSONObject()
+            .put("type", "message")
+            .put("role", "user")
+            .put("content", content)
+        return JSONObject()
+            .put("type", "conversation.item.create")
+            .put("item", item)
+            .toString()
+    }
+
+    /** `response.create`: ask for the spoken answer after a photo or a tool result was sent. */
+    fun buildResponseCreate(): String = JSONObject()
+        .put("type", "response.create")
+        .put("response", JSONObject().put("output_modalities", JSONArray().put("audio")))
+        .toString()
+
+    /** The `function_call_output` item alone, for a tool answer that is not the last frame. */
+    fun buildFunctionCallOutputItem(callId: String, output: String): String = JSONObject()
+        .put("type", "conversation.item.create")
+        .put(
+            "item",
+            JSONObject()
+                .put("type", "function_call_output")
+                .put("call_id", callId)
+                .put("output", output.take(8_000)),
+        )
         .toString()
 
     /**

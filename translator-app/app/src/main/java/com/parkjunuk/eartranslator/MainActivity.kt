@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.parkjunuk.eartranslator.live.InterpreterController
+import com.parkjunuk.eartranslator.live.SmartPhoneCamera
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.ui.EarTheme
 import com.parkjunuk.eartranslator.ui.MainScreen
@@ -62,7 +63,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun requiredPermissions(): List<String> = buildList {
+private fun sessionPermissions(): List<String> = buildList {
     add(Manifest.permission.RECORD_AUDIO)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -74,7 +75,14 @@ private fun requiredPermissions(): List<String> = buildList {
     }
 }
 
-private fun hasAllPermissions(context: Context): Boolean = requiredPermissions().all {
+/**
+ * Everything asked for on first launch. The camera is not part of [sessionPermissions]: a user who
+ * refuses it can still translate and talk to the AI, and the photo card then offers its own
+ * "권한 허용" button.
+ */
+private fun requestedPermissions(): List<String> = sessionPermissions() + Manifest.permission.CAMERA
+
+private fun hasAllPermissions(context: Context): Boolean = sessionPermissions().all {
     ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
 }
 
@@ -83,17 +91,21 @@ private fun AppRoot() {
     val context = LocalContext.current
     val prefs = remember { EarPrefs.get(context) }
     var permissionsOk by remember { mutableStateOf(hasAllPermissions(context)) }
+    var cameraOk by remember { mutableStateOf(SmartPhoneCamera.hasPermission(context)) }
     var crashReport by remember { mutableStateOf<String?>(null) }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permissionsOk = hasAllPermissions(context)
+        cameraOk = SmartPhoneCamera.hasPermission(context)
     }
 
     LaunchedEffect(Unit) {
         runCatching { InterpreterController.init(context) }
             .onFailure { Log.w("MainActivity", "controller init failed: ${it.message}") }
         crashReport = runCatching { CrashLog.last(context) }.getOrNull()
-        if (!hasAllPermissions(context)) launcher.launch(requiredPermissions().toTypedArray())
+        if (!hasAllPermissions(context) || !SmartPhoneCamera.hasPermission(context)) {
+            launcher.launch(requestedPermissions().toTypedArray())
+        }
     }
 
     val state by InterpreterController.state.collectAsState()
@@ -101,7 +113,7 @@ private fun AppRoot() {
     Scaffold { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (!permissionsOk) {
-                PermissionBanner { launcher.launch(requiredPermissions().toTypedArray()) }
+                PermissionBanner { launcher.launch(sessionPermissions().toTypedArray()) }
             }
             Box(Modifier.fillMaxSize()) {
                 MainScreen(
@@ -111,7 +123,7 @@ private fun AppRoot() {
                         if (permissionsOk) {
                             runCatching { InterpreterController.toggle() }
                         } else {
-                            launcher.launch(requiredPermissions().toTypedArray())
+                            launcher.launch(sessionPermissions().toTypedArray())
                         }
                     },
                     onListen = { runCatching { InterpreterController.setListen(it) } },
@@ -119,7 +131,7 @@ private fun AppRoot() {
                         if (permissionsOk) {
                             runCatching { InterpreterController.togglePtt() }
                         } else {
-                            launcher.launch(requiredPermissions().toTypedArray())
+                            launcher.launch(sessionPermissions().toTypedArray())
                         }
                     },
                     onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
@@ -130,6 +142,25 @@ private fun AppRoot() {
                     onRightLanguage = { runCatching { InterpreterController.setRightLanguage(it) } },
                     onDismissError = { runCatching { InterpreterController.clearError() } },
                     onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
+                    onAskPhoto = {
+                        if (cameraOk) {
+                            runCatching { InterpreterController.askPhoto() }
+                        } else {
+                            launcher.launch(arrayOf(Manifest.permission.CAMERA))
+                        }
+                    },
+                    onAnalyzePhoto = {
+                        if (cameraOk) {
+                            runCatching { InterpreterController.analyzePhoto() }
+                        } else {
+                            launcher.launch(arrayOf(Manifest.permission.CAMERA))
+                        }
+                    },
+                    onRepeatAnalysis = { runCatching { InterpreterController.repeatAnalysis() } },
+                    onDismissAnalysis = { runCatching { InterpreterController.dismissAnalysis() } },
+                    onOneTouch = { runCatching { InterpreterController.setOneTouch(it) } },
+                    cameraGranted = cameraOk,
+                    onRequestCamera = { launcher.launch(arrayOf(Manifest.permission.CAMERA)) },
                 )
             }
         }

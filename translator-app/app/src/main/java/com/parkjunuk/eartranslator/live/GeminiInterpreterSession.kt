@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +17,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONObject
 
 /**
  * The continuous interpreter on Gemini Live.
@@ -37,6 +39,31 @@ class GeminiInterpreterSession(
         private const val SETUP_TIMEOUT_MS = 20_000L
         private const val MAX_RECONNECTS = 6
         private const val GO_AWAY_PAUSE_MS = 1_500L
+        /** How long a video frame gets to be ingested before the text-only tool result follows. */
+        private const val IMAGE_FRAME_INGEST_WAIT_MS = 1_200L
+
+        /**
+         * The setup shapes tried in order. The interpreter is tool-free; the AI 비서 keeps the camera
+         * as long as any tool survives, because the phone photo is the feature 1.0.5 adds.
+         */
+        fun attemptLadder(
+            mode: AssistantMode,
+        ): List<Pair<GeminiInterpreterProtocol.SetupProfile, ToolProfile>> =
+            if (mode == AssistantMode.ASSISTANT) {
+                listOf(
+                    GeminiInterpreterProtocol.SetupProfile.FULL to ToolProfile.SEARCH_AND_CAMERA,
+                    GeminiInterpreterProtocol.SetupProfile.MINIMAL to ToolProfile.SEARCH_AND_CAMERA,
+                    GeminiInterpreterProtocol.SetupProfile.FULL to ToolProfile.CAMERA_ONLY,
+                    GeminiInterpreterProtocol.SetupProfile.MINIMAL to ToolProfile.CAMERA_ONLY,
+                    GeminiInterpreterProtocol.SetupProfile.FULL to ToolProfile.SEARCH_ONLY,
+                    GeminiInterpreterProtocol.SetupProfile.MINIMAL to ToolProfile.NONE,
+                )
+            } else {
+                listOf(
+                    GeminiInterpreterProtocol.SetupProfile.FULL to ToolProfile.NONE,
+                    GeminiInterpreterProtocol.SetupProfile.MINIMAL to ToolProfile.NONE,
+                )
+            }
     }
 
     private val appContext: Context = context.applicationContext
@@ -48,17 +75,32 @@ class GeminiInterpreterSession(
     @Volatile
     private var ready = false
     private var active = false
-    private var profile = GeminiInterpreterProtocol.SetupProfile.FULL
+    /**
+     * 1.0.5: which setup shape is being tried. The order is FULL with both tools, then the camera
+     * alone, then the search alone, then neither — so a key or model that refuses one tool still
+     * gets an assistant, and the camera feature this update is about is the last thing dropped.
+     */
+    private var attempt = 0
+    private val attempts: List<Pair<GeminiInterpreterProtocol.SetupProfile, ToolProfile>> =
+        attemptLadder(prefs.mode)
+    private val profile: GeminiInterpreterProtocol.SetupProfile
+        get() = attempts.getOrElse(attempt) { attempts.last() }.first
+    private val toolProfile: ToolProfile
+        get() = attempts.getOrElse(attempt) { attempts.last() }.second
     private var resumeHandle: String? = null
     private var reconnects = 0
     private var muted = false
     private var setupWatchdog: Job? = null
 
+    /** Tool calls the model withdrew before the photo was ready. */
+    private val cancelledCalls: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    /** Tool calls already being answered, so a repeated call is not photographed twice. */
+    private val callsInFlight: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     /**
-     * Set when a key or model refused the Search tool: the assistant then starts without it (the
-     * 1.0.2 behaviour) instead of not starting at all.
+     * False once a model refused the picture inside a function response: the next photo then goes
+     * down the realtime stream and the tool result stays text.
      */
-    private var toolsDropped = false
+    private var toolImageInResponse = true
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val http = OkHttpClient.Builder()
@@ -83,9 +125,11 @@ class GeminiInterpreterSession(
         active = true
         ready = false
         reconnects = 0
-        profile = GeminiInterpreterProtocol.SetupProfile.FULL
+        attempt = 0
         resumeHandle = null
-        toolsDropped = false
+        cancelledCalls.clear()
+        callsInFlight.clear()
+        toolImageInResponse = true
         openSocket()
     }
 
@@ -111,6 +155,101 @@ class GeminiInterpreterSession(
     override fun sendText(text: String) {
         if (!ready || text.isBlank()) return
         socket?.send(GeminiInterpreterProtocol.buildText(text))
+    }
+
+    override fun askAboutPhoto(jpeg: ByteArray, question: String) {
+        val current = socket
+        if (!ready || current == null || jpeg.isEmpty()) {
+            listener.onError("사진을 보낼 AI 세션이 아직 준비되지 않았습니다. 잠시 뒤 다시 시도해 주세요.")
+            return
+        }
+        current.send(
+            GeminiInterpreterProtocol.buildClientImageTurn(
+                mimeType = GeminiInterpreterProtocol.IMAGE_MIME_TYPE,
+                bytes = jpeg,
+                text = question,
+            ),
+        )
+    }
+
+    // ── the take_photo tool ──────────────────────────────────────────────────
+
+    /**
+     * The AI 비서 asked for a look through the phone camera. The photo is taken by the screen's own
+     * capture path ([Listener.onTakePhotoRequested]), so the "최근 사진" preview and the 촬영 중
+     * state update exactly as they do for the 📸 button.
+     */
+    private fun onToolCall(event: InterpreterEvent.ToolCall) {
+        for (call in event.calls) {
+            if (call.name != GeminiInterpreterProtocol.TAKE_PHOTO) {
+                socket?.send(
+                    GeminiInterpreterProtocol.buildToolResponse(
+                        call.id,
+                        call.name,
+                        JSONObject().put("error", "지원하지 않는 도구다: ${call.name}"),
+                    ),
+                )
+                continue
+            }
+            if (!callsInFlight.add(call.id)) continue
+            listener.onTakePhotoRequested { jpeg -> answerPhotoCall(call, jpeg) }
+        }
+    }
+
+    private fun answerPhotoCall(call: LiveFunctionCall, jpeg: ByteArray?) {
+        callsInFlight.remove(call.id)
+        val current = socket ?: return
+        if (cancelledCalls.remove(call.id)) return
+        if (jpeg == null) {
+            current.send(
+                GeminiInterpreterProtocol.buildToolResponse(
+                    call.id,
+                    call.name,
+                    JSONObject()
+                        .put("status", "error")
+                        .put(
+                            "message",
+                            "스마트폰 카메라로 사진을 찍지 못했다. 사진 없이 아는 만큼만 짧게 답하고, " +
+                                "다시 보려면 📸 버튼을 눌러 달라고 안내한다.",
+                        ),
+                ),
+            )
+            return
+        }
+        if (!toolImageInResponse) {
+            // This model refused the inline image in a function response: give it the frame on the
+            // realtime stream first, then the plain result once it has had a moment to take it in.
+            current.send(
+                GeminiInterpreterProtocol.buildRealtimeBlob(
+                    "video",
+                    GeminiInterpreterProtocol.IMAGE_MIME_TYPE,
+                    jpeg,
+                ),
+            )
+            scope.launch {
+                delay(IMAGE_FRAME_INGEST_WAIT_MS)
+                sendPhotoToolResult(call, jpeg, includeImage = false)
+            }
+            return
+        }
+        sendPhotoToolResult(call, jpeg, includeImage = true)
+    }
+
+    private fun sendPhotoToolResult(call: LiveFunctionCall, jpeg: ByteArray, includeImage: Boolean) {
+        socket?.send(
+            GeminiInterpreterProtocol.buildToolResponse(
+                call.id,
+                call.name,
+                JSONObject()
+                    .put("status", "ok")
+                    .put(
+                        "note",
+                        "방금 스마트폰 후면 카메라로 찍은 사진 한 장이다. 이 사진에 실제로 보이는 것만 " +
+                            "근거로, 사용자가 물은 것부터 짧게 답한다.",
+                    ),
+                image = if (includeImage) jpeg else null,
+            ),
+        )
     }
 
     // ── socket ───────────────────────────────────────────────────────────────
@@ -170,9 +309,9 @@ class GeminiInterpreterSession(
                 if (httpCode != null) append(" (HTTP ").append(httpCode).append(')')
                 if (!body.isNullOrBlank()) append(": ").append(body.take(200))
             }
-            if (!ready && httpCode == null && profile != GeminiInterpreterProtocol.SetupProfile.MINIMAL) {
+            if (!ready && httpCode == null) {
                 // The handshake itself failed: one retry lower in the setup ladder.
-                lowerProfile("연결 실패: $detail")
+                advanceAttempt("연결 실패: $detail")
                 return
             }
             if (!active) return
@@ -196,6 +335,11 @@ class GeminiInterpreterSession(
                     Log.i(TAG, "goAway timeLeft=${event.timeLeft}")
                     if (active) reconnectOrFail("세션이 곧 갱신됩니다", pauseMs = GO_AWAY_PAUSE_MS)
                 }
+                is InterpreterEvent.ToolCall -> onToolCall(event)
+                is InterpreterEvent.ToolCallCancellation -> event.ids.forEach { id ->
+                    cancelledCalls += id
+                    callsInFlight.remove(id)
+                }
                 is InterpreterEvent.OriginalDelta -> {
                     audio?.noteOriginalDelta(event.text)
                     listener.onOriginalDelta(event.text)
@@ -218,14 +362,18 @@ class GeminiInterpreterSession(
     private fun onServerError(event: InterpreterEvent.Error) {
         val detail = event.message.ifBlank { event.raw.take(300) }
         if (!ready) {
-            if (mode == AssistantMode.ASSISTANT && !toolsDropped) {
-                retryWithoutTools("setup 거부: $detail")
-            } else if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
-                lowerProfile("setup 거부: $detail")
-            } else {
-                fail(detail)
-            }
+            // The setup was refused: try the next shape (both tools, camera alone, search alone,
+            // neither) instead of losing the assistant.
+            advanceAttempt("setup 거부: $detail")
             return
+        }
+        val lower = detail.lowercase()
+        if (toolImageInResponse &&
+            listOf("image", "inline", "parts", "function response").any { lower.contains(it) }
+        ) {
+            // The next look goes down the realtime stream instead of inside the tool result.
+            toolImageInResponse = false
+            Log.w(TAG, "model refused the inline photo in a tool response: $detail")
         }
         // A model that refuses one field mid-session must not close the interpreter: report it and
         // keep listening.
@@ -275,7 +423,7 @@ class GeminiInterpreterSession(
                 profile = profile,
                 resumeHandle = resumeHandle,
                 mode = mode,
-                searchTools = !toolsDropped,
+                toolProfile = toolProfile,
                 left = left,
                 right = right,
             ),
@@ -287,40 +435,25 @@ class GeminiInterpreterSession(
         setupWatchdog = scope.launch {
             delay(SETUP_TIMEOUT_MS)
             if (!ready && active) {
-                if (mode == AssistantMode.ASSISTANT && !toolsDropped) {
-                    retryWithoutTools("세션 설정 응답이 ${SETUP_TIMEOUT_MS / 1000}초 안에 오지 않았습니다")
-                } else if (profile == GeminiInterpreterProtocol.SetupProfile.FULL) {
-                    lowerProfile("세션 설정 응답이 ${SETUP_TIMEOUT_MS / 1000}초 안에 오지 않았습니다")
-                } else {
-                    fail("세션 설정에 실패했습니다: 서버가 setupComplete를 보내지 않았습니다")
-                }
+                advanceAttempt("세션 설정 응답이 ${SETUP_TIMEOUT_MS / 1000}초 안에 오지 않았습니다")
             }
         }
     }
 
     /**
-     * A refused Search tool must not cost the user the assistant: the same setup is sent again
-     * without tools, which is exactly the 1.0.2 session that already worked with this key.
+     * One rejected setup does not cost the user the assistant: the next shape is sent (FULL with
+     * both tools → minimal → camera alone → search alone → no tools), which is how 1.0.3 already
+     * survived a key that refused Search.
      */
-    private fun retryWithoutTools(reason: String) {
-        Log.w(TAG, "assistant setup rejected ($reason); retrying without the search tool")
-        toolsDropped = true
-        setupWatchdog?.cancel()
-        setupWatchdog = null
-        val current = socket
-        socket = null
-        runCatching { current?.cancel() }
-        if (!active) return
-        scope.launch {
-            delay(400)
-            if (active) openSocket()
+    private fun advanceAttempt(reason: String) {
+        val next = attempt + 1
+        if (next >= attempts.size) {
+            Log.w(TAG, "no setup shape left ($reason)")
+            fail(reason)
+            return
         }
-    }
-
-    /** FULL → MINIMAL: the next setup keeps the transcriptions and drops the tuning fields. */
-    private fun lowerProfile(reason: String) {
-        Log.w(TAG, "setup profile $profile rejected ($reason); retrying MINIMAL")
-        profile = GeminiInterpreterProtocol.SetupProfile.MINIMAL
+        attempt = next
+        Log.w(TAG, "setup refused ($reason); retrying profile=$profile tools=$toolProfile")
         setupWatchdog?.cancel()
         setupWatchdog = null
         val current = socket

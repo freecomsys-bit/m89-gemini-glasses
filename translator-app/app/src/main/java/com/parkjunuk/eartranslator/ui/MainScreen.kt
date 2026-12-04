@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -49,10 +52,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.eartranslator.live.InterpreterController
@@ -62,6 +69,7 @@ import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -84,12 +92,27 @@ fun MainScreen(
     onRightLanguage: (ConversationLanguage) -> Unit,
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
+    onAskPhoto: () -> Unit = {},
+    onAnalyzePhoto: () -> Unit = {},
+    onRepeatAnalysis: () -> Unit = {},
+    onDismissAnalysis: () -> Unit = {},
+    onOneTouch: (OneTouchMode) -> Unit = {},
+    cameraGranted: Boolean = true,
+    onRequestCamera: () -> Unit = {},
 ) {
     var settingsOpen by remember { mutableStateOf(false) }
+    val assistant = state.mode == AssistantMode.ASSISTANT
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            // The AI 비서 now carries the photo cards, a preview and the read-aloud answer as well
+            // as the transcript: on a small phone that is more than one screen, so that one mode
+            // scrolls instead of squeezing the subtitle area to nothing.
+            .then(
+                if (assistant) Modifier.verticalScroll(rememberScrollState())
+                else Modifier,
+            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -129,7 +152,24 @@ fun MainScreen(
             TextButton(onClick = { settingsOpen = true }) { Text("⚙️ 설정", fontSize = 13.sp) }
         }
 
-        CaptionList(state, Modifier.weight(1f))
+        if (assistant) {
+            // The three cards of the AI 대화 screen, with the phone's camera in place of the glasses.
+            PhotoCard(
+                state = state,
+                cameraGranted = cameraGranted,
+                onRequestCamera = onRequestCamera,
+                onAskPhoto = onAskPhoto,
+                onAnalyzePhoto = onAnalyzePhoto,
+            )
+            OneTouchCard(state.oneTouch, onOneTouch)
+            if (state.photoJpeg != null) RecentPhotoCard(state, onAnalyzePhoto)
+            AnalysisCard(state.analysis, state.analysisModel, state.analysisError, state.analyzing, onRepeatAnalysis, onDismissAnalysis)
+        }
+
+        CaptionList(
+            state = state,
+            modifier = if (assistant) Modifier.height(200.dp) else Modifier.weight(1f),
+        )
 
         if (state.mode == AssistantMode.ASSISTANT) {
             AskCard(state, onAsk)
@@ -612,6 +652,265 @@ private fun PttCard(
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Card 1 of the AI 대화 screen: 📸 asks the running AI 비서 about one fresh phone photo, 🔍 sends
+ * it to the precise vision model and reads the Korean answer out loud.
+ */
+@Composable
+private fun PhotoCard(
+    state: InterpreterController.UiState,
+    cameraGranted: Boolean,
+    onRequestCamera: () -> Unit,
+    onAskPhoto: () -> Unit,
+    onAnalyzePhoto: () -> Unit,
+) {
+    val busy = state.capturingPhoto || state.analyzing
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Button(
+                onClick = onAskPhoto,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.secondary,
+                    contentColor = MaterialTheme.colorScheme.onSecondary,
+                ),
+            ) {
+                if (state.capturingPhoto && !state.analyzing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSecondary,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("스마트폰으로 찍는 중…", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                } else {
+                    Text("📸  지금 보는 것 물어보기", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            OutlinedButton(
+                onClick = onAnalyzePhoto,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                if (state.analyzing) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text("정밀 분석 중…", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                } else {
+                    Text("🔍  정밀 사진 분석 (글자·가격 정확히)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Text(
+                "📸는 빠른 대화, 🔍는 고성능 비전 모델이 정확히 읽고 한국어로 읽어 줍니다.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (!cameraGranted) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "📷 카메라 권한이 필요합니다",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = onRequestCamera) { Text("권한 허용", fontSize = 12.sp) }
+                }
+            }
+        }
+    }
+}
+
+/** Card 2: the three one-touch modes the photo prompts follow. */
+@Composable
+private fun OneTouchCard(selected: OneTouchMode, onMode: (OneTouchMode) -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("원터치 모드", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OneTouchMode.entries.forEach { mode ->
+                    val label: @Composable () -> Unit = {
+                        Text(
+                            mode.chip,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val padding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
+                    if (selected == mode) {
+                        Button(
+                            onClick = {},
+                            modifier = Modifier.weight(1f),
+                            contentPadding = padding,
+                            shape = RoundedCornerShape(12.dp),
+                        ) { label() }
+                    } else {
+                        OutlinedButton(
+                            onClick = { onMode(mode) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = padding,
+                            shape = RoundedCornerShape(12.dp),
+                        ) { label() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Card 3: the last phone photo, how large it is, and a way to read it again. */
+@Composable
+private fun RecentPhotoCard(
+    state: InterpreterController.UiState,
+    onAnalyze: () -> Unit,
+) {
+    val bitmap = remember(state.photoJpeg) {
+        state.photoJpeg?.let { bytes ->
+            runCatching {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val longSide = maxOf(bounds.outWidth, bounds.outHeight)
+                val options = android.graphics.BitmapFactory.Options().apply {
+                    inSampleSize = if (longSide > 640) 2 else 1
+                }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                    ?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("최근 사진", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                bitmap?.let { image ->
+                    Image(
+                        bitmap = image,
+                        contentDescription = "스마트폰 카메라로 찍은 최근 사진",
+                        modifier = Modifier
+                            .width(96.dp)
+                            .height(72.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        "${state.photoWidth} × ${state.photoHeight}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        photoAge(state.photoAt),
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                TextButton(onClick = onAnalyze, enabled = !state.capturingPhoto && !state.analyzing) {
+                    Text("🔍 다시 분석", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+private fun photoAge(at: Long): String {
+    if (at <= 0L) return ""
+    val seconds = ((System.currentTimeMillis() - at) / 1000L).coerceAtLeast(0L)
+    return when {
+        seconds < 60 -> "방금 찍음"
+        seconds < 3_600 -> "${seconds / 60}분 전"
+        else -> "${seconds / 3_600}시간 전"
+    }
+}
+
+/** The 🔍 answer as text, with a way to hear it again or close it. */
+@Composable
+private fun AnalysisCard(
+    text: String?,
+    model: String?,
+    error: String?,
+    analyzing: Boolean,
+    onRepeat: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    if (text == null && error == null && !analyzing) return
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "🔍 정밀 분석",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                Spacer(Modifier.weight(1f))
+                model?.takeIf { it.isNotBlank() }?.let {
+                    Text(
+                        it,
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+            when {
+                analyzing -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "사진을 찍어 정확히 분석하는 중…",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+                error != null -> Text(
+                    error,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                text != null -> {
+                    Text(
+                        text,
+                        fontSize = 17.sp,
+                        lineHeight = 24.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onRepeat, shape = RoundedCornerShape(12.dp)) {
+                            Text("🔊 다시 듣기", fontSize = 13.sp)
+                        }
+                        OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) {
+                            Text("닫기", fontSize = 13.sp)
+                        }
+                    }
+                }
             }
         }
     }

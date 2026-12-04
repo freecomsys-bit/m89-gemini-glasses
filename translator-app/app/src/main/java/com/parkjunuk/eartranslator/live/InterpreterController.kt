@@ -17,6 +17,7 @@ import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 
 /**
@@ -68,10 +69,28 @@ object InterpreterController : InterpreterSession.Listener {
         val outputBluetooth: Boolean = false,
         /** False when only an earbud's call route is up: the sound really comes from the speaker. */
         val outputHeadset: Boolean = false,
+
+        // ── 1.0.5: the 🤖 AI 비서 photo cards ─────────────────────────────────
+        /** Which one-touch mode the photo prompts follow: 일반 · 일본어 · 메뉴·가격. */
+        val oneTouch: OneTouchMode = OneTouchMode.GENERAL,
+        /** True while the phone camera is taking a picture (📸, 🔍 or the AI's take_photo). */
+        val capturingPhoto: Boolean = false,
+        /** The last phone photo, shown small in the "최근 사진" card. */
+        val photoJpeg: ByteArray? = null,
+        val photoWidth: Int = 0,
+        val photoHeight: Int = 0,
+        val photoAt: Long = 0L,
+        /** True while the precise REST vision model is reading the last photo. */
+        val analyzing: Boolean = false,
+        val analysis: String? = null,
+        val analysisModel: String? = null,
+        val analysisError: String? = null,
     )
 
     private const val MAX_HISTORY = 40
     private const val PTT_MAX_MS = 20_000L
+    /** How long 📸 waits for a session that was just started to finish connecting. */
+    private const val SESSION_WAIT_MS = 8_000L
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -83,6 +102,8 @@ object InterpreterController : InterpreterSession.Listener {
     private var session: InterpreterSession? = null
     private var levelJob: Job? = null
     private var autoStopJob: Job? = null
+    /** Safety net for the muted microphone while 🔍 reads a photo out loud. */
+    private var unmuteJob: Job? = null
     private var deviceWatch: (() -> Unit)? = null
 
     /** A typed question held until the session that will carry it finishes connecting. */
@@ -108,6 +129,7 @@ object InterpreterController : InterpreterSession.Listener {
                     myTarget = prefs.myTarget,
                     leftLanguage = prefs.leftLanguage,
                     rightLanguage = prefs.rightLanguage,
+                    oneTouch = prefs.oneTouchMode,
                 )
             }
             refreshOutput()
@@ -193,6 +215,8 @@ object InterpreterController : InterpreterSession.Listener {
         runCatching { recorder.cancel() }
         levelJob?.cancel()
         autoStopJob?.cancel()
+        unmuteJob?.cancel()
+        unmuteJob = null
         TtsSpeaker.stop()
         app?.let { AudioRouting.restore(it) }
         app?.let { InterpreterService.stop(it) }
@@ -304,6 +328,222 @@ object InterpreterController : InterpreterSession.Listener {
         _state.update { it.copy(myTarget = language) }
     }
 
+    // ── 1.0.5: 🤖 AI 비서 phone camera, precise analysis, one-touch modes ─────
+
+    /** The 💬 일반 · 🇯🇵 일본어 · 📖 메뉴·가격 chips above the photo buttons. */
+    fun setOneTouch(mode: OneTouchMode) {
+        val app = appContext ?: return
+        if (_state.value.oneTouch == mode) return
+        EarPrefs.get(app).oneTouchMode = mode
+        _state.update { it.copy(oneTouch = mode) }
+    }
+
+    /**
+     * 📸 지금 보는 것 물어보기: one phone photo straight into the running AI 비서 session, answered
+     * by voice. With no session, one is started and the photo waits for it to finish connecting,
+     * exactly like a typed question.
+     */
+    fun askPhoto() {
+        val app = appContext ?: return
+        if (_state.value.capturingPhoto) return
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            _state.update { it.copy(error = missingKeyMessage(prefs)) }
+            return
+        }
+        if (!SmartPhoneCamera.hasPermission(app)) {
+            _state.update {
+                it.copy(error = "카메라 권한이 없습니다. 위의 '권한 허용'을 눌러 주세요.")
+            }
+            return
+        }
+        val wasRunning = _state.value.running
+        if (!wasRunning) start()
+        _state.update { it.copy(capturingPhoto = true, error = null) }
+        scope.launch {
+            val photo = SmartPhoneCamera.capture(app)
+            if (photo == null) {
+                _state.update {
+                    it.copy(capturingPhoto = false, error = "사진을 찍지 못했습니다. 카메라 권한과 다른 앱의 사용 여부를 확인해 주세요.")
+                }
+                return@launch
+            }
+            showPhoto(photo)
+            val question = _state.value.oneTouch.imagePrompt()
+            _state.update { current ->
+                current.copy(
+                    history = (current.history + Caption(question, "", System.currentTimeMillis()))
+                        .takeLast(MAX_HISTORY),
+                )
+            }
+            typedQuestionOpen = true
+            // The session may still be connecting: give it the same patience a typed question gets.
+            var waited = 0
+            while (_state.value.running && _state.value.phase != Phase.LISTENING && waited < SESSION_WAIT_MS) {
+                delay(250)
+                waited += 250
+            }
+            val current = session
+            if (!_state.value.running || _state.value.phase != Phase.LISTENING || current == null) {
+                typedQuestionOpen = false
+                _state.update { it.copy(error = "AI 비서 연결이 끊겼습니다. 사진은 '최근 사진'에 있습니다.") }
+                return@launch
+            }
+            current.askAboutPhoto(photo.jpeg, question)
+        }
+    }
+
+    /**
+     * 🔍 정밀 사진 분석: one phone photo to the full vision model over REST and read aloud in
+     * Korean. The live session keeps its socket but stops sending the microphone while the answer
+     * is spoken, so the phone cannot hear its own reading and translate it back.
+     */
+    fun analyzePhoto() {
+        val app = appContext ?: return
+        if (_state.value.capturingPhoto || _state.value.analyzing) return
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            _state.update { it.copy(error = missingKeyMessage(prefs)) }
+            return
+        }
+        if (!SmartPhoneCamera.hasPermission(app)) {
+            _state.update {
+                it.copy(error = "카메라 권한이 없습니다. 위의 '권한 허용'을 눌러 주세요.")
+            }
+            return
+        }
+        TtsSpeaker.stop()
+        session?.setMuted(true)
+        _state.update {
+            it.copy(
+                capturingPhoto = true,
+                analyzing = true,
+                analysis = null,
+                analysisModel = null,
+                analysisError = null,
+                error = null,
+            )
+        }
+        scope.launch {
+            val photo = SmartPhoneCamera.capture(app)
+            if (photo == null) {
+                session?.setMuted(false)
+                _state.update {
+                    it.copy(
+                        capturingPhoto = false,
+                        analyzing = false,
+                        analysisError = "사진을 찍지 못했습니다. 카메라 권한과 다른 앱의 사용 여부를 확인해 주세요.",
+                    )
+                }
+                return@launch
+            }
+            showPhoto(photo)
+            val result = VisionAnalyzer.analyze(prefs, photo.jpeg, _state.value.oneTouch.analysisPrompt())
+            if (!result.ok) {
+                session?.setMuted(false)
+                _state.update {
+                    it.copy(
+                        analyzing = false,
+                        analysisError = result.error ?: "사진 분석에 실패했습니다.",
+                    )
+                }
+                return@launch
+            }
+            _state.update { it.copy(analyzing = false, analysis = result.text, analysisModel = result.model) }
+            // The reading goes to the earbuds (or the speaker) in Korean; the microphone opens again
+            // only after it finished, so the live session never hears it.
+            TtsSpeaker.speak(
+                context = app,
+                text = result.text,
+                languageTags = listOf("ko-KR"),
+                stream = AudioManager.STREAM_MUSIC,
+            ) { warning ->
+                unmuteNow()
+                if (warning != null) _state.update { it.copy(error = warning) }
+            }
+            scheduleUnmute()
+        }
+    }
+
+    /** Reads the last 🔍 answer again. */
+    fun repeatAnalysis() {
+        val app = appContext ?: return
+        val text = _state.value.analysis ?: return
+        session?.setMuted(true)
+        TtsSpeaker.speak(
+            context = app,
+            text = text,
+            languageTags = listOf("ko-KR"),
+            stream = AudioManager.STREAM_MUSIC,
+        ) { _ -> unmuteNow() }
+        scheduleUnmute()
+    }
+
+    fun dismissAnalysis() {
+        TtsSpeaker.stop()
+        unmuteNow()
+        _state.update { it.copy(analysis = null, analysisModel = null, analysisError = null) }
+    }
+
+    /**
+     * The live session's microphone stays closed while the 🔍 answer is read out, so the phone
+     * cannot hear its own voice. This re-opens it even when the speech engine never reports back.
+     */
+    private fun scheduleUnmute(timeoutMs: Long = 25_000L) {
+        unmuteJob?.cancel()
+        unmuteJob = scope.launch {
+            delay(timeoutMs)
+            session?.setMuted(false)
+        }
+    }
+
+    private fun unmuteNow() {
+        unmuteJob?.cancel()
+        unmuteJob = null
+        session?.setMuted(false)
+    }
+
+    /** The AI's `take_photo` tool: the same capture path as 📸, so the preview updates too. */
+    override fun onTakePhotoRequested(onPhoto: (ByteArray?) -> Unit) {
+        val app = appContext
+        if (app == null) {
+            onPhoto(null)
+            return
+        }
+        scope.launch {
+            val photo = if (SmartPhoneCamera.hasPermission(app)) {
+                SmartPhoneCamera.capture(app)
+            } else {
+                null
+            }
+            if (photo == null) {
+                onPhoto(null)
+                return@launch
+            }
+            showPhoto(photo)
+            onPhoto(photo.jpeg)
+        }
+    }
+
+    private fun showPhoto(photo: SmartPhoneCamera.Photo) {
+        _state.update {
+            it.copy(
+                capturingPhoto = false,
+                photoJpeg = photo.jpeg,
+                photoWidth = photo.width,
+                photoHeight = photo.height,
+                photoAt = System.currentTimeMillis(),
+            )
+        }
+    }
+
+    private fun missingKeyMessage(prefs: EarPrefs): String =
+        if (prefs.engine == AiEngine.OPENAI) {
+            "OpenAI API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+        } else {
+            "Gemini API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+        }
+
     /** Re-reads the settings after the sheet saved them (engine/model/voice changes). */
     fun reloadSettings() {
         val app = appContext ?: return
@@ -317,6 +557,7 @@ object InterpreterController : InterpreterSession.Listener {
                 myTarget = prefs.myTarget,
                 leftLanguage = prefs.leftLanguage,
                 rightLanguage = prefs.rightLanguage,
+                oneTouch = prefs.oneTouchMode,
             )
         }
         if (_state.value.running && sessionChanged) restartSession()

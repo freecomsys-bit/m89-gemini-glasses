@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,8 +22,11 @@ import okhttp3.WebSocketListener
  * The continuous interpreter on OpenAI Realtime (GA `/v1/realtime`).
  *
  * The microphone streams continuously; the server's VAD ends a turn 350 ms after the speaker stops
- * and the model answers with Korean speech plus a Korean transcript for the subtitle. Photos and
- * tools are deliberately absent: this app only listens and translates.
+ * and the model answers with Korean speech plus a Korean transcript for the subtitle.
+ *
+ * 1.0.3 gave the AI 비서 a `web_search` function. 1.0.5 adds `take_photo`: the model can look
+ * through the phone's back camera when the question is about what is in front of the user, and the
+ * app answers the call with the photo as its own `input_image` item.
  *
  * If the account cannot open the chosen model the next GA model is tried once, and if the server
  * rejects a session field the same session is sent again in its minimal shape before giving up.
@@ -49,12 +53,17 @@ class OpenAiInterpreterSession(
     private var active = false
     private var reconnects = 0
     private var shapeRetried = false
-    /** Set when the account refused the Search tool: the assistant then starts without it. */
-    private var toolsRetried = false
+    /**
+     * 1.0.5: which tools the session declares. A refusal steps down search+camera → camera →
+     * search → none, so the phone camera survives as long as any tool does.
+     */
+    private var toolProfile = ToolProfile.SEARCH_AND_CAMERA
     private var shape = OpenAiInterpreterProtocol.SessionShape.FULL
     private var modelIndex = 0
     private var muted = false
     private var setupWatchdog: Job? = null
+    /** Tool calls already being answered, so a repeated call is not photographed twice. */
+    private val photoCallsInFlight: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     private val modelChain: List<String> = OpenAiInterpreterProtocol.modelChain(prefs.openAiModel)
     private val model: String get() = modelChain.getOrElse(modelIndex) { modelChain.last() }
@@ -79,9 +88,10 @@ class OpenAiInterpreterSession(
         ready = false
         reconnects = 0
         shapeRetried = false
-        toolsRetried = false
+        toolProfile = ToolProfile.SEARCH_AND_CAMERA
         shape = OpenAiInterpreterProtocol.SessionShape.FULL
         modelIndex = 0
+        photoCallsInFlight.clear()
         resampler.reset()
         openSocket()
     }
@@ -110,6 +120,16 @@ class OpenAiInterpreterSession(
         if (!ready || text.isBlank()) return
         val socket = socket ?: return
         OpenAiInterpreterProtocol.buildTextMessages(text).forEach { frame -> socket.send(frame) }
+    }
+
+    override fun askAboutPhoto(jpeg: ByteArray, question: String) {
+        val current = socket
+        if (!ready || current == null || jpeg.isEmpty()) {
+            listener.onError("사진을 보낼 AI 세션이 아직 준비되지 않았습니다. 잠시 뒤 다시 시도해 주세요.")
+            return
+        }
+        current.send(OpenAiInterpreterProtocol.buildImageTurn(jpeg, question))
+        current.send(OpenAiInterpreterProtocol.buildResponseCreate())
     }
 
     private fun openSocket() {
@@ -220,11 +240,17 @@ class OpenAiInterpreterSession(
 
     /**
      * The AI 비서 asked for a tool. `web_search` is run here, on the IO scope, and its answer goes
-     * back into the conversation so the model can speak it; an unknown tool gets a short note
-     * instead of leaving the answer hanging.
+     * back into the conversation so the model can speak it; `take_photo` goes to the screen's own
+     * capture path and the picture travels as its own `input_image` item right after the tool
+     * result, because `function_call_output.output` is text only.
      */
     private fun runToolCall(call: OpenAiInterpreterEvent.FunctionCall) {
         Log.i(TAG, "tool call ${call.name} args=${call.arguments.take(200)}")
+        if (call.name == GeminiInterpreterProtocol.TAKE_PHOTO) {
+            if (!photoCallsInFlight.add(call.callId)) return
+            listener.onTakePhotoRequested { jpeg -> answerPhotoCall(call, jpeg) }
+            return
+        }
         val query = if (call.name == WebSearchTool.FUNCTION_NAME) {
             WebSearchTool.extractQuery(call.arguments)
         } else {
@@ -242,20 +268,49 @@ class OpenAiInterpreterSession(
         }
     }
 
+    /**
+     * Answers one `take_photo` call: the tool result, then the photo as its own user item, then one
+     * `response.create` asking for the spoken answer.
+     */
+    private fun answerPhotoCall(call: OpenAiInterpreterEvent.FunctionCall, jpeg: ByteArray?) {
+        photoCallsInFlight.remove(call.callId)
+        val current = socket ?: return
+        if (jpeg == null) {
+            current.send(
+                OpenAiInterpreterProtocol.buildFunctionCallOutputItem(
+                    call.callId,
+                    "{\"status\":\"error\",\"message\":\"스마트폰 카메라로 사진을 찍지 못했다. 사진 없이 짧게 답하고, " +
+                        "다시 보려면 📸 버튼을 눌러 달라고 안내한다.\"}",
+                ),
+            )
+            current.send(OpenAiInterpreterProtocol.buildResponseCreate())
+            return
+        }
+        current.send(
+            OpenAiInterpreterProtocol.buildFunctionCallOutputItem(
+                call.callId,
+                "{\"status\":\"ok\",\"note\":\"방금 스마트폰 후면 카메라로 찍은 사진 한 장을 함께 보낸다.\"}",
+            ),
+        )
+        current.send(
+            OpenAiInterpreterProtocol.buildImageTurn(
+                jpeg,
+                "방금 스마트폰 후면 카메라로 찍은 사진이다. 이 사진에 실제로 보이는 것만 근거로, " +
+                    "사용자가 물은 것부터 짧게 답한다.",
+            ),
+        )
+        current.send(OpenAiInterpreterProtocol.buildResponseCreate())
+    }
+
     private fun handleServerError(event: OpenAiInterpreterEvent.ServerError) {
         val message = event.message.ifBlank { "OpenAI 오류" }
         val text = "${event.param.orEmpty()} ${event.code.orEmpty()} $message".lowercase()
         Log.w(TAG, "error code=${event.code} param=${event.param} message=$message")
         if (!ready) {
             if (isModelProblem(text) && retryWithNextModel(message)) return
-            // A refused Search tool must not cost the user the assistant: resend the same session
-            // without tools, which is the 1.0.2 session that already worked with this key.
-            if (prefs.mode == AssistantMode.ASSISTANT && !toolsRetried) {
-                toolsRetried = true
-                Log.i(TAG, "session.update refused with the search tool; retrying without it")
-                sendSessionUpdate()
-                return
-            }
+            // A refused tool must not cost the user the assistant: step down to the next tool set,
+            // keeping the phone camera as long as any tool survives.
+            if (isToolProblem(text) && stepDownTools(text)) return
             if (isShapeProblem(text) && !shapeRetried) {
                 shapeRetried = true
                 shape = OpenAiInterpreterProtocol.SessionShape.MINIMAL
@@ -278,12 +333,37 @@ class OpenAiInterpreterSession(
                 transcribeModel = prefs.openAiTranscribeModel,
                 shape = shape,
                 mode = prefs.mode,
-                searchTools = !toolsRetried,
+                toolProfile = toolProfile,
                 left = prefs.leftLanguage,
                 right = prefs.rightLanguage,
             ),
         )
     }
+
+    /**
+     * The account or model refused a tool: the same session is sent again one step down, ending at
+     * no tools, which is the 1.0.2 session that already worked with this key.
+     */
+    private fun stepDownTools(reason: String): Boolean {
+        val next = when (toolProfile) {
+            ToolProfile.SEARCH_AND_CAMERA -> ToolProfile.CAMERA_ONLY
+            ToolProfile.CAMERA_ONLY -> ToolProfile.SEARCH_ONLY
+            ToolProfile.SEARCH_ONLY -> ToolProfile.NONE
+            ToolProfile.NONE -> return false
+        }
+        toolProfile = next
+        Log.i(TAG, "session.update refused ($reason); retrying tools=$toolProfile")
+        sendSessionUpdate()
+        return true
+    }
+
+    private fun isToolProblem(text: String): Boolean = listOf(
+        "tool",
+        "function",
+        "take_photo",
+        "web_search",
+        "tool_choice",
+    ).any { text.contains(it) }
 
     private fun onSetupComplete() {
         if (state == InterpreterSession.State.LISTENING) return

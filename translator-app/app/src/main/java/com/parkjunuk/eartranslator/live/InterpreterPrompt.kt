@@ -64,6 +64,42 @@ object InterpreterPrompt {
             "Never say you cannot access real-time data, and never answer such a question from " +
             "memory alone."
 
+    /**
+     * 1.0.5: the camera rule, appended only to an AI 비서 session that really declares
+     * `take_photo`.
+     *
+     * It is `M89 비서` 1.0.7's verified policy, with the smart phone in place of the glasses: a
+     * look-at-this question always takes a NEW picture, because without that sentence the model
+     * answered "이거 뭐야?" from a photo taken minutes earlier. Everything else (weather, news,
+     * small talk) must be answered without opening the camera.
+     */
+    const val CAMERA_TOOL_POLICY =
+        "Camera: call take_photo ONCE before answering when the answer depends on what is in front of " +
+            "the user - what something is, what they are looking at, reading a menu, sign, label, price " +
+            "or notice, translating visible text, or checking a person or an object. " +
+            "A look-at-this question (\"이거 뭐야\", \"이게 뭐야\", \"봐봐\", \"앞에 뭐 있어\", \"읽어줘\", " +
+            "\"번역해줘\", \"얼마야\", \"what is this\", \"read this\", \"translate this\") always needs a NEW photo: " +
+            "even if an earlier photo is already in this conversation, call take_photo and answer only from " +
+            "the picture it returns now. Do not answer such a question from an earlier photo; reuse one only " +
+            "when the user explicitly refers back to it (\"아까 그 사진\", \"방금 찍은 사진\"). " +
+            "The photo comes back with the tool result; answer only from what it actually shows, most " +
+            "important first. " +
+            "Never call take_photo for weather, news, general knowledge, small talk, or language " +
+            "practice: answer those immediately without a photo. If the tool result says the photo " +
+            "failed, say that in one short sentence and move on instead of retrying."
+
+    /**
+     * The other half of the same rule: a session whose `take_photo` was dropped (the model refused
+     * the tool) must say the camera is unavailable instead of promising a picture it cannot take.
+     */
+    const val NO_CAMERA_TOOL_POLICY =
+        "Camera: this session has no camera tool. If the user asks about what they are looking at, " +
+            "say in one short sentence that the camera is unavailable and answer what you can without it."
+
+    /** The AI 비서 instruction, with or without the `take_photo` tool it is allowed to call. */
+    fun assistant(cameraTool: Boolean): String =
+        if (cameraTool) "$ASSISTANT $CAMERA_TOOL_POLICY" else "$ASSISTANT $NO_CAMERA_TOOL_POLICY"
+
     /** What the instruction adds for one language choice; the strict rule itself never changes. */
     fun languageRule(listen: ListenLanguage): String = when (listen) {
         ListenLanguage.AUTO ->
@@ -141,8 +177,13 @@ object InterpreterPrompt {
         listen: ListenLanguage,
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
+        /**
+         * `true` adds the camera rule, `false` the "no camera" rule, and `null` (the plain
+         * assistant instruction) neither — the live session always states which one it is.
+         */
+        cameraTool: Boolean? = null,
     ): String = when (mode) {
-        AssistantMode.ASSISTANT -> ASSISTANT
+        AssistantMode.ASSISTANT -> if (cameraTool == null) ASSISTANT else assistant(cameraTool)
         AssistantMode.DUAL_EAR -> dualEarInstruction(left, right)
         AssistantMode.INTERPRET -> systemInstruction(listen)
     }

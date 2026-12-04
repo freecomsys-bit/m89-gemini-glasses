@@ -17,6 +17,14 @@ interface InterpreterSession {
         fun onTurnFinished()
 
         fun onError(message: String)
+
+        /**
+         * The AI 비서's `take_photo` tool asked for one look through the phone camera. The listener
+         * takes the photo on its own IO thread and hands it back — or `null` when the camera is not
+         * available — so the session can answer the tool call either way instead of leaving the
+         * model waiting forever.
+         */
+        fun onTakePhotoRequested(onPhoto: (ByteArray?) -> Unit)
     }
 
     val state: State
@@ -33,4 +41,11 @@ interface InterpreterSession {
      * [Listener.onTranslationDelta] / [Listener.onTurnFinished] path, as speech and transcript.
      */
     fun sendText(text: String)
+
+    /**
+     * 1.0.5: one phone photo plus the question about it, for 📸 지금 보는 것 물어보기. The answer
+     * comes back as speech and transcript like a spoken question. The question follows the picture
+     * in the same turn, so the model cannot answer before it has seen the photo.
+     */
+    fun askAboutPhoto(jpeg: ByteArray, question: String)
 }

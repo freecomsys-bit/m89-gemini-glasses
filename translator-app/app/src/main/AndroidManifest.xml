@@ -10,6 +10,10 @@
     </queries>
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- 1.0.5: the AI 비서 phone camera (📸 / 🔍 / the take_photo tool). -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <!-- Reading the connected earbud's name for the status badge. -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission

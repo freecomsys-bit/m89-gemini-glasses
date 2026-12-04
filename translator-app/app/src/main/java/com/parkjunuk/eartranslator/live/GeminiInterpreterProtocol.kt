@@ -33,7 +33,19 @@ sealed interface InterpreterEvent {
     class Audio(val pcm: ByteArray) : InterpreterEvent
 
     data object TurnComplete : InterpreterEvent
+
+    /**
+     * `toolCall.functionCalls[]`: in the AI 비서 mode the model asks the app to run a tool. Only
+     * `take_photo` is declared, so the app answers it with one phone photo.
+     */
+    data class ToolCall(val calls: List<LiveFunctionCall>) : InterpreterEvent
+
+    /** The model withdrew a tool call before the app answered it. */
+    data class ToolCallCancellation(val ids: List<String>) : InterpreterEvent
 }
+
+/** One function call the server asks the app to run. */
+data class LiveFunctionCall(val id: String, val name: String)
 
 /**
  * The Gemini Live wire format of the interpreter.
@@ -43,8 +55,16 @@ sealed interface InterpreterEvent {
  * interpreter needs: no tools, no camera, no search. The one thing it adds is the strict
  * interpreter instruction, which is what stops the model from answering the other person instead
  * of translating them.
+ *
+ * 1.0.5 adds the AI 비서's phone-camera tool: `assistantTools` declares `take_photo` beside Google
+ * Search, `buildClientImageTurn` asks about a 📸 photo, and `buildToolResponse` answers a
+ * `toolCall` with the picture attached. The interpreter modes still declare no tool at all.
  */
 object GeminiInterpreterProtocol {
+    /** The one function the AI 비서 mode declares, and the name the model calls. */
+    const val TAKE_PHOTO = "take_photo"
+    const val IMAGE_MIME_TYPE = "image/jpeg"
+
     const val INPUT_SAMPLE_RATE_HZ = 16_000
     const val OUTPUT_SAMPLE_RATE_HZ = 24_000
     const val INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ"
@@ -84,7 +104,7 @@ object GeminiInterpreterProtocol {
         profile: SetupProfile = SetupProfile.FULL,
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
-        searchTools: Boolean = true,
+        toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
     ): String {
@@ -105,7 +125,16 @@ object GeminiInterpreterProtocol {
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(
-                JSONObject().put("text", InterpreterPrompt.systemInstruction(mode, listen, left, right)),
+                JSONObject().put(
+                    "text",
+                    InterpreterPrompt.systemInstruction(
+                        mode = mode,
+                        listen = listen,
+                        left = left,
+                        right = right,
+                        cameraTool = mode == AssistantMode.ASSISTANT && toolProfile.camera,
+                    ),
+                ),
             ),
         )
         val setup = JSONObject()
@@ -142,20 +171,106 @@ object GeminiInterpreterProtocol {
         val resumption = JSONObject()
         resumeHandle?.takeIf { it.isNotBlank() }?.let { resumption.put("handle", it) }
         setup.put("sessionResumption", resumption)
-        // The assistant answers questions about the world, so it gets Google Search grounding. The
-        // interpreter stays tool-free on purpose: a tool would let it act instead of translate.
-        // [searchTools] false is the retry for a key or model that refuses the tool.
-        if (mode == AssistantMode.ASSISTANT && searchTools) {
-            setup.put("tools", assistantTools())
+        // The assistant answers questions about the world, so it gets Google Search grounding, and
+        // it can look through the phone camera when the question is about what is in front of the
+        // user. The interpreter stays tool-free on purpose: a tool would let it act instead of
+        // translate. [toolProfile] is how a key or model that refuses a tool still gets a session.
+        if (mode == AssistantMode.ASSISTANT && (toolProfile.search || toolProfile.camera)) {
+            setup.put("tools", assistantTools(toolProfile))
         }
         return JSONObject().put("setup", setup).toString()
     }
 
     /**
      * The tools an AI 비서 session declares. Google Search is what turns "실시간 데이터베이스 접근
-     * 권한이 없어 알려줄 수 없다" into a real answer about today's weather, news or exchange rate.
+     * 권한이 없어 알려줄 수 없다" into a real answer about today's weather, news or exchange rate;
+     * `take_photo` is what lets "이거 뭐야?" be answered from a fresh picture.
      */
-    fun assistantTools(): JSONArray = JSONArray().put(JSONObject().put("googleSearch", JSONObject()))
+    fun assistantTools(toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA): JSONArray {
+        val tools = JSONArray()
+        if (toolProfile.search) tools.put(JSONObject().put("googleSearch", JSONObject()))
+        if (toolProfile.camera) {
+            tools.put(JSONObject().put("functionDeclarations", JSONArray().put(takePhotoDeclaration())))
+        }
+        return tools
+    }
+
+    /**
+     * `take_photo`: no arguments, and BLOCKING so the model waits for the picture before it speaks
+     * instead of talking first and looking afterwards. The wording is `M89 비서` 1.0.7's verified
+     * declaration: a look-at-this question always needs a NEW photo, even when an earlier one is
+     * already in the conversation.
+     */
+    fun takePhotoDeclaration(): JSONObject = JSONObject()
+        .put("name", TAKE_PHOTO)
+        .put(
+            "description",
+            "Takes one photo with the phone's back camera and returns it. " +
+                "Call this BEFORE you answer whenever the user asks about what they are looking at: " +
+                "what something is, what is in front of them, reading a menu, sign, label or price, " +
+                "translating text they can see, or checking a person or an object. " +
+                "Such a question always needs a NEW photo: even when an earlier photo is already in " +
+                "the conversation, take a new one and answer from it, unless the user explicitly asks " +
+                "about that earlier photo. One photo is enough for one question. " +
+                "Do not call it for weather, news, general knowledge, small talk or language practice.",
+        )
+        .put("behavior", "BLOCKING")
+        .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
+
+    /**
+     * A photo question as one completed user turn: the image (`inlineData`) and then its text, both
+     * in `clientContent`, so the model receives them in order and cannot answer before the picture
+     * is in. `M89 비서` verified this shape on the phone.
+     */
+    fun buildClientImageTurn(mimeType: String, bytes: ByteArray, text: String): String {
+        val parts = JSONArray()
+            .put(inlineDataPart(mimeType, bytes))
+            .put(JSONObject().put("text", text.take(2_000)))
+        val content = JSONObject()
+            .put("turns", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put("turnComplete", true)
+        return JSONObject().put("clientContent", content).toString()
+    }
+
+    private fun inlineDataPart(mimeType: String, bytes: ByteArray): JSONObject = JSONObject().put(
+        "inlineData",
+        JSONObject()
+            .put("mimeType", mimeType)
+            .put("data", Base64.getEncoder().encodeToString(bytes)),
+    )
+
+    /**
+     * Answers one `toolCall` with the matching `id` and `name`. [image] goes in as the
+     * `functionResponse.parts[].inlineData` the Live API documents for a multimodal function
+     * response, so the model has the picture the moment it reads the result.
+     */
+    fun buildToolResponse(
+        callId: String,
+        name: String,
+        payload: JSONObject,
+        image: ByteArray? = null,
+        mimeType: String = IMAGE_MIME_TYPE,
+    ): String {
+        val response = JSONObject()
+            .put("id", callId)
+            .put("name", name)
+            .put("response", payload)
+        if (image != null) {
+            response.put("parts", JSONArray().put(inlineDataPart(mimeType, image)))
+        }
+        return JSONObject()
+            .put("toolResponse", JSONObject().put("functionResponses", JSONArray().put(response)))
+            .toString()
+    }
+
+    /** A `realtimeInput` media blob; [field] is `audio` or `video`. */
+    fun buildRealtimeBlob(field: String, mimeType: String, bytes: ByteArray): String = JSONObject()
+        .put(
+            "realtimeInput",
+            JSONObject()
+                .put(field, JSONObject().put("mimeType", mimeType).put("data", Base64.getEncoder().encodeToString(bytes))),
+        )
+        .toString()
 
     /** One `realtimeInput.audio` blob: 100 ms of 16 kHz mono PCM16. */
     fun buildAudio(pcm16k: ByteArray): String = JSONObject()
@@ -207,6 +322,29 @@ object GeminiInterpreterProtocol {
             ?.let { events += InterpreterEvent.Resumption(it) }
         message.optJSONObject("goAway")?.let { goAway ->
             events += InterpreterEvent.GoAway(goAway.optString("timeLeft"))
+        }
+        message.optJSONObject("toolCall")?.let { toolCall ->
+            val listed = toolCall.optJSONArray("functionCalls")
+            val calls = mutableListOf<LiveFunctionCall>()
+            if (listed != null) {
+                for (index in 0 until listed.length()) {
+                    val call = listed.optJSONObject(index) ?: continue
+                    val id = call.optString("id")
+                    val name = call.optString("name")
+                    if (id.isNotBlank() && name.isNotBlank()) calls += LiveFunctionCall(id, name)
+                }
+            }
+            if (calls.isNotEmpty()) events += InterpreterEvent.ToolCall(calls)
+        }
+        message.optJSONObject("toolCallCancellation")?.let { cancellation ->
+            val listed = cancellation.optJSONArray("ids")
+            val ids = mutableListOf<String>()
+            if (listed != null) {
+                for (index in 0 until listed.length()) {
+                    listed.optString(index).takeIf { it.isNotBlank() }?.let { ids += it }
+                }
+            }
+            if (ids.isNotEmpty()) events += InterpreterEvent.ToolCallCancellation(ids)
         }
         val serverContent = message.optJSONObject("serverContent") ?: return events
         serverContent.optJSONObject("inputTranscription")
