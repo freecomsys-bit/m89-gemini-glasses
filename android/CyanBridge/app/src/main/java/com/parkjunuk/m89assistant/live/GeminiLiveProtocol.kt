@@ -150,15 +150,23 @@ object GeminiLiveProtocol {
     /**
      * `take_photo`: no arguments, and BLOCKING so the model waits for the picture before it
      * answers instead of talking first and looking afterwards.
+     *
+     * The description says a look-at-this question takes a new photo even when an earlier picture
+     * is already in the conversation: the model reads the tool description as strictly as the
+     * system instruction, and the old wording let it answer "이게 뭐야?" from a 📸 photo taken
+     * minutes before.
      */
     fun takePhotoDeclaration(): JSONObject = JSONObject()
         .put("name", TAKE_PHOTO)
         .put(
             "description",
-            "Takes one photo with the smart-glasses camera and returns it to you. " +
+            "Takes one photo with the smart-glasses camera and returns it. " +
                 "Call this BEFORE you answer whenever the user asks about what they are looking at: " +
                 "what something is, what is in front of them, reading a menu, sign, label or price, " +
                 "translating text they can see, or checking a person or an object. " +
+                "Such a question always needs a NEW photo: even when an earlier photo is already in the " +
+                "conversation, take a new one and answer from it, unless the user explicitly asks about " +
+                "that earlier photo. " +
                 "One photo is enough for one question. " +
                 "Do not call it for weather, news, general knowledge, small talk or language practice.",
         )
@@ -181,7 +189,7 @@ object GeminiLiveProtocol {
     /** A completed user text turn (`clientContent`), capped at 2,000 characters. */
     fun buildClientTextTurn(text: String): String {
         val parts = JSONArray().put(JSONObject().put("text", text.take(2_000)))
-        return clientContentTurn(parts, turnComplete = true)
+        return clientContentTurn(parts)
     }
 
     /**
@@ -193,19 +201,7 @@ object GeminiLiveProtocol {
         val parts = JSONArray()
             .put(inlineDataPart(mimeType, bytes))
             .put(JSONObject().put("text", text.take(2_000)))
-        return clientContentTurn(parts, turnComplete = true)
-    }
-
-    /**
-     * A photo added to the conversation as context only (`turnComplete = false`): the model keeps
-     * it for the next question but says nothing now. This is how a session that opens right after
-     * 📸 can answer about that picture without taking another.
-     */
-    fun buildClientImageContext(mimeType: String, bytes: ByteArray, note: String): String {
-        val parts = JSONArray()
-            .put(inlineDataPart(mimeType, bytes))
-            .put(JSONObject().put("text", note.take(2_000)))
-        return clientContentTurn(parts, turnComplete = false)
+        return clientContentTurn(parts)
     }
 
     private fun inlineDataPart(mimeType: String, bytes: ByteArray): JSONObject = JSONObject().put(
@@ -215,10 +211,10 @@ object GeminiLiveProtocol {
             .put("data", encode(bytes)),
     )
 
-    private fun clientContentTurn(parts: JSONArray, turnComplete: Boolean): String {
+    private fun clientContentTurn(parts: JSONArray): String {
         val content = JSONObject()
             .put("turns", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("turnComplete", turnComplete)
+            .put("turnComplete", true)
         return JSONObject().put("clientContent", content).toString()
     }
 
@@ -397,12 +393,23 @@ object GeminiLiveProtocol {
     /**
      * The camera rule, kept out of the user's own prompt so a custom prompt cannot switch the
      * glasses into taking a picture of every sentence.
+     *
+     * A look-at-this question always takes a NEW photo. A session may already hold an earlier
+     * picture (📸 pressed a moment ago), and without this rule the model answered from that old
+     * picture instead of the glasses' current view — "이게 뭐야?" described what was captured
+     * minutes before.
      */
     const val CAMERA_TOOL_POLICY =
         "Camera: call take_photo ONCE before answering when the answer depends on what is in front of " +
             "the user — what something is, what they are looking at, reading a menu, sign, label, price " +
-            "or notice, translating visible text, or checking a person or object. The photo comes back " +
-            "with the tool result; answer only from what it actually shows, most important first. " +
+            "or notice, translating visible text, or checking a person or object. " +
+            "A look-at-this question (\"이거 뭐야\", \"이게 뭐야\", \"봐봐\", \"앞에 뭐 있어\", \"읽어줘\", " +
+            "\"번역해줘\", \"얼마야\", \"what is this\", \"read this\", \"translate this\") always needs a NEW photo: " +
+            "even if an earlier photo is already in this conversation, call take_photo and answer only from " +
+            "the picture it returns now. Do not answer such a question from an earlier photo; reuse one only " +
+            "when the user explicitly refers back to it (\"아까 그 사진\", \"방금 찍은 사진\"). " +
+            "The photo comes back with the tool result; answer only from what it actually shows, most " +
+            "important first. " +
             "Never call take_photo for weather, news, general knowledge, small talk, or language " +
             "practice: answer those immediately without a photo. If the tool result says the photo " +
             "failed, say that in one short sentence and move on instead of retrying."

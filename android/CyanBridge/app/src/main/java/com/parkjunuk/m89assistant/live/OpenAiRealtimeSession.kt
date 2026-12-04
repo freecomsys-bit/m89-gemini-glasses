@@ -109,6 +109,10 @@ class OpenAiRealtimeSession(
             append("reading a menu, sign, label or price, translating visible text, or checking a person or object — ")
             append("call the take_photo function ONCE before you answer. The picture arrives in the messages after the call; ")
             append("answer only from what it actually shows, most important first. ")
+            append("Such a question always needs a NEW photo: even if an earlier photo is already in this conversation ")
+            append("(for example one the user took with the 📸 button a moment ago), still call take_photo and answer from ")
+            append("the picture that comes back now — never from the old photo, unless the user explicitly refers back ")
+            append("to it (\"아까 그 사진\", \"방금 찍은 사진\"). ")
             append("Never call take_photo for weather, news, general knowledge, small talk or language practice: ")
             append("answer those immediately, with no photo. ")
             append("If the tool result says the photo failed, say so in one short sentence and suggest the 📸 button; ")
@@ -175,18 +179,6 @@ class OpenAiRealtimeSession(
             // `speech_stopped` instead of starting a reply in the middle of their sentence.
             heldPhoto = jpeg to text
         }
-    }
-
-    /**
-     * Adds a photo the user just took as context, without asking for an answer.
-     *
-     * This is what makes a session that opens right after 📸 (“AI 대화”) able to answer about that
-     * picture straight away, instead of starting a second four-second capture.
-     */
-    override fun primePhoto(jpeg: ByteArray, note: String) {
-        if (!ready || !imageSupported) return
-        // No `response.create` after it: a context photo must not make the assistant speak.
-        socket?.send(OpenAiRealtimeProtocol.buildImageTurn(jpeg, note))
     }
 
     override fun sendText(text: String) {
@@ -530,7 +522,7 @@ class OpenAiRealtimeSession(
         return when {
             lower.contains("beta api is no longer supported") ->
                 "OpenAI가 베타 실시간 API를 종료했습니다. 이 버전은 GA 방식으로 연결합니다. " +
-                    "계속 뜨면 앱을 최신 버전(1.0.6-m89)으로 다시 설치해 주세요."
+                    "계속 뜨면 앱을 최신 버전(1.0.7-m89)으로 다시 설치해 주세요."
             isModelProblem(lower) ->
                 "$message\n(설정에서 실시간 모델을 gpt-realtime 으로 바꿔 보세요. " +
                     "이 키로 쓸 수 있는 모델이 아닐 수 있습니다.)"

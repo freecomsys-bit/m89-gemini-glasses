@@ -193,6 +193,9 @@ object OpenAiRealtimeProtocol {
                     "Call this BEFORE answering whenever the user asks about what they are looking at: " +
                     "what something is, what is in front of them, reading a menu, sign, label or price, " +
                     "translating text they can see, or checking a person or an object. " +
+                    "Such a question always needs a NEW photo: even when an earlier photo is already in the " +
+                    "conversation, take a new one and answer from it, unless the user explicitly asks about " +
+                    "that earlier photo. " +
                     "One photo is enough for one question. " +
                     "Do not call it for weather, news, general knowledge, small talk or language practice.",
             )

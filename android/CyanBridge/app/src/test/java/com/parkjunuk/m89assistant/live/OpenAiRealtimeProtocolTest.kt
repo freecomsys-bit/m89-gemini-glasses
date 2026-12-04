@@ -213,6 +213,9 @@ class OpenAiRealtimeProtocolTest {
         assertFalse(tool.has("function"))
         assertEquals("object", tool.getJSONObject("parameters").getString("type"))
         assertTrue(tool.getString("description").contains("BEFORE answering"))
+        // 1.0.7-m89: a look-at-this question takes a new photo even after an earlier one.
+        assertTrue(tool.getString("description").contains("always needs a NEW photo"))
+        assertTrue(tool.getString("description").contains("earlier photo"))
     }
 
     @Test

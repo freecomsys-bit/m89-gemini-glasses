@@ -48,9 +48,6 @@ object LiveController : LiveSession.Listener {
     private const val MAX_TRANSCRIPT_LINES = 40
     private const val AUTO_PHOTO_MIN_INTERVAL_MS = 8_000L
 
-    /** A photo younger than this is handed to a new session as context; older is not trusted. */
-    private const val PRIME_PHOTO_MAX_AGE_MS = 120_000L
-
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
 
@@ -58,8 +55,6 @@ object LiveController : LiveSession.Listener {
     private var appContext: Context? = null
     private var session: LiveSession? = null
     private var lastAutoPhotoAt = 0L
-    /** The photo already handed to the running session as context, so it is not sent twice. */
-    private var primedPhotoPath: String? = null
     /** The glasses take one photo at a time: 📸, 정밀 분석 and the AI's take_photo all queue here. */
     private val captureLock = Mutex()
 
@@ -102,7 +97,6 @@ object LiveController : LiveSession.Listener {
     fun endSession() {
         session?.stop()
         session = null
-        primedPhotoPath = null
         _state.update { it.copy(live = LiveSession.State.IDLE, detail = "", speaking = false) }
     }
 
@@ -344,33 +338,6 @@ object LiveController : LiveSession.Listener {
 
     override fun onSetupComplete() {
         _state.update { it.copy(error = null) }
-        primeRecentPhoto()
-    }
-
-    /**
-     * Hands the photo that was just taken to a session that has only now become ready.
-     *
-     * "📸 → AI 대화" otherwise starts a second four-second capture while the picture the user meant
-     * is already on disk. The photo goes in as context only, so nothing is spoken until they ask.
-     */
-    private fun primeRecentPhoto() {
-        val app = context() ?: return
-        val path = state.value.lastPhotoPath ?: return
-        if (path == primedPhotoPath) return
-        val file = File(path)
-        if (!file.exists()) return
-        val age = System.currentTimeMillis() - file.lastModified()
-        if (age !in 1_000L..PRIME_PHOTO_MAX_AGE_MS) return
-        val target = session ?: return
-        primedPhotoPath = path
-        scope.launch {
-            val jpeg = runCatching { file.readBytes() }.getOrNull() ?: return@launch
-            target.primePhoto(
-                jpeg,
-                "사용자가 방금 안경으로 찍은 사진이다(질문이 아직 없다). 사진에 대해 물으면 이것을 먼저 본다. " +
-                    "지금 화면과 조금 다를 수 있다는 점은 감안한다.",
-            )
-        }
     }
 
     private fun savePhoto(context: Context, jpeg: ByteArray): String {

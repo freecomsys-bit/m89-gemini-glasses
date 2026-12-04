@@ -175,13 +175,23 @@ class GeminiLiveProtocolTest {
     }
 
     @Test
-    fun aPrimedPhotoDoesNotMakeTheModelSpeak() {
-        val content = JSONObject(
-            GeminiLiveProtocol.buildClientImageContext("image/jpeg", byteArrayOf(1, 2), "방금 찍은 사진"),
-        ).getJSONObject("clientContent")
-        // turnComplete = false: the picture joins the context, the model stays quiet.
-        assertFalse(content.getBoolean("turnComplete"))
-        assertEquals(2, content.getJSONArray("turns").getJSONObject(0).getJSONArray("parts").length())
+    fun aLookAtThisQuestionAlwaysTakesANewPhotoEvenWithAnEarlierOne() {
+        val instruction = setup(GeminiLiveProtocol.SetupProfile.FULL)
+            .getJSONObject("systemInstruction")
+            .getJSONArray("parts")
+            .getJSONObject(0)
+            .getString("text")
+        // 1.0.7-m89: "이게 뭐야" used to be answered from the 📸 photo the session was primed
+        // with. The rule now asks for a fresh capture, with the user's own words as the trigger.
+        assertTrue(instruction.contains("always needs a NEW photo"))
+        assertTrue(instruction.contains("이거 뭐야"))
+        assertTrue(instruction.contains("even if an earlier photo is already in this conversation"))
+        assertTrue(instruction.contains("아까 그 사진"))
+        // And the tool description carries the same rule, not only the system instruction.
+        val description = functionDeclaration(setup(GeminiLiveProtocol.SetupProfile.FULL))
+            .getString("description")
+        assertTrue(description.contains("always needs a NEW photo"))
+        assertTrue(description.contains("earlier photo"))
     }
 
     @Test

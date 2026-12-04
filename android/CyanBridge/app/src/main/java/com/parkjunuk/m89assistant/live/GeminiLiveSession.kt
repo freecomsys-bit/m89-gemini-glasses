@@ -67,8 +67,6 @@ class GeminiLiveSession(
     /** Latest photo and text queued before `setupComplete`; the new session sends them first. */
     private var pendingPhoto: Pair<ByteArray, String>? = null
     private var pendingText: String? = null
-    /** A photo handed over as context (primed), waiting for a session that is not ready yet. */
-    private var pendingPrime: Pair<ByteArray, String>? = null
     /** Tool calls already being handled, so a repeated call is not photographed twice. */
     private val toolCallsInFlight: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     /** Calls the server withdrew (the user interrupted); they must not be answered. */
@@ -106,7 +104,6 @@ class GeminiLiveSession(
         setupWatchdog = null
         pendingPhoto = null
         pendingText = null
-        pendingPrime = null
         toolCallsInFlight.clear()
         cancelledToolCalls.clear()
         val current = socket
@@ -135,25 +132,6 @@ class GeminiLiveSession(
         }
         socket?.send(
             GeminiLiveProtocol.buildClientImageTurn(
-                GeminiLiveProtocol.IMAGE_MIME_TYPE,
-                jpeg,
-                text,
-            ),
-        )
-    }
-
-    /**
-     * Adds a photo as context without asking for an answer (`turnComplete = false`), so a session
-     * that opens right after 📸 knows that picture when the user first asks about it.
-     */
-    override fun primePhoto(jpeg: ByteArray, note: String) {
-        val text = note.ifBlank { "사용자가 방금 안경으로 찍은 사진이다." }
-        if (!active || !ready) {
-            pendingPrime = jpeg to text
-            return
-        }
-        socket?.send(
-            GeminiLiveProtocol.buildClientImageContext(
                 GeminiLiveProtocol.IMAGE_MIME_TYPE,
                 jpeg,
                 text,
@@ -417,16 +395,6 @@ class GeminiLiveSession(
         ).also { it.startCapture() }
         setState(LiveSession.State.READY, "듣고 있어요")
         listener.onSetupComplete()
-        pendingPrime?.let { (jpeg, note) ->
-            pendingPrime = null
-            socket?.send(
-                GeminiLiveProtocol.buildClientImageContext(
-                    GeminiLiveProtocol.IMAGE_MIME_TYPE,
-                    jpeg,
-                    note,
-                ),
-            )
-        }
         pendingPhoto?.let { (jpeg, text) ->
             pendingPhoto = null
             socket?.send(

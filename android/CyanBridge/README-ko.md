@@ -62,6 +62,8 @@ OpenAI 실시간 대화에서 **“전송되는 사진이 없다”**고 답하�
   사진과 함께 다시 답합니다. 최소 세션 설정(MINIMAL)에서도 `create_response=false`를 유지합니다.
 - `AI 대화`를 시작할 때 2분 안에 찍은 안경 사진이 있으면 답을 요구하지 않는 컨텍스트로 먼저
   넣습니다(`primePhoto`). 📸로 찍은 사진을 이어서 바로 물어볼 수 있습니다.
+  (1.0.7-m89에서 **제거**: 이 문맥 사진 때문에 "이게 뭐야?"에 새로 찍지 않고 옛 사진을 설명하는
+  문제가 생겼습니다. 아래 1.0.7 변경 절을 보세요.)
 - 안내 문구: 사진이 아직 없으면 “사진이 없다”고 단정하지 말고 📸를 눌러 달라고 말합니다.
 - 확인: GA 스펙(`input_image` + `data:image/jpeg;base64,…` + `detail: auto|low|high`)을 공식
   문서로 재확인했고, `gpt-realtime`·`gpt-realtime-2`·`gpt-realtime-mini` 모두 이미지 입력을
@@ -104,3 +106,26 @@ OpenAI 실시간 대화에서 **“전송되는 사진이 없다”**고 답하�
   `FunctionResponsePart.inlineData`를, OpenAI GA 문서로 `session.tools`·`function_call_output`·
   `input_image`를 대조했습니다. JVM 유닛 테스트 35건(도구 직렬화·`toolCall` 파싱·함수 호출
   이벤트 포함) 통과, 로컬 debug APK 빌드 성공.
+  (1.0.7-m89에서 이 절의 문맥 사진 `primePhoto`는 제거했습니다.)
+
+### 1.0.7-m89 변경 — "이게 뭐야?"는 항상 새로 찍는다
+
+"이게 뭐야?"라고 물으면 안경이 **새 사진을 찍지 않고 이미 찍혀 있던 사진만 설명하는** 문제를
+고쳤습니다. 1.0.6에서 넣은 "AI 대화를 켜면 최근 사진을 조용히 문맥에 넣는" 동작이 원인이었습니다.
+
+- **원인**: `LiveController.onSetupComplete()`가 `primeRecentPhoto()`로 최근 2분 안에 찍은 사진
+  (`lastPhotoPath`)을 세션 문맥에 먼저 넣었습니다. `📸` 테스트를 하고 `AI 대화`를 켜면 대화에
+  이미 사진이 있었고, 모델은 "사진이 이미 있다"고 판단해 `take_photo`를 부르지 않고 그 옛
+  사진을 설명했습니다.
+- **자동 문맥 주입 제거**: 세션 시작 시 옛 사진을 넣던 `primeRecentPhoto()`(그리고 `primePhoto`
+  통로)를 **코드에서 완전히 삭제**했습니다. 📸 버튼은 사진과 질문을 한 턴으로 보내므로
+  (`askAboutPhoto`) 미리 넣어 둘 이유가 없습니다. 이제 대화 중 사진은 모델이 `take_photo`로
+  찍은 것, 또는 📸로 방금 찍어 질문과 함께 보낸 것뿐입니다.
+- **새 사진 우선 규칙을 문구로 강제**: `CAMERA_TOOL_POLICY`, `take_photo` 도구 설명
+  (`GeminiLiveProtocol.takePhotoDeclaration`, `OpenAiRealtimeProtocol.toolsDeclaration`),
+  `OpenAiRealtimeSession.instructions` 네 곳 모두에 같은 규칙을 넣었습니다 — "이거 뭐야·이게
+  뭐야·봐봐·앞에 뭐 있어·읽어줘·번역해줘·얼마야처럼 눈앞을 묻는 질문은, 대화 앞부분에 이전
+  사진이 있더라도 **반드시 `take_photo`를 새로 호출해 지금 찍은 사진만 보고 답한다**. 사용자가
+  '아까 그 사진'처럼 명시하지 않는 한 이전 사진을 재사용하지 않는다."
+- 확인: JVM 유닛 테스트 35건 통과(`GeminiLiveProtocolTest` 13건에 새 사진 우선 규칙 검사 추가),
+  로컬 debug APK 빌드 성공(`versionCode 8`, `1.0.7-m89`, APK dex에 `1.0.6-m89` 0회·`1.0.7-m89` 3회).
