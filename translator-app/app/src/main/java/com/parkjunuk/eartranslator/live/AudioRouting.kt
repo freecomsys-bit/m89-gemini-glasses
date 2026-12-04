@@ -22,6 +22,10 @@ import androidx.core.content.ContextCompat
  *
  * [Output.headset] is what the echo gate keys on: with the translation in an earbud only a little
  * of it reaches the microphone, but through the phone speaker all of it does.
+ *
+ * Which device is chosen is [AudioOutputPolicy]'s decision, and it never hands SCO back: a headset
+ * appears twice in the output list (A2DP for music, SCO for calls), and the SCO entry can come
+ * first. Pinning a `USAGE_MEDIA` track to it is what made 1.0.1 play the translation into silence.
  */
 object AudioRouting {
     private const val TAG = "AudioRouting"
@@ -35,26 +39,33 @@ object AudioRouting {
 
     data class Output(
         val label: String,
+        /** The badge device talks Bluetooth (SCO counts). */
         val bluetooth: Boolean,
-        /** Bluetooth, USB, wired or a hearing aid: sound goes into an ear, not into the room. */
+        /**
+         * A media route into an ear was found, so sound really plays there. False when only the
+         * headset's SCO call route is connected: the earbud is on the head, but the translation
+         * comes out of the phone speaker, and the echo gate must treat it as a speaker.
+         */
         val headset: Boolean,
+        /** The device to pin a media track to, or null for the system's default media routing. */
         val device: AudioDeviceInfo?,
     )
 
-    private val BLUETOOTH_TYPES = setOf(
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-        AudioDeviceInfo.TYPE_BLE_HEADSET,
-        AudioDeviceInfo.TYPE_BLE_SPEAKER,
-    )
-
-    // A generic USB device/USB accessory is left out on purpose: it may be a sound card driving
-    // room speakers, and calling that an ear device would shorten the echo gate wrongly.
-    private val WIRED_TYPES = setOf(
-        AudioDeviceInfo.TYPE_WIRED_HEADSET,
-        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-        AudioDeviceInfo.TYPE_USB_HEADSET,
-    )
+    /** What a platform output device is, for [AudioOutputPolicy]. Named constants, no magic ints. */
+    fun kindOf(type: Int): EarOutputKind = when (type) {
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> EarOutputKind.A2DP
+        AudioDeviceInfo.TYPE_BLE_HEADSET -> EarOutputKind.BLE_HEADSET
+        AudioDeviceInfo.TYPE_BLE_SPEAKER -> EarOutputKind.BLE_SPEAKER
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> EarOutputKind.WIRED_HEADSET
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> EarOutputKind.WIRED_HEADPHONES
+        AudioDeviceInfo.TYPE_USB_HEADSET -> EarOutputKind.USB_HEADSET
+        AudioDeviceInfo.TYPE_HEARING_AID -> EarOutputKind.HEARING_AID
+        AudioDeviceInfo.TYPE_BLE_HEARING_AID -> EarOutputKind.HEARING_AID
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> EarOutputKind.BLUETOOTH_SCO
+        // A generic USB device/USB accessory stays OTHER on purpose: it may be a sound card
+        // driving room speakers, and calling that an ear would shorten the echo gate wrongly.
+        else -> EarOutputKind.OTHER
+    }
 
     private fun manager(context: Context): AudioManager? =
         runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull()
@@ -81,28 +92,37 @@ object AudioRouting {
         val devices = runCatching { audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
             .getOrNull()
             .orEmpty()
-        devices.firstOrNull { it.type in BLUETOOTH_TYPES }?.let { bluetooth ->
-            val label = nameOf(context, bluetooth).ifBlank { "블루투스 이어폰" }
-            return Output(label, true, true, bluetooth)
-        }
-        devices.firstOrNull { it.type in WIRED_TYPES }?.let { wired ->
-            val label = nameOf(context, wired).ifBlank { "유선 이어폰" }
-            return Output(label, false, true, wired)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_HEARING_AID }?.let { aid ->
-                val label = nameOf(context, aid).ifBlank { "보청기" }
-                return Output(label, true, true, aid)
+        val kinds = devices.map { kindOf(it.type) }
+        val mediaIndex = AudioOutputPolicy.mediaIndex(kinds)
+        val badgeIndex = AudioOutputPolicy.badgeIndex(kinds)
+            ?: return Output("폰 스피커", false, false, null)
+        val badge = devices[badgeIndex]
+        val kind = kinds[badgeIndex]
+        val media = mediaIndex?.let { devices[it] }
+        val label = nameOf(context, badge).ifBlank {
+            when (kind) {
+                EarOutputKind.HEARING_AID -> "보청기"
+                EarOutputKind.WIRED_HEADSET,
+                EarOutputKind.WIRED_HEADPHONES,
+                EarOutputKind.USB_HEADSET,
+                -> "유선 이어폰"
+                EarOutputKind.BLUETOOTH_SCO -> "블루투스 이어폰 (통화 채널)"
+                else -> "블루투스 이어폰"
             }
         }
-        return Output("폰 스피커", false, false, null)
+        return Output(
+            label = label,
+            bluetooth = kind.bluetooth,
+            headset = media != null,
+            device = media,
+        )
     }
 
     /**
      * The external output playback should pin to, if any. Pinning keeps the translation in the ear
      * for the whole sentence even if the phone hands routing over mid-utterance.
      */
-    fun earbuds(context: Context): AudioDeviceInfo? = output(context).takeIf { it.headset }?.device
+    fun earbuds(context: Context): AudioDeviceInfo? = output(context).device
 
     /** How long the microphone stays gated after playback, for the current output. */
     fun echoTailMillis(context: Context): Long =

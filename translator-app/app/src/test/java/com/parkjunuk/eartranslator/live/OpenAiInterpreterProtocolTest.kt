@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import org.json.JSONObject
@@ -16,12 +17,14 @@ class OpenAiInterpreterProtocolTest {
     private fun session(
         listen: ListenLanguage = ListenLanguage.AUTO,
         shape: OpenAiInterpreterProtocol.SessionShape = OpenAiInterpreterProtocol.SessionShape.FULL,
+        mode: AssistantMode = AssistantMode.INTERPRET,
     ): JSONObject = JSONObject(
         OpenAiInterpreterProtocol.buildSessionUpdate(
             listen = listen,
             voice = "marin",
             transcribeModel = "gpt-4o-mini-transcribe",
             shape = shape,
+            mode = mode,
         ),
     ).getJSONObject("session")
 
@@ -150,5 +153,27 @@ class OpenAiInterpreterProtocolTest {
     @Test
     fun aFrameThatIsNotJsonIsIgnoredInsteadOfThrowing() {
         assertNull(OpenAiInterpreterProtocol.parseServerMessage("not json"))
+    }
+
+    // ── 1.0.2: the AI 비서 mode and the typed question ─────────────────────────
+
+    @Test
+    fun theAssistantModeSendsTheAssistantInstruction() {
+        val instructions = session(mode = AssistantMode.ASSISTANT).getString("instructions")
+        assertEquals(InterpreterPrompt.ASSISTANT, instructions)
+    }
+
+    @Test
+    fun aTypedQuestionIsAUserTextMessageFollowedByAResponse() {
+        val frames = OpenAiInterpreterProtocol.buildTextMessages("오늘 날씨 어때?").map { JSONObject(it) }
+        assertEquals(2, frames.size)
+        assertEquals("conversation.item.create", frames[0].getString("type"))
+        val item = frames[0].getJSONObject("item")
+        assertEquals("message", item.getString("type"))
+        assertEquals("user", item.getString("role"))
+        val content = item.getJSONArray("content").getJSONObject(0)
+        assertEquals("input_text", content.getString("type"))
+        assertEquals("오늘 날씨 어때?", content.getString("text"))
+        assertEquals("response.create", frames[1].getString("type"))
     }
 }

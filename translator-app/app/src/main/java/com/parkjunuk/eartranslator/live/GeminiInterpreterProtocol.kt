@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import okhttp3.HttpUrl
@@ -76,6 +77,7 @@ object GeminiInterpreterProtocol {
         voice: String,
         profile: SetupProfile = SetupProfile.FULL,
         resumeHandle: String? = null,
+        mode: AssistantMode = AssistantMode.INTERPRET,
     ): String {
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
@@ -93,7 +95,9 @@ object GeminiInterpreterProtocol {
             )
         val systemInstruction = JSONObject().put(
             "parts",
-            JSONArray().put(JSONObject().put("text", systemInstruction(listen))),
+            JSONArray().put(
+                JSONObject().put("text", InterpreterPrompt.systemInstruction(mode, listen)),
+            ),
         )
         val setup = JSONObject()
             .put("model", "models/" + model.trim().removePrefix("models/"))
@@ -143,6 +147,11 @@ object GeminiInterpreterProtocol {
                     .put("data", Base64.getEncoder().encodeToString(pcm16k)),
             ),
         )
+        .toString()
+
+    /** A typed question, sent as realtime text input so the answer still comes back as speech. */
+    fun buildText(text: String): String = JSONObject()
+        .put("realtimeInput", JSONObject().put("text", text.trim()))
         .toString()
 
     /**

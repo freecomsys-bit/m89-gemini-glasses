@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import org.json.JSONObject
@@ -20,6 +21,7 @@ class GeminiInterpreterProtocolTest {
         profile: GeminiInterpreterProtocol.SetupProfile = GeminiInterpreterProtocol.SetupProfile.FULL,
         listen: ListenLanguage = ListenLanguage.AUTO,
         resumeHandle: String? = null,
+        mode: AssistantMode = AssistantMode.INTERPRET,
     ): JSONObject = JSONObject(
         GeminiInterpreterProtocol.buildSetup(
             model = "gemini-4-live",
@@ -27,6 +29,7 @@ class GeminiInterpreterProtocolTest {
             voice = "Kore",
             profile = profile,
             resumeHandle = resumeHandle,
+            mode = mode,
         ),
     ).getJSONObject("setup")
 
@@ -170,5 +173,33 @@ class GeminiInterpreterProtocolTest {
     @Test
     fun aFrameThatIsNotJsonIsIgnoredInsteadOfThrowing() {
         assertNull(GeminiInterpreterProtocol.parseServerMessage("not json"))
+    }
+
+    // ── 1.0.2: the AI 비서 mode and the typed question ─────────────────────────
+
+    @Test
+    fun theAssistantModeSendsTheAssistantInstructionInsteadOfTheInterpreterRule() {
+        val text = systemText(setup(mode = AssistantMode.ASSISTANT))
+        assertEquals(InterpreterPrompt.ASSISTANT, text)
+        assertTrue(!text.startsWith(InterpreterPrompt.STRICT))
+    }
+
+    @Test
+    fun theAssistantKeepsTheKoreanVoiceAndBothTranscriptions() {
+        val setup = setup(mode = AssistantMode.ASSISTANT)
+        assertEquals(
+            "ko-KR",
+            setup.getJSONObject("generationConfig")
+                .getJSONObject("speechConfig")
+                .getString("languageCode"),
+        )
+        assertNotNull(setup.optJSONObject("inputAudioTranscription"))
+        assertNotNull(setup.optJSONObject("outputAudioTranscription"))
+    }
+
+    @Test
+    fun aTypedQuestionGoesAsRealtimeText() {
+        val frame = JSONObject(GeminiInterpreterProtocol.buildText("오늘 날씨 어때?"))
+        assertEquals("오늘 날씨 어때?", frame.getJSONObject("realtimeInput").getString("text"))
     }
 }

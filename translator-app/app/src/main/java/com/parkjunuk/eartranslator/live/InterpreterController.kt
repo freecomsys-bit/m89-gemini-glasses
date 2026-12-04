@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.parkjunuk.eartranslator.prefs.AiEngine
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
@@ -20,6 +21,10 @@ import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 /**
  * The single screen's whole state: the continuous interpreter, the subtitle history, and the
  * push-to-talk translation of my own Korean.
+ *
+ * 1.0.2 adds the AI 비서 mode: the same session, key, engine and voice, with the assistant
+ * instruction instead of the interpreter one and the Korean-echo caption filter switched off.
+ * Switching mode restarts the live session, because the instruction is part of it.
  *
  * One live session exists at a time ([GeminiInterpreterSession] or [OpenAiInterpreterSession],
  * chosen by the settings). Changing the language pair restarts it, because the language is part of
@@ -36,6 +41,7 @@ object InterpreterController : InterpreterSession.Listener {
         val status: String = "꺼짐",
         val running: Boolean = false,
         val engine: AiEngine = AiEngine.GEMINI,
+        val mode: AssistantMode = AssistantMode.INTERPRET,
         val listen: ListenLanguage = ListenLanguage.AUTO,
         val myTarget: PartnerLanguage = PartnerLanguage.JAPANESE,
         val original: String = "",
@@ -49,6 +55,8 @@ object InterpreterController : InterpreterSession.Listener {
         val micLevel: Float = 0f,
         val outputLabel: String = "폰 스피커",
         val outputBluetooth: Boolean = false,
+        /** False when only an earbud's call route is up: the sound really comes from the speaker. */
+        val outputHeadset: Boolean = false,
     )
 
     private const val MAX_HISTORY = 40
@@ -66,6 +74,12 @@ object InterpreterController : InterpreterSession.Listener {
     private var autoStopJob: Job? = null
     private var deviceWatch: (() -> Unit)? = null
 
+    /** A typed question held until the session that will carry it finishes connecting. */
+    private var pendingQuestion: String? = null
+
+    /** True while the last history row is a typed question waiting for its answer. */
+    private var typedQuestionOpen = false
+
     private val original = StringBuilder()
     private val translation = StringBuilder()
 
@@ -76,7 +90,12 @@ object InterpreterController : InterpreterSession.Listener {
             appContext = app
             val prefs = EarPrefs.get(app)
             _state.update {
-                it.copy(engine = prefs.engine, listen = prefs.listen, myTarget = prefs.myTarget)
+                it.copy(
+                    engine = prefs.engine,
+                    mode = prefs.mode,
+                    listen = prefs.listen,
+                    myTarget = prefs.myTarget,
+                )
             }
             refreshOutput()
             deviceWatch = AudioRouting.watchDevices(app) { refreshOutput() }
@@ -91,6 +110,7 @@ object InterpreterController : InterpreterSession.Listener {
                 it.copy(
                     outputLabel = output.label + if (output.bluetooth) " (블루투스)" else "",
                     outputBluetooth = output.bluetooth,
+                    outputHeadset = output.headset,
                 )
             }
         }
@@ -128,6 +148,7 @@ object InterpreterController : InterpreterSession.Listener {
                 phase = Phase.CONNECTING,
                 status = "연결 중",
                 engine = prefs.engine,
+                mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
                 error = null,
@@ -136,6 +157,7 @@ object InterpreterController : InterpreterSession.Listener {
                 history = emptyList(),
             )
         }
+        typedQuestionOpen = false
         InterpreterService.start(app)
         created.start()
     }
@@ -144,6 +166,8 @@ object InterpreterController : InterpreterSession.Listener {
         val app = appContext
         val current = session
         session = null
+        pendingQuestion = null
+        typedQuestionOpen = false
         runCatching { current?.stop(reason) }
         runCatching { recorder.cancel() }
         levelJob?.cancel()
@@ -173,6 +197,66 @@ object InterpreterController : InterpreterSession.Listener {
         if (_state.value.running) restartSession()
     }
 
+    /**
+     * Switches between 🎧 실시간 통역 and 🤖 AI 비서. The instruction belongs to the session, so a
+     * running one is replaced; with nothing running only the screen changes.
+     */
+    fun setMode(mode: AssistantMode) {
+        val app = appContext ?: return
+        if (_state.value.mode == mode) return
+        EarPrefs.get(app).mode = mode
+        _state.update {
+            it.copy(
+                mode = mode,
+                history = emptyList(),
+                original = "",
+                translation = "",
+                pttOriginal = null,
+                pttTranslation = null,
+            )
+        }
+        if (_state.value.running) restartSession()
+    }
+
+    /**
+     * A typed question in the AI 비서 mode. It goes into the history as my line straight away and
+     * is handed to the live session, which answers with speech and a transcript; starting the
+     * session first is fine, the question waits for it to finish connecting.
+     */
+    fun askText(text: String) {
+        val app = appContext ?: return
+        val question = text.trim()
+        if (question.isBlank()) return
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            _state.update {
+                it.copy(
+                    error = if (prefs.engine == AiEngine.OPENAI) {
+                        "OpenAI API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+                    } else {
+                        "Gemini API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+                    },
+                )
+            }
+            return
+        }
+        val wasRunning = _state.value.running
+        if (!wasRunning) start()
+        _state.update {
+            it.copy(
+                error = null,
+                history = (it.history + Caption(question, "", System.currentTimeMillis()))
+                    .takeLast(MAX_HISTORY),
+            )
+        }
+        typedQuestionOpen = true
+        if (_state.value.phase == Phase.LISTENING) {
+            session?.sendText(question)
+        } else {
+            pendingQuestion = question
+        }
+    }
+
     fun setMyTarget(language: PartnerLanguage) {
         val app = appContext ?: return
         EarPrefs.get(app).myTarget = language
@@ -183,11 +267,16 @@ object InterpreterController : InterpreterSession.Listener {
     fun reloadSettings() {
         val app = appContext ?: return
         val prefs = EarPrefs.get(app)
-        val engineChanged = prefs.engine != _state.value.engine
+        val sessionChanged = prefs.engine != _state.value.engine || prefs.mode != _state.value.mode
         _state.update {
-            it.copy(engine = prefs.engine, listen = prefs.listen, myTarget = prefs.myTarget)
+            it.copy(
+                engine = prefs.engine,
+                mode = prefs.mode,
+                listen = prefs.listen,
+                myTarget = prefs.myTarget,
+            )
         }
-        if (_state.value.running && engineChanged) restartSession()
+        if (_state.value.running && sessionChanged) restartSession()
     }
 
     /** A language/engine change takes effect immediately: the old session is replaced. */
@@ -332,8 +421,16 @@ object InterpreterController : InterpreterSession.Listener {
                 running = phase == Phase.CONNECTING || phase == Phase.LISTENING,
             )
         }
+        if (phase == Phase.LISTENING) {
+            // A question typed before the session was ready goes out now.
+            pendingQuestion?.let { question ->
+                pendingQuestion = null
+                session?.sendText(question)
+            }
+        }
         if (phase == Phase.ERROR) {
             session = null
+            pendingQuestion = null
             appContext?.let { InterpreterService.stop(it) }
         }
     }
@@ -342,11 +439,9 @@ object InterpreterController : InterpreterSession.Listener {
         original.append(text)
         val shown = original.toString().trimStart()
         _state.update {
-            // A Korean "original" is the phone microphone hearing the app's own translation, and
-            // filler is the model announcing itself: neither belongs in the subtitle row.
-            it.copy(
-                original = if (CaptionFilter.isMostlyKorean(shown) || CaptionFilter.isFiller(shown)) "" else shown,
-            )
+            // In the interpreter a Korean "original" is the phone microphone hearing the app's
+            // own translation; in the assistant it is simply what I said.
+            it.copy(original = if (CaptionFilter.hideOriginal(shown, it.mode)) "" else shown)
         }
     }
 
@@ -354,7 +449,7 @@ object InterpreterController : InterpreterSession.Listener {
         translation.append(text)
         val shown = translation.toString().trimStart()
         _state.update {
-            it.copy(translation = if (CaptionFilter.isFiller(shown)) "" else shown)
+            it.copy(translation = if (CaptionFilter.hideTranslation(shown, it.mode)) "" else shown)
         }
     }
 
@@ -374,19 +469,25 @@ object InterpreterController : InterpreterSession.Listener {
             _state.update { it.copy(original = "", translation = "") }
             return
         }
-        if (CaptionFilter.shouldDrop(spoken, korean)) {
+        val mode = _state.value.mode
+        if (CaptionFilter.shouldDrop(spoken, korean, mode)) {
             // The loop of 1.0.0 showed up here as "대기 중입니다" or the user's own Korean repeated
             // back; keep it out of the history entirely.
             _state.update { it.copy(original = "", translation = "") }
             return
         }
         val caption = Caption(spoken, korean, System.currentTimeMillis())
-        _state.update {
-            it.copy(
-                original = "",
-                translation = "",
-                history = (it.history + caption).takeLast(MAX_HISTORY),
-            )
+        _state.update { current ->
+            val answeredQuestion = typedQuestionOpen &&
+                current.history.lastOrNull()?.let { it.translation.isBlank() && it.original.isNotBlank() } == true
+            typedQuestionOpen = false
+            val history = when {
+                // A typed question gets its answer on the same row: 내 말 / AI 답변.
+                answeredQuestion -> current.history.dropLast(1) +
+                    Caption(current.history.last().original, korean, caption.at)
+                else -> current.history + caption
+            }
+            current.copy(original = "", translation = "", history = history.takeLast(MAX_HISTORY))
         }
     }
 

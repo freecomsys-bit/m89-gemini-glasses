@@ -1,5 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
+
 /**
  * Keeps the app's own noise out of the subtitle list.
  *
@@ -7,6 +9,10 @@ package com.parkjunuk.eartranslator.live
  * screen: the model's guidance filler ("대기 중입니다", "기다리는 중") and a turn whose "original"
  * is Korean because the phone microphone picked up the app's own Korean playback. Neither is a
  * translation, and both are what the user saw as an endless loop of captions in 1.0.0.
+ *
+ * All of that is about the interpreter. In the AI 비서 mode Korean is the conversation itself — my
+ * question and the answer — so the Korean-echo rules are switched off there, while the echo gate
+ * in [InterpreterAudioIo] keeps working exactly as before.
  */
 object CaptionFilter {
     /** Filler the model must never speak; the list also guards the screen if it does. */
@@ -64,10 +70,16 @@ object CaptionFilter {
      * Whether one finished turn should stay off the screen. [original] is what the server heard,
      * [translation] the Korean it produced; either may be blank.
      */
-    fun shouldDrop(original: String, translation: String): Boolean {
+    fun shouldDrop(
+        original: String,
+        translation: String,
+        mode: AssistantMode = AssistantMode.INTERPRET,
+    ): Boolean {
         val heard = original.trim()
         val korean = translation.trim()
         if (heard.isEmpty() && korean.isEmpty()) return true
+        // AI 비서: my Korean question and its Korean answer are the point, not an echo.
+        if (mode == AssistantMode.ASSISTANT) return false
         if (korean.isEmpty()) {
             // No translation at all: a Korean "original" is the app hearing itself, and a filler
             // original is the model clearing its throat.
@@ -79,4 +91,15 @@ object CaptionFilter {
         if (isMostlyKorean(heard) && normalize(heard) == normalize(korean)) return true
         return false
     }
+
+    /**
+     * Whether a fragment of what the server heard should stay off the live row. The interpreter
+     * hides its own Korean playback and filler; the assistant shows everything I said.
+     */
+    fun hideOriginal(fragment: String, mode: AssistantMode): Boolean =
+        mode == AssistantMode.INTERPRET && (isMostlyKorean(fragment) || isFiller(fragment))
+
+    /** Same for the Korean side: only the interpreter's "I am listening" filler is hidden. */
+    fun hideTranslation(fragment: String, mode: AssistantMode): Boolean =
+        mode == AssistantMode.INTERPRET && isFiller(fragment)
 }

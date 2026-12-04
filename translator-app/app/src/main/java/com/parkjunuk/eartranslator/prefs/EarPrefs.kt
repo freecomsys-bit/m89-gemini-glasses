@@ -176,6 +176,23 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { PartnerLanguage.valueOf(str("my_target") ?: "") }
             .getOrDefault(PartnerLanguage.JAPANESE)
         set(value) = write { putString("my_target", value.name) }
+
+    /** Whether the live session translates the other person or talks to me as an assistant. */
+    var mode: AssistantMode
+        get() = runCatching { AssistantMode.valueOf(str("mode") ?: "") }
+            .getOrDefault(AssistantMode.INTERPRET)
+        set(value) = write { putString("mode", value.name) }
+}
+
+/**
+ * The two ways the one live session is used, switched by the tabs on the main screen.
+ *
+ * 1.0.2 adds [ASSISTANT]: the same engine, key and voice, but the model stops being a strict
+ * interpreter and answers me in Korean instead of staying silent on my Korean.
+ */
+enum class AssistantMode(val label: String, val emoji: String, val title: String) {
+    INTERPRET("실시간 통역", "🎧", "실시간 통역"),
+    ASSISTANT("AI 비서", "🤖", "AI 비서"),
 }
 
 /** The AI provider the app talks to. Gemini works on its free tier; OpenAI needs a paid key. */

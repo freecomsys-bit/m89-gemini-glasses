@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 
 /**
@@ -10,6 +11,10 @@ import com.parkjunuk.eartranslator.prefs.ListenLanguage
  * 1.0.1 adds the silence rule. Without it the model translated its own Korean playback back into
  * Korean (the speaker fed the phone microphone), and it filled the silence with guidance such as
  * "대기 중입니다" / "기다리는 중", which then went round the loop again.
+ *
+ * 1.0.2 adds [ASSISTANT], the AI 비서 mode: there the model is not an interpreter at all, so the
+ * Korean-silence rule is the one thing that must *not* apply. The two instructions are kept in
+ * this one object so the Gemini and OpenAI setups still cannot drift apart.
  */
 object InterpreterPrompt {
     /**
@@ -35,6 +40,20 @@ object InterpreterPrompt {
         "Korean input is never translated and never answered: stay silent. Never announce that " +
             "you are listening or waiting."
 
+    /**
+     * The AI 비서 instruction: the same live session, answering me instead of translating someone.
+     * Korean is the conversation here, so nothing tells the model to stay silent on it; what stays
+     * is the no-filler rule, because an assistant that announces itself is noise in the ear.
+     */
+    const val ASSISTANT =
+        "You are a helpful, smart Korean voice AI assistant. Answer the user's questions " +
+            "concisely and naturally in Korean, the way a friendly secretary talks out loud." +
+            " Understand the question and answer it; never translate and never repeat the user's " +
+            "words back. If the user speaks Japanese, English or Mandarin Chinese, understand it " +
+            "and still answer in Korean. Keep an answer to two or three spoken sentences unless " +
+            "the user asks for more detail. Never announce that you are listening, waiting or " +
+            "ready; if there is nothing to answer, stay silent."
+
     /** What the instruction adds for one language choice; the strict rule itself never changes. */
     fun languageRule(listen: ListenLanguage): String = when (listen) {
         ListenLanguage.AUTO ->
@@ -56,4 +75,8 @@ object InterpreterPrompt {
     /** A short version for a provider whose instruction budget is smaller. */
     fun shortInstruction(listen: ListenLanguage): String =
         "$STRICT ${languageRule(listen)} $SILENCE_RULE"
+
+    /** The instruction for the mode the main screen is in; the interpreter rule is unchanged. */
+    fun systemInstruction(mode: AssistantMode, listen: ListenLanguage): String =
+        if (mode == AssistantMode.ASSISTANT) ASSISTANT else systemInstruction(listen)
 }

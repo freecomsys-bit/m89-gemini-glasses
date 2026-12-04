@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,5 +62,38 @@ class CaptionFilterTest {
         assertFalse(CaptionFilter.shouldDrop("東京はどこですか", "도쿄는 어디에 있나요?"))
         assertFalse(CaptionFilter.shouldDrop("Where is the station?", "역이 어디에 있나요?"))
         assertFalse(CaptionFilter.shouldDrop("", "안녕하세요"))
+    }
+
+    // ── 1.0.2: the AI 비서 mode keeps the Korean conversation ─────────────────
+
+    @Test
+    fun theAssistantKeepsMyKoreanQuestionAndItsKoreanAnswer() {
+        // In the assistant Korean IS the conversation; the interpreter's Korean-echo rule must not
+        // hide it.
+        assertFalse(
+            CaptionFilter.shouldDrop(
+                "오늘 날씨 어때?",
+                "오늘은 맑고 최고 7도라고 합니다.",
+                AssistantMode.ASSISTANT,
+            ),
+        )
+        assertFalse(CaptionFilter.shouldDrop("오늘 날씨 어때?", "", AssistantMode.ASSISTANT))
+        assertFalse(CaptionFilter.shouldDrop("", "안녕하세요! 무엇을 도와드릴까요?", AssistantMode.ASSISTANT))
+    }
+
+    @Test
+    fun theAssistantNeverHidesAFragmentOfWhatIOrItSaid() {
+        assertFalse(CaptionFilter.hideOriginal("오늘 날씨 어때?", AssistantMode.ASSISTANT))
+        assertFalse(CaptionFilter.hideTranslation("듣고 있어요", AssistantMode.ASSISTANT))
+        // The interpreter still drops its own Korean playback and its filler.
+        assertTrue(CaptionFilter.hideOriginal("오늘 날씨가 좋네요", AssistantMode.INTERPRET))
+        assertTrue(CaptionFilter.hideTranslation("대기 중입니다", AssistantMode.INTERPRET))
+        assertFalse(CaptionFilter.hideOriginal("東京はどこですか", AssistantMode.INTERPRET))
+    }
+
+    @Test
+    fun anEmptyTurnIsDroppedInBothModes() {
+        assertTrue(CaptionFilter.shouldDrop("", "", AssistantMode.ASSISTANT))
+        assertTrue(CaptionFilter.shouldDrop("  ", "  ", AssistantMode.INTERPRET))
     }
 }

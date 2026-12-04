@@ -102,6 +102,12 @@ class OpenAiInterpreterSession(
         audio?.muted = muted
     }
 
+    override fun sendText(text: String) {
+        if (!ready || text.isBlank()) return
+        val socket = socket ?: return
+        OpenAiInterpreterProtocol.buildTextMessages(text).forEach { frame -> socket.send(frame) }
+    }
+
     private fun openSocket() {
         val key = prefs.openAiKey.trim()
         if (key.isBlank()) {
@@ -223,6 +229,7 @@ class OpenAiInterpreterSession(
                 voice = prefs.openAiVoice,
                 transcribeModel = prefs.openAiTranscribeModel,
                 shape = shape,
+                mode = prefs.mode,
             ),
         )
     }

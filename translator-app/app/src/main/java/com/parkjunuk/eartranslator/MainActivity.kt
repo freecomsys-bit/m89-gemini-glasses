@@ -123,6 +123,8 @@ private fun AppRoot() {
                         }
                     },
                     onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
+                    onMode = { runCatching { InterpreterController.setMode(it) } },
+                    onAsk = { runCatching { InterpreterController.askText(it) } },
                     onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
                     onDismissError = { runCatching { InterpreterController.clearError() } },
                     onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },

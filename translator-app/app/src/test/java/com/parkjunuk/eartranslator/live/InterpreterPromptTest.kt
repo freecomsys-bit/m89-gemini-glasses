@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -116,5 +117,55 @@ class InterpreterPromptTest {
         // AUTO is the only chip without one fixed partner language.
         assertEquals(null, ListenLanguage.AUTO.partner)
         assertEquals(3, ListenLanguage.entries.count { it.partner != null })
+    }
+
+    // ── 1.0.2: the AI 비서 instruction ────────────────────────────────────────
+
+    @Test
+    fun theAssistantInstructionIsTheSentenceTheBriefAsksFor() {
+        assertTrue(
+            InterpreterPrompt.ASSISTANT.startsWith(
+                "You are a helpful, smart Korean voice AI assistant.",
+            ),
+        )
+        assertTrue(InterpreterPrompt.ASSISTANT.contains("Answer the user's questions"))
+        assertTrue(InterpreterPrompt.ASSISTANT.contains("in Korean"))
+    }
+
+    @Test
+    fun theAssistantAnswersInsteadOfTranslatingAndStillNeverFillsSilence() {
+        assertTrue(InterpreterPrompt.ASSISTANT.contains("never translate"))
+        // An assistant that announces itself is exactly the noise 1.0.1 removed.
+        assertTrue(InterpreterPrompt.ASSISTANT.contains("Never announce that you are listening"))
+        assertTrue(InterpreterPrompt.ASSISTANT.contains("stay silent"))
+    }
+
+    @Test
+    fun theAssistantModeDoesNotAskForSilenceOnKorean() {
+        // The interpreter's whole rule must not leak into the assistant: there, Korean is the
+        // conversation, not the app's own echo.
+        assertFalse(InterpreterPrompt.ASSISTANT.contains("If what you hear is Korean"))
+        assertFalse(InterpreterPrompt.ASSISTANT.contains("Korean input is never translated"))
+        assertFalse(InterpreterPrompt.ASSISTANT.contains("strict simultaneous interpreter"))
+    }
+
+    @Test
+    fun theAssistantInstructionIsTheSameWhateverThePartnerLanguage() {
+        ListenLanguage.entries.forEach { language ->
+            assertEquals(
+                InterpreterPrompt.ASSISTANT,
+                InterpreterPrompt.systemInstruction(AssistantMode.ASSISTANT, language),
+            )
+        }
+    }
+
+    @Test
+    fun theInterpreterModeKeepsTheStrictInstructionUnchanged() {
+        ListenLanguage.entries.forEach { language ->
+            assertEquals(
+                InterpreterPrompt.systemInstruction(language),
+                InterpreterPrompt.systemInstruction(AssistantMode.INTERPRET, language),
+            )
+        }
     }
 }

@@ -27,4 +27,10 @@ interface InterpreterSession {
 
     /** While true the microphone is not sent: my own push-to-talk speech stays out of the session. */
     fun setMuted(muted: Boolean)
+
+    /**
+     * A typed question, for the AI 비서 mode. The answer arrives through the normal
+     * [Listener.onTranslationDelta] / [Listener.onTurnFinished] path, as speech and transcript.
+     */
+    fun sendText(text: String)
 }

@@ -1,5 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -96,6 +97,7 @@ object OpenAiInterpreterProtocol {
         voice: String,
         transcribeModel: String,
         shape: SessionShape = SessionShape.FULL,
+        mode: AssistantMode = AssistantMode.INTERPRET,
     ): String {
         val transcription = JSONObject()
             .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
@@ -132,7 +134,7 @@ object OpenAiInterpreterProtocol {
             )
         val session = JSONObject()
             .put("type", "realtime")
-            .put("instructions", InterpreterPrompt.systemInstruction(listen).take(8_000))
+            .put("instructions", InterpreterPrompt.systemInstruction(mode, listen).take(8_000))
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
         return JSONObject().put("type", "session.update").put("session", session).toString()
@@ -147,6 +149,31 @@ object OpenAiInterpreterProtocol {
         .put("type", "input_audio_buffer.append")
         .put("audio", Base64.getEncoder().encodeToString(pcm24k))
         .toString()
+
+    /**
+     * A typed question: one user text message, then a response, so the answer comes back as speech
+     * and transcript like a spoken one.
+     */
+    fun buildTextMessages(text: String): List<String> = listOf(
+        JSONObject()
+            .put("type", "conversation.item.create")
+            .put(
+                "item",
+                JSONObject()
+                    .put("type", "message")
+                    .put("role", "user")
+                    .put(
+                        "content",
+                        JSONArray().put(
+                            JSONObject()
+                                .put("type", "input_text")
+                                .put("text", text.trim()),
+                        ),
+                    ),
+            )
+            .toString(),
+        JSONObject().put("type", "response.create").toString(),
+    )
 
     /** Decodes one server frame; `null` when it is not a JSON object. */
     fun parseServerMessage(raw: String): List<OpenAiInterpreterEvent>? {

@@ -67,6 +67,7 @@ class GeminiInterpreterSession(
     private val model: String get() = prefs.geminiModel
     private val voice: String get() = prefs.geminiVoice
     private val listen get() = prefs.listen
+    private val mode get() = prefs.mode
 
     override fun start() {
         if (active) return
@@ -97,6 +98,11 @@ class GeminiInterpreterSession(
         audio?.muted = muted
     }
 
+    override fun sendText(text: String) {
+        if (!ready || text.isBlank()) return
+        socket?.send(GeminiInterpreterProtocol.buildText(text))
+    }
+
     // ── socket ───────────────────────────────────────────────────────────────
 
     private fun openSocket() {
@@ -121,7 +127,7 @@ class GeminiInterpreterSession(
                 runCatching { webSocket.close(1000, "stale") }
                 return
             }
-            Log.i(TAG, "socket open; setup profile=$profile model=$model listen=$listen")
+            Log.i(TAG, "socket open; setup profile=$profile model=$model listen=$listen mode=$mode")
             webSocket.send(
                 GeminiInterpreterProtocol.buildSetup(
                     model = model,
@@ -129,6 +135,7 @@ class GeminiInterpreterSession(
                     voice = voice,
                     profile = profile,
                     resumeHandle = resumeHandle,
+                    mode = mode,
                 ),
             )
         }

@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.parkjunuk.eartranslator.live.InterpreterController
 import com.parkjunuk.eartranslator.live.KeyCheck
 import com.parkjunuk.eartranslator.prefs.AiEngine
+import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
@@ -75,6 +76,8 @@ fun MainScreen(
     onListen: (ListenLanguage) -> Unit,
     onPtt: () -> Unit,
     onReplayPtt: () -> Unit,
+    onMode: (AssistantMode) -> Unit,
+    onAsk: (String) -> Unit,
     onMyTarget: (PartnerLanguage) -> Unit,
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
@@ -86,32 +89,43 @@ fun MainScreen(
             .fillMaxSize()
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("🎧 실시간 통역", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (state.running) "켜짐" else "꺼짐",
-                fontSize = 12.sp,
-                color = if (state.running) MaterialTheme.colorScheme.secondary
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { settingsOpen = true }) { Text("⚙️ 설정", fontSize = 14.sp) }
+    ) {
+        ModeTabs(
+            selected = state.mode,
+            onMode = onMode,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        OutputBadge(state.outputLabel, state.outputBluetooth, state.outputHeadset)
+
+        if (state.mode == AssistantMode.INTERPRET) {
+            LanguageChips(state.listen, onListen)
         }
 
-        OutputBadge(state.outputLabel, state.outputBluetooth)
-        LanguageChips(state.listen, onListen)
-        BigButton(state.running, state.running || state.phase == InterpreterController.Phase.CONNECTING, onToggle)
-
-        Text(
-            text = state.status + engineSuffix(state),
-            fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        BigButton(
+            mode = state.mode,
+            running = state.running,
+            busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
+            onToggle = onToggle,
         )
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = state.status + engineSuffix(state),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { settingsOpen = true }) { Text("⚙️ 설정", fontSize = 13.sp) }
+        }
 
         CaptionList(state, Modifier.weight(1f))
 
-        PttCard(state, onPtt, onReplayPtt)
+        if (state.mode == AssistantMode.ASSISTANT) {
+            AskCard(state, onAsk)
+        } else {
+            PttCard(state, onPtt, onReplayPtt)
+        }
 
         state.error?.let { message -> ErrorCard(message, onDismissError) }
     }
@@ -140,6 +154,41 @@ fun MainScreen(
     }
 }
 
+/** The two ways the one live session is used, side by side in the header. */
+@Composable
+private fun ModeTabs(
+    selected: AssistantMode,
+    onMode: (AssistantMode) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        AssistantMode.entries.forEach { candidate ->
+            val active = selected == candidate
+            Button(
+                onClick = { onMode(candidate) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(40.dp),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (active) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = if (active) MaterialTheme.colorScheme.onPrimary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                ),
+            ) {
+                Text(
+                    text = "${candidate.emoji} ${candidate.label}",
+                    fontSize = 14.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun engineSuffix(state: InterpreterController.UiState): String = when (state.phase) {
     InterpreterController.Phase.IDLE -> ""
     InterpreterController.Phase.CONNECTING -> " · ${state.engine.label}"
@@ -148,7 +197,7 @@ private fun engineSuffix(state: InterpreterController.UiState): String = when (s
 }
 
 @Composable
-private fun OutputBadge(label: String, bluetooth: Boolean) {
+private fun OutputBadge(label: String, bluetooth: Boolean, headset: Boolean) {
     val background = if (bluetooth) MaterialTheme.colorScheme.secondaryContainer
     else MaterialTheme.colorScheme.surfaceVariant
     val foreground = if (bluetooth) MaterialTheme.colorScheme.onSecondaryContainer
@@ -164,7 +213,7 @@ private fun OutputBadge(label: String, bluetooth: Boolean) {
         Spacer(Modifier.width(8.dp))
         Column {
             Text(
-                text = if (bluetooth) "이어폰 연결됨" else "폰 스피커로 재생",
+                text = if (headset) "이어폰 연결됨" else "폰 스피커로 재생",
                 fontSize = 12.sp,
                 color = foreground,
             )
@@ -172,7 +221,12 @@ private fun OutputBadge(label: String, bluetooth: Boolean) {
         }
         Spacer(Modifier.weight(1f))
         Text(
-            text = if (bluetooth) "번역이 이어폰으로" else "이어폰을 연결하세요",
+            text = when {
+                headset -> "번역이 이어폰으로"
+                // Only the earbud's call route is up: media cannot go there yet.
+                bluetooth -> "이어폰 재생 불가 — 폰 스피커"
+                else -> "이어폰을 연결하세요"
+            },
             fontSize = 11.sp,
             color = foreground,
         )
@@ -202,12 +256,12 @@ private fun LanguageChips(selected: ListenLanguage, onListen: (ListenLanguage) -
 }
 
 @Composable
-private fun BigButton(running: Boolean, busy: Boolean, onToggle: () -> Unit) {
+private fun BigButton(mode: AssistantMode, running: Boolean, busy: Boolean, onToggle: () -> Unit) {
     Button(
         onClick = onToggle,
         modifier = Modifier
             .fillMaxWidth()
-            .height(88.dp),
+            .height(80.dp),
         shape = RoundedCornerShape(20.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (running) MaterialTheme.colorScheme.error
@@ -217,8 +271,10 @@ private fun BigButton(running: Boolean, busy: Boolean, onToggle: () -> Unit) {
     ) {
         Text(
             text = when {
+                running && mode == AssistantMode.ASSISTANT -> "⏹  AI 비서 중지"
                 running -> "⏹  실시간 동시통역 중지"
                 busy -> "연결 중…"
+                mode == AssistantMode.ASSISTANT -> "🤖  AI 비서 시작"
                 else -> "🎧  실시간 동시통역 시작"
             },
             fontSize = 20.sp,
@@ -244,8 +300,13 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
         if (rows == 0) {
             Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = "시작을 누르면 상대 말을 계속 듣습니다.\n" +
-                        "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다.",
+                    text = if (state.mode == AssistantMode.ASSISTANT) {
+                        "시작을 누르고 말을 걸면 AI가 한국어로 대답합니다.\n" +
+                            "아래 칸에 글자로 물어봐도 됩니다."
+                    } else {
+                        "시작을 누르면 상대 말을 계속 듣습니다.\n" +
+                            "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다."
+                    },
                     fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -257,7 +318,7 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 items(state.history) { caption ->
-                    CaptionRow(caption.original, caption.translation, live = false)
+                    CaptionRow(caption.original, caption.translation, live = false, mode = state.mode)
                 }
                 if (live) {
                     item {
@@ -265,6 +326,7 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
                             original = state.original,
                             translation = state.translation,
                             live = true,
+                            mode = state.mode,
                         )
                     }
                 }
@@ -274,9 +336,21 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
 }
 
 @Composable
-private fun CaptionRow(original: String, translation: String, live: Boolean) {
+private fun CaptionRow(
+    original: String,
+    translation: String,
+    live: Boolean,
+    mode: AssistantMode,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         if (original.isNotBlank()) {
+            if (mode == AssistantMode.ASSISTANT) {
+                Text(
+                    text = "내 말",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Text(
                 text = original,
                 fontSize = 14.sp,
@@ -284,6 +358,13 @@ private fun CaptionRow(original: String, translation: String, live: Boolean) {
             )
         }
         if (translation.isNotBlank()) {
+            if (mode == AssistantMode.ASSISTANT) {
+                Text(
+                    text = "AI 답변",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             Text(
                 text = translation,
                 fontSize = if (live) 26.sp else 22.sp,
@@ -293,8 +374,52 @@ private fun CaptionRow(original: String, translation: String, live: Boolean) {
             )
         } else if (live) {
             Text(
-                text = "통역 중…",
+                text = if (mode == AssistantMode.ASSISTANT) "답변 준비 중…" else "통역 중…",
                 fontSize = 18.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+/** The typed question box: an alternative to speaking in the AI 비서 mode. */
+@Composable
+private fun AskCard(state: InterpreterController.UiState, onAsk: (String) -> Unit) {
+    var question by remember { mutableStateOf("") }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = question,
+                    onValueChange = { question = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
+                    placeholder = { Text("AI에게 글자로 물어보기", fontSize = 13.sp) },
+                )
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = {
+                        val text = question.trim()
+                        if (text.isNotBlank()) {
+                            onAsk(text)
+                            question = ""
+                        }
+                    },
+                    enabled = question.isNotBlank() && !state.pttBusy,
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text("보내기", fontSize = 14.sp) }
+            }
+            Text(
+                text = if (state.running) {
+                    "말로 물어봐도 됩니다. 답은 이어폰으로 들립니다."
+                } else {
+                    "보내면 AI 비서가 켜지고, 답은 이어폰으로 들립니다."
+                },
+                fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

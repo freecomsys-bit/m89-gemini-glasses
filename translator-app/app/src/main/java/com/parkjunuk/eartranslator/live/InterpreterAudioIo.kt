@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -26,8 +27,11 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Playback is 24 kHz mono PCM16 as [AudioAttributes.USAGE_MEDIA] with the audio mode left at
  * MODE_NORMAL, so the Korean translation comes out of whatever the phone is playing media on —
- * the connected earbuds. When an earbud is connected, the track is pinned to it as a preferred
- * device so a speaker/headset change cannot move the translation away mid-sentence.
+ * the connected earbuds. When an earbud is connected, the track is pinned to its media route as a
+ * preferred device so a speaker/headset change cannot move the translation away mid-sentence.
+ * [AudioRouting] never offers the headset's SCO call route for that pin: a media track pinned to
+ * SCO plays nothing (the 1.0.1 silence bug). When earbuds come or go while the track is running,
+ * the device callback re-pins it instead of waiting for the next sentence.
  *
  * [muted] drops microphone chunks without closing the device (the push-to-talk button uses it so
  * the live interpreter does not translate my own Korean into the earbud).
@@ -51,7 +55,7 @@ class InterpreterAudioIo(
         /** 100 ms of 16 kHz mono PCM16: 1,600 samples, 3,200 bytes per Live frame. */
         private const val CHUNK_SAMPLES = 1_600
 
-        /** How often the echo tail is re-read while running, in case earbuds come or go. */
+        /** How often the echo tail and the pinned device are re-read while running. */
         private const val ROUTING_REFRESH_MS = 1_000L
     }
 
@@ -81,6 +85,17 @@ class InterpreterAudioIo(
     /** Tail for the current output: long on the phone speaker, short in an earbud. */
     @Volatile
     private var echoTailMillis = AudioRouting.SPEAKER_ECHO_TAIL_MS
+
+    /** The ear device the track should currently be pinned to; null = system media routing. */
+    @Volatile
+    private var preferredDevice: AudioDeviceInfo? = null
+
+    /** [AudioDeviceInfo.id] of the device the running track is pinned to (null when unpinned). */
+    @Volatile
+    private var pinnedDeviceId: Int? = null
+
+    /** Keeps the routing current the moment earbuds are plugged in or taken out. */
+    private var deviceWatch: (() -> Unit)? = null
 
     @Volatile
     private var lastRoutingReadMillis = 0L
@@ -128,7 +143,10 @@ class InterpreterAudioIo(
             onError("마이크 녹음을 시작하지 못했습니다: ${started.exceptionOrNull()?.message}")
             return
         }
-        refreshEchoTail(SystemClock.elapsedRealtime())
+        refreshRouting(SystemClock.elapsedRealtime(), force = true)
+        deviceWatch = AudioRouting.watchDevices(context) {
+            refreshRouting(SystemClock.elapsedRealtime(), force = true)
+        }
         requestAudioFocus()
         val thread = Thread({ captureLoop(created) }, "ear-interpreter-mic").apply { isDaemon = true }
         captureThread = thread
@@ -174,6 +192,8 @@ class InterpreterAudioIo(
 
     fun stopCapture() {
         captureRunning.set(false)
+        deviceWatch?.invoke()
+        deviceWatch = null
         captureThread?.let { thread -> runCatching { thread.join(500) } }
         captureThread = null
         record?.let { audioRecord ->
@@ -187,8 +207,8 @@ class InterpreterAudioIo(
     /** Plays one 24 kHz PCM16 chunk of Korean speech. */
     fun play(pcm: ByteArray) {
         if (pcm.isEmpty()) return
+        refreshRouting(SystemClock.elapsedRealtime())
         val output = ensureTrack() ?: return
-        refreshEchoTail(SystemClock.elapsedRealtime())
         pendingPlayback.incrementAndGet()
         val queued = runCatching {
             playback.execute {
@@ -227,19 +247,46 @@ class InterpreterAudioIo(
             runCatching { output.release() }
         }
         track = null
+        pinnedDeviceId = null
+        preferredDevice = null
         pendingPlayback.set(0)
         lastPlaybackEndAtMillis = 0L
         gateLogged = false
         playback.shutdownNow()
     }
 
-    /** Re-reads the output type so the echo tail matches where the translation is going. */
-    private fun refreshEchoTail(nowMillis: Long) {
-        if (nowMillis - lastRoutingReadMillis < ROUTING_REFRESH_MS) return
+    /**
+     * Re-reads where the translation comes out: the echo tail that matches it, and the device the
+     * track is pinned to. [force] skips the throttle for a device callback, which is the moment
+     * the answer changed.
+     */
+    private fun refreshRouting(nowMillis: Long, force: Boolean = false) {
+        if (!force && nowMillis - lastRoutingReadMillis < ROUTING_REFRESH_MS) return
         lastRoutingReadMillis = nowMillis
-        echoTailMillis = runCatching { AudioRouting.echoTailMillis(context) }
-            .getOrDefault(AudioRouting.SPEAKER_ECHO_TAIL_MS)
+        val output = runCatching { AudioRouting.output(context) }.getOrNull()
+        echoTailMillis = when {
+            output == null -> AudioRouting.SPEAKER_ECHO_TAIL_MS
+            output.headset -> AudioRouting.HEADSET_ECHO_TAIL_MS
+            else -> AudioRouting.SPEAKER_ECHO_TAIL_MS
+        }
+        preferredDevice = output?.device
+        pinTrack()
     }
+
+    /** Moves a running track onto the current ear device, or back to the system default. */
+    private fun pinTrack() {
+        val current = track ?: return
+        val wanted = preferredDevice
+        if (deviceIdOf(wanted) == pinnedDeviceId) return
+        runCatching { current.setPreferredDevice(wanted) }
+            .onSuccess {
+                pinnedDeviceId = deviceIdOf(wanted)
+                Log.i(TAG, "preferred device -> " + (wanted?.let { "type ${it.type} #${it.id}" } ?: "system default"))
+            }
+            .onFailure { Log.w(TAG, "preferred device change failed: ${it.message}") }
+    }
+
+    private fun deviceIdOf(device: AudioDeviceInfo?): Int? = device?.id
 
     private fun ensureTrack(): AudioTrack? {
         track?.let { return it }
@@ -270,11 +317,10 @@ class InterpreterAudioIo(
             onError("이어폰 출력을 열지 못했습니다: ${error.message}")
             return null
         }
-        AudioRouting.earbuds(context)?.let { earbud ->
-            runCatching { created.setPreferredDevice(earbud) }
-                .onFailure { Log.w(TAG, "pin to earbud failed: ${it.message}") }
-        }
         track = created
+        // A fresh track has no preferred device yet; play() read the routing just before this.
+        pinnedDeviceId = null
+        pinTrack()
         return created
     }
 
