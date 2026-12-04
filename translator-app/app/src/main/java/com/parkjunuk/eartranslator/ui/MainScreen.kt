@@ -3,10 +3,13 @@ package com.parkjunuk.eartranslator.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,17 +26,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -53,13 +53,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.eartranslator.live.InterpreterController
@@ -75,7 +81,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** The one screen: what the earbuds are hearing, what came out in Korean, and the two buttons. */
+/**
+ * The one screen: what the earbuds are hearing, what came out in Korean, and the two buttons.
+ *
+ * 1.0.6 is a design pass only — every mode, callback and piece of state below is the one 1.0.5 had.
+ * What changed is the frame around it: one light palette ([EarPalette]), white cards on a soft
+ * off-white page, a single pill for the three tabs, and language chips laid out on an even grid so
+ * that no chip is ever cut off at the edge of the screen.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
@@ -106,6 +119,7 @@ fun MainScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(EarPalette.Background)
             // The AI 비서 now carries the photo cards, a preview and the read-aloud answer as well
             // as the transcript: on a small phone that is more than one screen, so that one mode
             // scrolls instead of squeezing the subtitle area to nothing.
@@ -122,11 +136,11 @@ fun MainScreen(
             modifier = Modifier.fillMaxWidth(),
         )
 
-        OutputBadge(state.outputLabel, state.outputBluetooth, state.outputHeadset)
+        OutputBadgeCard(state.outputLabel, state.outputBluetooth, state.outputHeadset)
 
         when (state.mode) {
-            AssistantMode.INTERPRET -> LanguageChips(state.listen, onListen)
-            AssistantMode.DUAL_EAR -> DualEarLanguageChips(
+            AssistantMode.INTERPRET -> InterpretLanguagePicker(state.listen, onListen)
+            AssistantMode.DUAL_EAR -> DualEarLanguageCards(
                 left = state.leftLanguage,
                 right = state.rightLanguage,
                 onLeft = onLeftLanguage,
@@ -135,22 +149,18 @@ fun MainScreen(
             AssistantMode.ASSISTANT -> Unit
         }
 
-        BigButton(
+        StartButton(
             mode = state.mode,
             running = state.running,
             busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
             onToggle = onToggle,
         )
 
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = state.status + engineSuffix(state),
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = { settingsOpen = true }) { Text("⚙️ 설정", fontSize = 13.sp) }
-        }
+        StatusRow(
+            status = state.status + engineSuffix(state),
+            running = state.running,
+            onSettings = { settingsOpen = true },
+        )
 
         if (assistant) {
             // The three cards of the AI 대화 screen, with the phone's camera in place of the glasses.
@@ -190,6 +200,8 @@ fun MainScreen(
                 onSettingsSaved()
             },
             sheetState = sheetState,
+            containerColor = EarPalette.Surface,
+            scrimColor = Color(0x66101828),
         ) {
             SettingsSheet(
                 prefs = prefs,
@@ -206,39 +218,155 @@ fun MainScreen(
     }
 }
 
-/** The three ways the one live session is used, side by side in the header. */
+// ── cards and controls shared by every tab ────────────────────────────────────────────────────
+
+/** The white card of 1.0.6: a hairline border and a 16 dp radius, no drop shadow. */
+@Composable
+private fun SurfaceCard(
+    modifier: Modifier = Modifier,
+    color: Color = EarPalette.Surface,
+    borderColor: Color = EarPalette.Border,
+    radius: Dp = 16.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(radius)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(color)
+            .border(1.dp, borderColor, shape),
+        content = content,
+    )
+}
+
+/** A small capsule: state ("연결됨") and the selected language of an ear. */
+@Composable
+private fun Pill(
+    text: String,
+    background: Color,
+    foreground: Color,
+    modifier: Modifier = Modifier,
+    fontSize: TextUnit = 10.5.sp,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+) {
+    Box(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(background)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            color = foreground,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** The one chip every language grid is built from: white outline, tinted when chosen. */
+@Composable
+private fun ChoiceChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    height: Dp = 38.dp,
+    fontSize: TextUnit = 12.sp,
+    accent: Color = EarPalette.Primary,
+    accentSoft: Color = EarPalette.PrimarySoft,
+    horizontalPadding: Dp = 10.dp,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = modifier
+            .height(height)
+            .clip(shape)
+            .background(if (selected) accentSoft else EarPalette.Surface)
+            .border(1.dp, if (selected) accent.copy(alpha = 0.45f) else EarPalette.Border, shape)
+            .clickable(role = Role.RadioButton) { onClick() }
+            .padding(horizontal = horizontalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            fontSize = fontSize,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) accent else EarPalette.TextSecondary,
+        )
+    }
+}
+
+/** A quiet line of text above a group of controls. */
+@Composable
+private fun Caption(text: String) {
+    Text(
+        text = text,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = EarPalette.TextTertiary,
+        letterSpacing = 0.3.sp,
+    )
+}
+
+// ── header ────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The three ways the one live session is used, in one pill.
+ *
+ * The selected tab is the only white, slightly raised cell of the track — the look of a segmented
+ * control rather than three loose buttons. On a narrow phone (most Korean phones are 320–360 dp
+ * wide) the emoji is dropped so "👥 동시대화통역" can never be cut; the label alone always fits.
+ */
 @Composable
 private fun ModeTabs(
     selected: AssistantMode,
     onMode: (AssistantMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        AssistantMode.entries.forEach { candidate ->
-            val active = selected == candidate
-            Button(
-                onClick = { onMode(candidate) },
-                modifier = Modifier
-                    .weight(1f)
-                    .height(40.dp),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (active) MaterialTheme.colorScheme.primary
-                    else MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = if (active) MaterialTheme.colorScheme.onPrimary
-                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                ),
-            ) {
-                Text(
-                    text = "${candidate.emoji} ${candidate.label}",
-                    // Three tabs on one row: 13 sp is the size at which "👥 동시대화통역" still fits
-                    // a 360 dp phone without being cut.
-                    fontSize = 13.sp,
-                    maxLines = 1,
-                    softWrap = false,
-                    fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                )
+    BoxWithConstraints(
+        modifier = modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(EarPalette.SurfaceMuted)
+            .padding(4.dp),
+    ) {
+        val withEmoji = maxWidth >= 336.dp
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            AssistantMode.entries.forEach { candidate ->
+                val active = selected == candidate
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .then(
+                            if (active) {
+                                Modifier.shadow(2.dp, RoundedCornerShape(12.dp))
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (active) EarPalette.Surface else Color.Transparent)
+                        .clickable(role = Role.Tab) { onMode(candidate) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (withEmoji) "${candidate.emoji} ${candidate.label}" else candidate.label,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Clip,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                        color = if (active) EarPalette.Primary else EarPalette.TextSecondary,
+                    )
+                }
             }
         }
     }
@@ -252,59 +380,95 @@ private fun engineSuffix(state: InterpreterController.UiState): String = when (s
     InterpreterController.Phase.ERROR -> " · ${state.engine.label}"
 }
 
+/** Where the translation comes out: the phone speaker, or the connected earbuds. */
 @Composable
-private fun OutputBadge(label: String, bluetooth: Boolean, headset: Boolean) {
-    val background = if (bluetooth) MaterialTheme.colorScheme.secondaryContainer
-    else MaterialTheme.colorScheme.surfaceVariant
-    val foreground = if (bluetooth) MaterialTheme.colorScheme.onSecondaryContainer
-    else MaterialTheme.colorScheme.onSurfaceVariant
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(background, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(if (bluetooth) "🎧" else "🔈", fontSize = 16.sp)
-        Spacer(Modifier.width(8.dp))
-        Column {
-            Text(
-                text = if (headset) "이어폰 연결됨" else "폰 스피커로 재생",
-                fontSize = 12.sp,
-                color = foreground,
-            )
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = foreground)
+private fun OutputBadgeCard(label: String, bluetooth: Boolean, headset: Boolean) {
+    val headline = when {
+        headset -> "이어폰으로 재생"
+        bluetooth -> "이어폰 재생 불가"
+        else -> "폰 스피커로 재생"
+    }
+    val pill = when {
+        headset -> "연결됨" to (EarPalette.TealSoft to EarPalette.TealInk)
+        bluetooth -> "재생 불가" to (EarPalette.AmberSoft to EarPalette.Amber)
+        else -> "연결 필요" to (EarPalette.SurfaceMuted to EarPalette.TextSecondary)
+    }
+    val iconBackground = when {
+        headset -> EarPalette.TealSoft
+        bluetooth -> EarPalette.AmberSoft
+        else -> EarPalette.PrimarySoft
+    }
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier.size(38.dp).clip(CircleShape).background(iconBackground),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(if (bluetooth || headset) "🎧" else "🔈", fontSize = 17.sp)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = label,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = EarPalette.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = headline,
+                    fontSize = 11.sp,
+                    color = EarPalette.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            Pill(text = pill.first, background = pill.second.first, foreground = pill.second.second)
         }
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = when {
-                headset -> "번역이 이어폰으로"
-                // Only the earbud's call route is up: media cannot go there yet.
-                bluetooth -> "이어폰 재생 불가 — 폰 스피커"
-                else -> "이어폰을 연결하세요"
-            },
-            fontSize = 11.sp,
-            color = foreground,
-        )
     }
 }
 
+// ── language pickers ──────────────────────────────────────────────────────────────────────────
+
+/**
+ * 실시간 통역: what the other person speaks.
+ *
+ * 1.0.5 put all five chips in one horizontally scrolling row, so "필리핀어" sat off the right edge
+ * and was never seen. The five now occupy a fixed block: the automatic choice across the full
+ * width, then the four languages on one row of four equal cells. Nothing scrolls, nothing is cut.
+ */
 @Composable
-private fun LanguageChips(selected: ListenLanguage, onListen: (ListenLanguage) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("상대 말 → 한국어", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            ListenLanguage.entries.forEach { language ->
-                FilterChip(
+private fun InterpretLanguagePicker(
+    selected: ListenLanguage,
+    onListen: (ListenLanguage) -> Unit,
+) {
+    val auto = ListenLanguage.AUTO
+    val others = ListenLanguage.entries.filter { it != auto }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Caption("상대 말 → 한국어")
+        ChoiceChip(
+            text = auto.chip,
+            selected = selected == auto,
+            onClick = { onListen(auto) },
+            modifier = Modifier.fillMaxWidth(),
+            height = 36.dp,
+            fontSize = 12.5.sp,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            others.forEach { language ->
+                ChoiceChip(
+                    text = language.chip,
                     selected = selected == language,
                     onClick = { onListen(language) },
-                    label = { Text(language.chip, fontSize = 13.sp) },
-                    colors = FilterChipDefaults.filterChipColors(),
+                    modifier = Modifier.weight(1f),
+                    height = 36.dp,
+                    fontSize = 12.sp,
+                    horizontalPadding = 2.dp,
                 )
             }
         }
@@ -312,152 +476,208 @@ private fun LanguageChips(selected: ListenLanguage, onListen: (ListenLanguage) -
 }
 
 /**
- * 👥 동시대화통역: the language of each earbud's wearer, one row per ear.
+ * 👥 동시대화통역: the language of each earbud's wearer.
  *
- * Both rows carry the same five languages in the same order, so the second person can be chosen
- * as easily as the first, and the L/R label sits at the left edge of its own row.
+ * 1.0.5 let the fifth chip wrap onto a row of its own under each ear, which read as a mistake. Each
+ * ear is now a compact card: the ear and its chosen language on one header line, and the five
+ * languages on a 3 + 2 grid of equal cells.
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DualEarLanguageChips(
+private fun DualEarLanguageCards(
     left: ConversationLanguage,
     right: ConversationLanguage,
     onLeft: (ConversationLanguage) -> Unit,
     onRight: (ConversationLanguage) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        EarLanguageRow("👂 L", left, onLeft)
-        EarLanguageRow("👂 R", right, onRight)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        EarLanguageCard(
+            tag = "L",
+            ear = "왼쪽 귀",
+            selected = left,
+            onSelect = onLeft,
+            accent = EarPalette.Primary,
+            accentSoft = EarPalette.PrimarySoft,
+        )
+        EarLanguageCard(
+            tag = "R",
+            ear = "오른쪽 귀",
+            selected = right,
+            onSelect = onRight,
+            accent = EarPalette.Teal,
+            accentSoft = EarPalette.TealSoft,
+        )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EarLanguageRow(
+private fun EarLanguageCard(
     tag: String,
+    ear: String,
     selected: ConversationLanguage,
     onSelect: (ConversationLanguage) -> Unit,
+    accent: Color,
+    accentSoft: Color,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = tag,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.width(34.dp),
-        )
-        FlowRow(
-            modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+    val languages = ConversationLanguage.entries
+    val rows = gridRows(languages, columns = 3)
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 14.dp) {
+        Row(
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            ConversationLanguage.entries.forEach { language ->
-                FilterChip(
-                    selected = selected == language,
-                    onClick = { onSelect(language) },
-                    label = { Text(language.chip, fontSize = 11.sp) },
-                    colors = FilterChipDefaults.filterChipColors(),
+            Box(
+                modifier = Modifier.size(22.dp).clip(CircleShape).background(accent),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = tag,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
                 )
             }
-        }
-    }
-}
-
-/** The one sentence that explains why both people share a microphone, in the dual-ear mode. */
-@Composable
-private fun DualEarGuideCard(state: InterpreterController.UiState) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Spacer(Modifier.width(8.dp))
             Text(
-                text = "L ${state.leftLanguage.label}  ↔  R ${state.rightLanguage.label}",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.primary,
+                text = ear,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = EarPalette.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
-            Text(
-                text = "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
-                    "AI가 언어를 구분해 왼쪽(L)과 오른쪽(R) 귀로 각각 번역해 들려줍니다. " +
-                    "번갈아 말씀하세요.",
+            Spacer(Modifier.width(6.dp))
+            Pill(
+                text = selected.chip,
+                background = accentSoft,
+                foreground = accent,
                 fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+        EvenChipGrid(rows = rows, columns = 3) { language, cellModifier ->
+            ChoiceChip(
+                text = language.chip,
+                selected = selected == language,
+                onClick = { onSelect(language) },
+                modifier = cellModifier,
+                height = 34.dp,
+                fontSize = 11.sp,
+                accent = accent,
+                accentSoft = accentSoft,
+                horizontalPadding = 2.dp,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
     }
 }
 
+// ── the big button and the status line ───────────────────────────────────────────────────────
+
+/** The one action of the screen, 62 dp tall with the depth of a physical key. */
 @Composable
-private fun BigButton(mode: AssistantMode, running: Boolean, busy: Boolean, onToggle: () -> Unit) {
-    Button(
-        onClick = onToggle,
+private fun StartButton(mode: AssistantMode, running: Boolean, busy: Boolean, onToggle: () -> Unit) {
+    val shape = RoundedCornerShape(18.dp)
+    val brush = when {
+        running -> Brush.horizontalGradient(listOf(Color(0xFFDC2626), Color(0xFFF26B5E)))
+        else -> Brush.horizontalGradient(listOf(EarPalette.Primary, Color(0xFF3E6DF3)))
+    }
+    val label = when {
+        running && mode == AssistantMode.ASSISTANT -> "⏹  AI 비서 중지"
+        running && mode == AssistantMode.DUAL_EAR -> "⏹  동시대화통역 중지"
+        running -> "⏹  실시간 동시통역 중지"
+        busy -> "연결 중…"
+        mode == AssistantMode.ASSISTANT -> "🤖  AI 비서 시작"
+        mode == AssistantMode.DUAL_EAR -> "👥  동시대화통역 시작"
+        else -> "🎧  실시간 동시통역 시작"
+    }
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(80.dp),
-        shape = RoundedCornerShape(20.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (running) MaterialTheme.colorScheme.error
-            else MaterialTheme.colorScheme.primary,
-            contentColor = if (running) Color(0xFF2A0000) else MaterialTheme.colorScheme.onPrimary,
-        ),
+            .height(62.dp)
+            .shadow(
+                elevation = 8.dp,
+                shape = shape,
+                ambientColor = Color(0x33204ED8),
+                spotColor = Color(0x40204ED8),
+            )
+            .clip(shape)
+            .background(brush)
+            .clickable(role = Role.Button) { onToggle() },
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = when {
-                running && mode == AssistantMode.ASSISTANT -> "⏹  AI 비서 중지"
-                running && mode == AssistantMode.DUAL_EAR -> "⏹  동시대화통역 중지"
-                running -> "⏹  실시간 동시통역 중지"
-                busy -> "연결 중…"
-                mode == AssistantMode.ASSISTANT -> "🤖  AI 비서 시작"
-                mode == AssistantMode.DUAL_EAR -> "👥  동시대화통역 시작"
-                else -> "🎧  실시간 동시통역 시작"
-            },
-            fontSize = 20.sp,
+            text = label,
+            fontSize = 17.sp,
             fontWeight = FontWeight.Bold,
+            color = Color.White,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
+
+/** "꺼짐 · Gemini" on the left, the settings entry on the right. */
+@Composable
+private fun StatusRow(status: String, running: Boolean, onSettings: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (running) EarPalette.Live else EarPalette.BorderStrong),
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = status,
+            fontSize = 12.sp,
+            color = EarPalette.TextSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(8.dp))
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(EarPalette.Surface)
+                .border(1.dp, EarPalette.Border, CircleShape)
+                .clickable(role = Role.Button) { onSettings() }
+                .padding(horizontal = 11.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("⚙️  설정", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = EarPalette.TextSecondary)
+        }
+    }
+}
+
+// ── transcript ───────────────────────────────────────────────────────────────────────────────
 
 @Composable
 private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier) {
     val listState = rememberLazyListState()
     val live = state.original.isNotBlank() || state.translation.isNotBlank()
     val rows = state.history.size + if (live) 1 else 0
+    val shape = RoundedCornerShape(18.dp)
 
     LaunchedEffect(rows) {
         if (rows > 0) runCatching { listState.animateScrollToItem(rows - 1) }
     }
 
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(EarPalette.Surface)
+            .border(1.dp, EarPalette.Border, shape),
     ) {
         if (rows == 0) {
-            Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = when (state.mode) {
-                        AssistantMode.ASSISTANT ->
-                            "시작을 누르고 말을 걸면 AI가 한국어로 대답합니다.\n" +
-                                "아래 칸에 글자로 물어봐도 됩니다."
-                        AssistantMode.DUAL_EAR ->
-                            "시작을 누르면 두 사람의 말을 번갈아 듣습니다.\n" +
-                                "번역은 각자 자기 귀(왼쪽 L / 오른쪽 R)로만 들립니다."
-                        AssistantMode.INTERPRET ->
-                            "시작을 누르면 상대 말을 계속 듣습니다.\n" +
-                                "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다."
-                    },
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            EmptyTranscript(state.mode)
         } else {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 items(state.history) { caption ->
                     CaptionRow(caption.original, caption.translation, live = false, mode = state.mode)
@@ -477,6 +697,41 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
     }
 }
 
+/** The empty transcript: a soft icon and the one sentence that explains the mode. */
+@Composable
+private fun EmptyTranscript(mode: AssistantMode) {
+    Box(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp), contentAlignment = Alignment.Center) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Box(
+                modifier = Modifier.size(52.dp).clip(CircleShape).background(EarPalette.PrimarySoft),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(mode.emoji, fontSize = 22.sp)
+            }
+            Text(
+                text = when (mode) {
+                    AssistantMode.ASSISTANT ->
+                        "시작을 누르고 말을 걸면 AI가 한국어로 대답합니다.\n" +
+                            "아래 칸에 글자로 물어봐도 됩니다."
+                    AssistantMode.DUAL_EAR ->
+                        "시작을 누르면 두 사람의 말을 번갈아 듣습니다.\n" +
+                            "번역은 각자 자기 귀(왼쪽 L / 오른쪽 R)로만 들립니다."
+                    AssistantMode.INTERPRET ->
+                        "시작을 누르면 상대 말을 계속 듣습니다.\n" +
+                            "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다."
+                },
+                fontSize = 13.sp,
+                lineHeight = 20.sp,
+                color = EarPalette.TextTertiary,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
 @Composable
 private fun CaptionRow(
     original: String,
@@ -484,54 +739,166 @@ private fun CaptionRow(
     live: Boolean,
     mode: AssistantMode,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         if (original.isNotBlank()) {
             if (mode == AssistantMode.ASSISTANT) {
-                Text(
+                Pill(
                     text = "내 말",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    background = EarPalette.SurfaceMuted,
+                    foreground = EarPalette.TextTertiary,
+                    fontSize = 10.sp,
                 )
             }
             Text(
                 text = original,
-                fontSize = 14.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = EarPalette.TextSecondary,
             )
         }
         if (translation.isNotBlank()) {
             if (mode == AssistantMode.ASSISTANT) {
-                Text(
+                Pill(
                     text = "AI 답변",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.primary,
+                    background = EarPalette.TealSoft,
+                    foreground = EarPalette.TealInk,
+                    fontSize = 10.sp,
                 )
             }
             Text(
                 text = translation,
-                fontSize = if (live) 26.sp else 22.sp,
-                lineHeight = if (live) 34.sp else 30.sp,
+                fontSize = if (live) 23.sp else 20.sp,
+                lineHeight = if (live) 32.sp else 29.sp,
                 fontWeight = FontWeight.Bold,
-                color = if (live) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                color = if (live) EarPalette.Primary else EarPalette.TextPrimary,
             )
         } else if (live) {
             Text(
                 text = if (mode == AssistantMode.ASSISTANT) "답변 준비 중…" else "통역 중…",
-                fontSize = 18.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 17.sp,
+                color = EarPalette.TextTertiary,
             )
         }
     }
 }
 
+// ── 내 말 통역하기 ────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The four partner languages and the push-to-talk button.
+ *
+ * 1.0.5 scrolled this row horizontally, so "필리핀어" was half outside the card. The four chips now
+ * share the row equally with `weight(1f)`, which also lines their left and right edges up with the
+ * card and with the button under them.
+ */
+@Composable
+private fun PttCard(
+    state: InterpreterController.UiState,
+    onPtt: () -> Unit,
+    onReplayPtt: () -> Unit,
+    onMyTarget: (PartnerLanguage) -> Unit,
+) {
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PartnerLanguage.PTT_CHIPS.forEach { language ->
+                    ChoiceChip(
+                        text = "${language.flag} ${language.label}",
+                        selected = state.myTarget == language,
+                        onClick = { onMyTarget(language) },
+                        modifier = Modifier.weight(1f),
+                        height = 36.dp,
+                        fontSize = 12.sp,
+                        horizontalPadding = 2.dp,
+                    )
+                }
+            }
+            val shape = RoundedCornerShape(14.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .clip(shape)
+                    .background(EarPalette.PrimarySoft)
+                    .border(1.dp, EarPalette.Primary.copy(alpha = 0.35f), shape)
+                    .clickable(enabled = !state.pttBusy, role = Role.Button) { onPtt() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = when {
+                        state.pttRecording -> "🔴 녹음 중… 다시 누르면 번역"
+                        state.pttBusy -> "번역하는 중…"
+                        else -> "🗣️ 내 말 통역하기 (한국어 → ${state.myTarget.label})"
+                    },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (state.pttBusy && !state.pttRecording) EarPalette.TextTertiary else EarPalette.Primary,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = if (state.pttRecording) {
+                    "🎙 ${state.pttMicLabel}로 녹음 중"
+                } else {
+                    "🎙 ${state.pttMicLabel} 사용 — 이어폰이 연결되면 이어폰 마이크로 녹음합니다"
+                },
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+                color = EarPalette.TextTertiary,
+            )
+            if (state.pttRecording) {
+                LinearProgressIndicator(
+                    progress = { (state.micLevel * 3f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(CircleShape),
+                    color = EarPalette.Primary,
+                    trackColor = EarPalette.PrimarySoft,
+                )
+            }
+            val translation = state.pttTranslation
+            if (translation != null) {
+                HorizontalDivider(color = EarPalette.Border)
+                Text(
+                    text = translation,
+                    fontSize = 20.sp,
+                    lineHeight = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = EarPalette.TealInk,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    state.pttOriginal?.let {
+                        Text(
+                            text = "내 말: $it",
+                            fontSize = 11.5.sp,
+                            color = EarPalette.TextTertiary,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    TextButton(onClick = onReplayPtt) {
+                        Text("다시 듣기", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Text(
+                    text = "상대에게 들려주려면 폰 스피커로 재생됩니다.",
+                    fontSize = 10.5.sp,
+                    color = EarPalette.TextTertiary,
+                )
+            }
+        }
+    }
+}
+
+// ── AI 비서 ──────────────────────────────────────────────────────────────────────────────────
+
 /** The typed question box: an alternative to speaking in the AI 비서 mode. */
 @Composable
 private fun AskCard(state: InterpreterController.UiState, onAsk: (String) -> Unit) {
     var question by remember { mutableStateOf("") }
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
         Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -539,6 +906,7 @@ private fun AskCard(state: InterpreterController.UiState, onAsk: (String) -> Uni
                     onValueChange = { question = it },
                     modifier = Modifier.weight(1f),
                     singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
                     textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp),
                     placeholder = { Text("AI에게 글자로 물어보기", fontSize = 13.sp) },
                 )
@@ -552,8 +920,10 @@ private fun AskCard(state: InterpreterController.UiState, onAsk: (String) -> Uni
                         }
                     },
                     enabled = question.isNotBlank() && !state.pttBusy,
+                    modifier = Modifier.height(48.dp),
                     shape = RoundedCornerShape(12.dp),
-                ) { Text("보내기", fontSize = 14.sp) }
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                ) { Text("보내기", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold) }
             }
             Text(
                 text = if (state.running) {
@@ -561,98 +931,9 @@ private fun AskCard(state: InterpreterController.UiState, onAsk: (String) -> Uni
                 } else {
                     "보내면 AI 비서가 켜지고, 답은 이어폰으로 들립니다."
                 },
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+                color = EarPalette.TextTertiary,
             )
-        }
-    }
-}
-
-@Composable
-private fun PttCard(
-    state: InterpreterController.UiState,
-    onPtt: () -> Unit,
-    onReplayPtt: () -> Unit,
-    onMyTarget: (PartnerLanguage) -> Unit,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            // The four partner languages inside the button area: one tap changes what my Korean
-            // becomes, without opening the settings sheet.
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                PartnerLanguage.PTT_CHIPS.forEach { language ->
-                    FilterChip(
-                        selected = state.myTarget == language,
-                        onClick = { onMyTarget(language) },
-                        label = { Text("${language.flag} ${language.label}", fontSize = 12.sp) },
-                    )
-                }
-            }
-            OutlinedButton(
-                onClick = onPtt,
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-                enabled = !state.pttBusy,
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-            ) {
-                Text(
-                    text = when {
-                        state.pttRecording -> "🔴 녹음 중… 다시 누르면 번역"
-                        state.pttBusy -> "번역하는 중…"
-                        else -> "🗣️ 내 말 통역하기 (한국어 → ${state.myTarget.label})"
-                    },
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            Text(
-                text = if (state.pttRecording) {
-                    "🎙 ${state.pttMicLabel}로 녹음 중"
-                } else {
-                    "🎙 ${state.pttMicLabel} 사용 — 이어폰이 연결되면 이어폰 마이크로 녹음합니다"
-                },
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (state.pttRecording) {
-                LinearProgressIndicator(
-                    progress = { (state.micLevel * 3f).coerceIn(0f, 1f) },
-                    modifier = Modifier.fillMaxWidth().height(6.dp),
-                )
-            }
-            val translation = state.pttTranslation
-            if (translation != null) {
-                Text(
-                    text = translation,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    state.pttOriginal?.let {
-                        Text(
-                            text = "내 말: $it",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    TextButton(onClick = onReplayPtt) { Text("다시 듣기", fontSize = 13.sp) }
-                }
-                Text(
-                    text = "상대에게 들려주려면 폰 스피커로 재생됩니다.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
         }
     }
 }
@@ -670,58 +951,73 @@ private fun PhotoCard(
     onAnalyzePhoto: () -> Unit,
 ) {
     val busy = state.capturingPhoto || state.analyzing
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = onAskPhoto,
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary,
+                    containerColor = EarPalette.Primary,
+                    contentColor = Color.White,
                 ),
             ) {
                 if (state.capturingPhoto && !state.analyzing) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(17.dp),
                         strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onSecondary,
+                        color = Color.White,
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text("스마트폰으로 찍는 중…", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text("스마트폰으로 찍는 중…", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                 } else {
-                    Text("📸  지금 보는 것 물어보기", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text("📸  지금 보는 것 물어보기", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
             }
-            OutlinedButton(
-                onClick = onAnalyzePhoto,
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth().height(46.dp),
-                shape = RoundedCornerShape(14.dp),
+            val outlineShape = RoundedCornerShape(14.dp)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .clip(outlineShape)
+                    .background(EarPalette.TealSoft)
+                    .border(1.dp, EarPalette.Teal.copy(alpha = 0.35f), outlineShape)
+                    .clickable(enabled = !busy, role = Role.Button) { onAnalyzePhoto() },
+                contentAlignment = Alignment.Center,
             ) {
                 if (state.analyzing) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = EarPalette.Teal,
+                    )
                     Spacer(Modifier.width(10.dp))
-                    Text("정밀 분석 중…", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("정밀 분석 중…", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = EarPalette.TealInk)
                 } else {
-                    Text("🔍  정밀 사진 분석 (글자·가격 정확히)", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "🔍  정밀 사진 분석 (글자·가격 정확히)",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = EarPalette.TealInk,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
             Text(
                 "📸는 빠른 대화, 🔍는 고성능 비전 모델이 정확히 읽고 한국어로 읽어 줍니다.",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+                color = EarPalette.TextTertiary,
             )
             if (!cameraGranted) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         "📷 카메라 권한이 필요합니다",
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.error,
+                        color = EarPalette.Danger,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = onRequestCamera) { Text("권한 허용", fontSize = 12.sp) }
@@ -731,44 +1027,43 @@ private fun PhotoCard(
     }
 }
 
-/** Card 2: the three one-touch modes the photo prompts follow. */
+/** Card 2: the three one-touch modes the photo prompts follow, in the same pill as the tabs. */
 @Composable
 private fun OneTouchCard(selected: OneTouchMode, onMode: (OneTouchMode) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("원터치 모드", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Caption("원터치 모드")
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(EarPalette.SurfaceMuted)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 OneTouchMode.entries.forEach { mode ->
-                    val label: @Composable () -> Unit = {
+                    val active = selected == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                            .then(
+                                if (active) Modifier.shadow(1.dp, RoundedCornerShape(10.dp)) else Modifier,
+                            )
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) EarPalette.Surface else Color.Transparent)
+                            .clickable(role = Role.RadioButton) { onMode(mode) },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Text(
-                            mode.chip,
+                            text = mode.chip,
                             fontSize = 12.sp,
                             maxLines = 1,
                             softWrap = false,
                             overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) EarPalette.Primary else EarPalette.TextSecondary,
                         )
-                    }
-                    val padding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
-                    if (selected == mode) {
-                        Button(
-                            onClick = {},
-                            modifier = Modifier.weight(1f),
-                            contentPadding = padding,
-                            shape = RoundedCornerShape(12.dp),
-                        ) { label() }
-                    } else {
-                        OutlinedButton(
-                            onClick = { onMode(mode) },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = padding,
-                            shape = RoundedCornerShape(12.dp),
-                        ) { label() }
                     }
                 }
             }
@@ -796,24 +1091,21 @@ private fun RecentPhotoCard(
             }.getOrNull()
         }
     }
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-    ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("최근 사진", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Caption("최근 사진")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 bitmap?.let { image ->
                     Image(
                         bitmap = image,
                         contentDescription = "스마트폰 카메라로 찍은 최근 사진",
                         modifier = Modifier
-                            .width(96.dp)
-                            .height(72.dp)
-                            .clip(RoundedCornerShape(8.dp)),
+                            .width(86.dp)
+                            .height(64.dp)
+                            .clip(RoundedCornerShape(10.dp)),
                         contentScale = ContentScale.Crop,
                     )
                 }
@@ -822,15 +1114,23 @@ private fun RecentPhotoCard(
                         "${state.photoWidth} × ${state.photoHeight}",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
+                        color = EarPalette.TextPrimary,
                     )
                     Text(
                         photoAge(state.photoAt),
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = EarPalette.TextTertiary,
                     )
                 }
-                TextButton(onClick = onAnalyze, enabled = !state.capturingPhoto && !state.analyzing) {
-                    Text("🔍 다시 분석", fontSize = 12.sp)
+                val shape = CircleShape
+                Box(
+                    modifier = Modifier
+                        .clip(shape)
+                        .background(EarPalette.TealSoft)
+                        .clickable(enabled = !state.capturingPhoto && !state.analyzing, role = Role.Button) { onAnalyze() }
+                        .padding(horizontal = 11.dp, vertical = 6.dp),
+                ) {
+                    Text("🔍 다시 분석", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, color = EarPalette.TealInk)
                 }
             }
         }
@@ -858,57 +1158,60 @@ private fun AnalysisCard(
     onDismiss: () -> Unit,
 ) {
     if (text == null && error == null && !analyzing) return
-    Card(
+    SurfaceCard(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        color = EarPalette.TealSoft,
+        borderColor = EarPalette.Teal.copy(alpha = 0.25f),
+        radius = 16.dp,
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "🔍 정밀 분석",
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    color = EarPalette.TealInk,
                 )
                 Spacer(Modifier.weight(1f))
                 model?.takeIf { it.isNotBlank() }?.let {
-                    Text(
-                        it,
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
+                    Text(it, fontSize = 10.sp, color = EarPalette.Teal.copy(alpha = 0.8f))
                 }
             }
             when {
                 analyzing -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        "사진을 찍어 정확히 분석하는 중…",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = EarPalette.Teal,
                     )
+                    Spacer(Modifier.width(10.dp))
+                    Text("사진을 찍어 정확히 분석하는 중…", fontSize = 12.5.sp, color = EarPalette.TealInk)
                 }
-                error != null -> Text(
-                    error,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                error != null -> Text(error, fontSize = 12.5.sp, color = EarPalette.Danger)
                 text != null -> {
                     Text(
                         text,
-                        fontSize = 17.sp,
-                        lineHeight = 24.sp,
+                        fontSize = 15.5.sp,
+                        lineHeight = 23.sp,
                         fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = EarPalette.TextPrimary,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = onRepeat, shape = RoundedCornerShape(12.dp)) {
-                            Text("🔊 다시 듣기", fontSize = 13.sp)
-                        }
-                        OutlinedButton(onClick = onDismiss, shape = RoundedCornerShape(12.dp)) {
-                            Text("닫기", fontSize = 13.sp)
-                        }
+                        Button(
+                            onClick = onRepeat,
+                            modifier = Modifier.height(42.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = EarPalette.Teal,
+                                contentColor = Color.White,
+                            ),
+                        ) { Text("🔊 다시 듣기", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold) }
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.height(42.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, EarPalette.Teal.copy(alpha = 0.4f)),
+                        ) { Text("닫기", fontSize = 12.5.sp, color = EarPalette.TealInk) }
                     }
                 }
             }
@@ -916,11 +1219,41 @@ private fun AnalysisCard(
     }
 }
 
+/** The one sentence that explains why both people share a microphone, in the dual-ear mode. */
+@Composable
+private fun DualEarGuideCard(state: InterpreterController.UiState) {
+    SurfaceCard(
+        modifier = Modifier.fillMaxWidth(),
+        color = EarPalette.PrimarySoft,
+        borderColor = EarPalette.Primary.copy(alpha = 0.18f),
+        radius = 16.dp,
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "L ${state.leftLanguage.label}  ↔  R ${state.rightLanguage.label}",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = EarPalette.Primary,
+            )
+            Text(
+                text = "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
+                    "AI가 언어를 구분해 왼쪽(L)과 오른쪽(R) 귀로 각각 번역해 들려줍니다. " +
+                    "번갈아 말씀하세요.",
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+                color = EarPalette.TextSecondary,
+            )
+        }
+    }
+}
+
 @Composable
 private fun ErrorCard(message: String, onDismiss: () -> Unit) {
-    Card(
+    SurfaceCard(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        color = EarPalette.DangerSoft,
+        borderColor = EarPalette.Danger.copy(alpha = 0.2f),
+        radius = 14.dp,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -929,13 +1262,16 @@ private fun ErrorCard(message: String, onDismiss: () -> Unit) {
             Text(
                 text = message,
                 fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onErrorContainer,
+                lineHeight = 17.sp,
+                color = Color(0xFF7F1D1D),
                 modifier = Modifier.weight(1f),
             )
             TextButton(onClick = onDismiss) { Text("닫기", fontSize = 12.sp) }
         }
     }
 }
+
+// ── settings ─────────────────────────────────────────────────────────────────────────────────
 
 /** Settings: engine, keys and their check, model, voice, and the language of my own speech. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -968,19 +1304,22 @@ private fun SettingsSheet(
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text("설정", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("설정", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = EarPalette.TextPrimary)
 
-        Text("AI 엔진", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRowLabel("AI 엔진")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             AiEngine.entries.forEach { candidate ->
-                FilterChip(
+                ChoiceChip(
+                    text = candidate.label,
                     selected = engine == candidate,
                     onClick = {
                         engine = candidate
                         prefs.engine = candidate
                         checkMessage = null
                     },
-                    label = { Text(candidate.label, fontSize = 13.sp) },
+                    height = 36.dp,
+                    fontSize = 12.5.sp,
+                    horizontalPadding = 14.dp,
                 )
             }
         }
@@ -1009,43 +1348,50 @@ private fun SettingsSheet(
                         }
                     },
                     enabled = !checking,
-                ) { Text(if (checking) "확인 중…" else "키 확인") }
-                TextButton(onClick = onClose) { Text("닫기") }
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (checking) "확인 중…" else "키 확인", fontSize = 13.sp) }
+                TextButton(onClick = onClose) { Text("닫기", fontSize = 13.sp) }
             }
-            SectionLabel("실시간 모델")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRowLabel("실시간 모델")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 EarPrefs.GEMINI_MODELS.forEach { candidate ->
-                    FilterChip(
+                    ChoiceChip(
+                        text = candidate,
                         selected = geminiModel == candidate,
                         onClick = {
                             geminiModel = candidate
                             prefs.geminiModel = candidate
                         },
-                        label = { Text(candidate, fontSize = 12.sp) },
+                        height = 34.dp,
+                        fontSize = 11.5.sp,
+                        horizontalPadding = 12.dp,
                     )
                 }
             }
-            SectionLabel("목소리 (한국어)")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRowLabel("목소리 (한국어)")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 EarPrefs.GEMINI_VOICES.forEach { candidate ->
-                    FilterChip(
+                    ChoiceChip(
+                        text = candidate,
                         selected = geminiVoice == candidate,
                         onClick = {
                             geminiVoice = candidate
                             prefs.geminiVoice = candidate
                         },
-                        label = { Text(candidate, fontSize = 12.sp) },
+                        height = 34.dp,
+                        fontSize = 11.5.sp,
+                        horizontalPadding = 12.dp,
                     )
                 }
             }
             Text(
                 "Gemini 무료 등급으로도 실시간 통역을 쓸 수 있습니다.",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+                color = EarPalette.TextTertiary,
             )
         } else {
             KeyField(
-                title = "OpenAI API 키",
+                title = "OpenAI (ChatGPT) API 키",
                 value = openAiKey,
                 onChange = { openAiKey = it },
                 onSave = { prefs.openAiKey = it },
@@ -1063,77 +1409,101 @@ private fun SettingsSheet(
                         }
                     },
                     enabled = !checking,
-                ) { Text(if (checking) "확인 중…" else "키 확인") }
-                TextButton(onClick = onClose) { Text("닫기") }
+                    shape = RoundedCornerShape(12.dp),
+                ) { Text(if (checking) "확인 중…" else "키 확인", fontSize = 13.sp) }
+                TextButton(onClick = onClose) { Text("닫기", fontSize = 13.sp) }
             }
-            SectionLabel("실시간 모델")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRowLabel("실시간 모델")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 EarPrefs.OPENAI_MODELS.forEach { candidate ->
-                    FilterChip(
+                    ChoiceChip(
+                        text = candidate,
                         selected = openAiModel == candidate,
                         onClick = {
                             openAiModel = candidate
                             prefs.openAiModel = candidate
                         },
-                        label = { Text(candidate, fontSize = 12.sp) },
+                        height = 34.dp,
+                        fontSize = 11.5.sp,
+                        horizontalPadding = 12.dp,
                     )
                 }
             }
-            SectionLabel("목소리 (한국어)")
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRowLabel("목소리 (한국어)")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 EarPrefs.OPENAI_VOICES.forEach { candidate ->
-                    FilterChip(
+                    ChoiceChip(
+                        text = candidate,
                         selected = openAiVoice == candidate,
                         onClick = {
                             openAiVoice = candidate
                             prefs.openAiVoice = candidate
                         },
-                        label = { Text(candidate, fontSize = 12.sp) },
+                        height = 34.dp,
+                        fontSize = 11.5.sp,
+                        horizontalPadding = 12.dp,
                     )
                 }
             }
             Text(
                 "OpenAI 실시간 모델은 유료 키에 소액 충전이 필요합니다.",
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 10.5.sp,
+                color = EarPalette.TextTertiary,
             )
         }
 
         checkMessage?.let { message ->
-            Text(message, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(message, fontSize = 12.sp, color = EarPalette.TextSecondary)
         }
 
-        HorizontalDivider(Modifier.padding(vertical = 4.dp))
+        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = EarPalette.Border)
 
-        SectionLabel("상대 말 → 한국어")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRowLabel("상대 말 → 한국어")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             ListenLanguage.entries.forEach { candidate ->
-                FilterChip(
+                ChoiceChip(
+                    text = candidate.chip,
                     selected = listen == candidate,
                     onClick = { onListen(candidate) },
-                    label = { Text(candidate.chip, fontSize = 12.sp) },
+                    height = 34.dp,
+                    fontSize = 11.5.sp,
+                    horizontalPadding = 12.dp,
                 )
             }
         }
 
-        SectionLabel("내 말 → 상대 언어")
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRowLabel("내 말 → 상대 언어")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             PartnerLanguage.entries.forEach { candidate ->
-                FilterChip(
+                ChoiceChip(
+                    text = "${candidate.flag} ${candidate.label}",
                     selected = myTarget == candidate,
                     onClick = { onMyTarget(candidate) },
-                    label = { Text(candidate.flag + " " + candidate.label, fontSize = 12.sp) },
+                    height = 34.dp,
+                    fontSize = 11.5.sp,
+                    horizontalPadding = 12.dp,
                 )
             }
         }
 
-        Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) { Text("닫기") }
+        Button(
+            onClick = onClose,
+            modifier = Modifier.fillMaxWidth().height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+        ) { Text("닫기", fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
     }
 }
 
 @Composable
-private fun SectionLabel(text: String) {
-    Text(text, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun FlowRowLabel(text: String) {
+    Text(
+        text = text,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = EarPalette.TextTertiary,
+        letterSpacing = 0.3.sp,
+        modifier = Modifier.padding(top = 4.dp),
+    )
 }
 
 @Composable
@@ -1152,6 +1522,7 @@ private fun KeyField(
         },
         label = { Text(title, fontSize = 13.sp) },
         singleLine = true,
+        shape = RoundedCornerShape(12.dp),
         visualTransformation = PasswordVisualTransformation(),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
         modifier = Modifier.fillMaxWidth(),

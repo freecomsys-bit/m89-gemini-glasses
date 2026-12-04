@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.EarTranslator" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#0B0F14</item>
-        <item name="android:navigationBarColor">#0B0F14</item>
-        <item name="android:windowBackground">#0B0F14</item>
-        <item name="android:windowLightStatusBar">false</item>
+    <!-- 1.0.6: the app is a light-only design, so the window, the status bar and the navigation
+         bar are the same soft off-white as the page behind the cards. Dark status bar icons. -->
+    <style name="Theme.EarTranslator" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:statusBarColor">#F7F8FA</item>
+        <item name="android:navigationBarColor">#F7F8FA</item>
+        <item name="android:windowBackground">#F7F8FA</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>
