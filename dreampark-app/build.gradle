@@ -1,0 +1,8 @@
+// ⛳ 드림파크CC 포인트 자동 예약 (DreamParkPoints) — a single-module app of its own.
+// It lives beside android/CyanBridge and translator-app in this repository, with its own
+// settings.gradle, so neither build sees the other's modules.
+plugins {
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.kotlin.android) apply false
+    alias(libs.plugins.kotlin.compose.compiler) apply false
+}
