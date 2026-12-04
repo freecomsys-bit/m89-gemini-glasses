@@ -14,8 +14,8 @@ android {
         applicationId = "com.parkjunuk.m89assistant"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.0.3-m89"
+        versionCode = 5
+        versionName = "1.0.4-m89"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -71,6 +71,14 @@ android {
         compose = true
         buildConfig = true
     }
+
+    testOptions {
+        unitTests {
+            // The protocol tests run on the JVM: org.json comes from the test dependency below,
+            // and no Android stub (Base64, Log) is exercised by them.
+            returnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -81,4 +89,6 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
 }

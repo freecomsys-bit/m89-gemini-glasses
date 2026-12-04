@@ -23,6 +23,10 @@ import okhttp3.WebSocketListener
  * comes back at 24 kHz and plays through the same [LiveAudioIo] the Gemini path uses. Photos go in
  * as an `input_image` conversation item; when the realtime model refuses images, the photo is
  * analysed with the full `gpt-4o` vision model and the answer is handed to the session as text.
+ *
+ * The connection is the GA Realtime interface (`/v1/realtime` without the retired Beta header). If
+ * the account cannot open the chosen model, the next GA model is tried once; if the server rejects
+ * a session field, the same session is sent again in its minimal shape before giving up.
  */
 class OpenAiRealtimeSession(
     context: Context,
@@ -44,8 +48,8 @@ class OpenAiRealtimeSession(
     private var active = false
     private var reconnects = 0
     private var shapeRetried = false
-    private var legacyShape =
-        prefs.openAiLiveModel.startsWith("gpt-4o", ignoreCase = true)
+    private var shape = OpenAiRealtimeProtocol.SessionShape.FULL
+    private var modelIndex = 0
     private var imageSupported = true
 
     private val appContext: Context = context.applicationContext
@@ -67,7 +71,9 @@ class OpenAiRealtimeSession(
     private val inputTranscript = StringBuilder()
     private val outputTranscript = StringBuilder()
 
-    private val model: String get() = prefs.openAiLiveModel
+    /** The GA model to try first, then its fallbacks, without duplicates. */
+    private val modelChain: List<String> = OpenAiRealtimeProtocol.modelChain(prefs.openAiLiveModel)
+    private val model: String get() = modelChain.getOrElse(modelIndex) { modelChain.last() }
     private val voice: String get() = prefs.openAiVoice
     private val transcribeModel: String
         get() = prefs.openAiTranscribeModel
@@ -89,6 +95,8 @@ class OpenAiRealtimeSession(
         ready = false
         reconnects = 0
         shapeRetried = false
+        shape = OpenAiRealtimeProtocol.SessionShape.FULL
+        modelIndex = 0
         openSocket()
     }
 
@@ -181,13 +189,13 @@ class OpenAiRealtimeSession(
                 runCatching { webSocket.close(1000, "idle") }
                 return
             }
-            Log.i(TAG, "OpenAI realtime socket open; sending session.update legacy=$legacyShape")
+            Log.i(TAG, "OpenAI realtime socket open; sending GA session.update model=$model shape=$shape")
             webSocket.send(
                 OpenAiRealtimeProtocol.buildSessionUpdate(
                     instructions = instructions,
                     voice = voice,
                     transcribeModel = transcribeModel,
-                    legacy = legacyShape,
+                    shape = shape,
                 ),
             )
         }
@@ -216,7 +224,10 @@ class OpenAiRealtimeSession(
                     if (httpCode != null) append(" (HTTP ").append(httpCode).append(')')
                     if (!body.isNullOrBlank()) append(": ").append(body.take(200))
                 }
-                fail(detail)
+                // A handshake refused for the model name is worth one reconnect on another model.
+                val probe = "${t.message.orEmpty()} ${body.orEmpty()}".lowercase()
+                if (isModelProblem(probe) && retryWithNextModel(probe)) return
+                fail(friendly(detail))
             }
         }
     }
@@ -267,28 +278,27 @@ class OpenAiRealtimeSession(
     private fun handleServerError(event: OpenAiEvent.ServerError) {
         val message = event.message.ifBlank { "OpenAI 오류" }
         val param = event.param.orEmpty()
-        val text = "$param $message".lowercase()
+        val text = "$param ${event.code.orEmpty()} $message".lowercase()
         Log.w(TAG, "realtime error code=${event.code} param=$param message=$message")
         if (!ready) {
-            val unknownParameter = text.contains("unknown parameter") ||
-                text.contains("unknown_parameter") ||
-                text.contains("unrecognized request argument") ||
-                text.contains("unsupported parameter")
-            if (unknownParameter && !shapeRetried) {
+            // The model itself may not be open to this key; the next GA model is worth one try.
+            if (isModelProblem(text) && retryWithNextModel(message)) return
+            // A field the server does not know yet: send the session again without the optional ones.
+            if (isShapeProblem(text) && !shapeRetried) {
                 shapeRetried = true
-                legacyShape = !legacyShape
-                Log.i(TAG, "session.update refused; retrying with legacy=$legacyShape")
+                shape = OpenAiRealtimeProtocol.SessionShape.MINIMAL
+                Log.i(TAG, "session.update refused; retrying with the minimal GA shape")
                 socket?.send(
                     OpenAiRealtimeProtocol.buildSessionUpdate(
                         instructions = instructions,
                         voice = voice,
                         transcribeModel = transcribeModel,
-                        legacy = legacyShape,
+                        shape = shape,
                     ),
                 )
                 return
             }
-            fail(message)
+            fail(friendly(message))
             return
         }
         val imageProblem = text.contains("image") || text.contains("input_image")
@@ -301,6 +311,62 @@ class OpenAiRealtimeSession(
             return
         }
         listener.onError(message)
+    }
+
+    /** True when the error is about the model name or this key's access to it. */
+    private fun isModelProblem(text: String): Boolean {
+        if (!text.contains("model")) return false
+        return listOf(
+            "not found",
+            "does not exist",
+            "no access",
+            "not have access",
+            "not available",
+            "unsupported model",
+            "invalid model",
+        ).any { text.contains(it) }
+    }
+
+    /** True when the server refused a field of `session.update` rather than the whole request. */
+    private fun isShapeProblem(text: String): Boolean = listOf(
+        "unknown parameter",
+        "unknown_parameter",
+        "unrecognized request argument",
+        "unsupported parameter",
+        "invalid_parameter",
+        "invalid parameter",
+        "additional properties",
+    ).any { text.contains(it) }
+
+    /** Reconnects on the next GA model; false when the chain is exhausted. */
+    private fun retryWithNextModel(reason: String): Boolean {
+        if (modelIndex >= modelChain.lastIndex) return false
+        modelIndex++
+        ready = false
+        val current = socket
+        socket = null
+        runCatching { current?.close(1000, "model retry") }
+        Log.i(TAG, "realtime model refused ($reason); retrying model=$model")
+        setState(LiveSession.State.CONNECTING, "모델 $model 로 다시 연결 중")
+        scope.launch {
+            delay(400)
+            if (active) openSocket()
+        }
+        return true
+    }
+
+    /** Turns a raw server sentence into something the screen can act on. */
+    private fun friendly(message: String): String {
+        val lower = message.lowercase()
+        return when {
+            lower.contains("beta api is no longer supported") ->
+                "OpenAI가 베타 실시간 API를 종료했습니다. 이 버전은 GA 방식으로 연결합니다. " +
+                    "계속 뜨면 앱을 최신 버전(1.0.4-m89)으로 다시 설치해 주세요."
+            isModelProblem(lower) ->
+                "$message\n(설정에서 실시간 모델을 gpt-realtime 으로 바꿔 보세요. " +
+                    "이 키로 쓸 수 있는 모델이 아닐 수 있습니다.)"
+            else -> message
+        }
     }
 
     /** The realtime model refused the photo: analyse it with the full vision model, send as text. */
@@ -328,7 +394,7 @@ class OpenAiRealtimeSession(
         ready = true
         setupWatchdog?.cancel()
         setupWatchdog = null
-        Log.i(TAG, "OpenAI session ready model=$model voice=$voice legacy=$legacyShape")
+        Log.i(TAG, "OpenAI session ready model=$model voice=$voice shape=$shape")
         audio = LiveAudioIo(
             context = appContext,
             onMicChunk = { chunk -> sendMic(chunk) },

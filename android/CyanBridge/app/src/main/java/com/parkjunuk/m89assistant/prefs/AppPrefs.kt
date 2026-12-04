@@ -79,11 +79,16 @@ class AppPrefs private constructor(context: Context) {
             "gemini-3.1-flash-live-preview",
         )
         val VOICES = listOf("Kore", "Puck", "Charon", "Sulafat", "Fenrir", "Aoede", "Leda", "Orus")
-        /** OpenAI realtime models: GA `gpt-realtime` first, the beta preview as the fallback. */
-        val OPENAI_LIVE_MODELS = listOf("gpt-realtime", "gpt-4o-realtime-preview")
+        /** OpenAI realtime models on the GA interface (`/v1/realtime`, no Beta header). */
+        val OPENAI_LIVE_MODELS = listOf(
+            "gpt-realtime",
+            "gpt-realtime-2.1",
+            "gpt-realtime-mini",
+            "gpt-realtime-2.1-mini",
+        )
         /** OpenAI models for photo analysis and text translation. */
         val OPENAI_VISION_MODELS = listOf("gpt-4o", "gpt-4.1", "gpt-4o-mini")
-        val OPENAI_VOICES = listOf("alloy", "ash", "coral", "sage", "verse", "shimmer")
+        val OPENAI_VOICES = listOf("alloy", "ash", "coral", "sage", "verse", "shimmer", "marin", "cedar")
         val LANGUAGES = listOf(
             "ko-KR" to "한국어",
             "ja-JP" to "日本語",
@@ -151,7 +156,17 @@ class AppPrefs private constructor(context: Context) {
     fun hasOpenAiKey(): Boolean = openAiApiKey.isNotBlank()
 
     var openAiLiveModel: String
-        get() = str("openai_live_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_LIVE_MODEL
+        get() {
+            val stored = str("openai_live_model")?.trim().orEmpty()
+            // A Beta-era preview name cannot be opened on the GA interface, so a settings value
+            // saved by an older version quietly falls back to the GA model.
+            if (stored.startsWith("gpt-4o-realtime", true) ||
+                stored.startsWith("gpt-4o-mini-realtime", true)
+            ) {
+                return DEFAULT_OPENAI_LIVE_MODEL
+            }
+            return stored.ifBlank { DEFAULT_OPENAI_LIVE_MODEL }
+        }
         set(value) = write { putString("openai_live_model", value.trim().ifBlank { DEFAULT_OPENAI_LIVE_MODEL }) }
 
     var openAiVisionModel: String

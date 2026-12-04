@@ -47,8 +47,8 @@ object OpenAiApi {
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    /** `GET /v1/models`: proves the key works and counts what it can actually reach. */
-    fun checkKey(apiKey: String): KeyCheck {
+    /** `GET /v1/models`: proves the key works, and says whether the chosen realtime model is open. */
+    fun checkKey(apiKey: String, liveModel: String = ""): KeyCheck {
         val key = apiKey.trim()
         if (key.isBlank()) return KeyCheck(false, "먼저 OpenAI API 키를 입력하세요.")
         val request = Request.Builder()
@@ -74,16 +74,20 @@ object OpenAiApi {
             val data = runCatching { JSONObject(raw).optJSONArray("data") }.getOrNull()
             val total = data?.length() ?: 0
             var realtime = 0
+            var hasWanted = false
+            val wanted = liveModel.trim().ifBlank { "gpt-realtime" }
             if (data != null) {
                 for (index in 0 until data.length()) {
                     val id = data.optJSONObject(index)?.optString("id").orEmpty()
                     if (id.contains("realtime")) realtime++
+                    if (id == wanted) hasWanted = true
                 }
             }
-            val detail = if (realtime > 0) {
-                "실시간 모델 ${realtime}개 포함."
-            } else {
-                "실시간 모델(gpt-realtime)이 목록에 없습니다. 실시간 대화가 거부되면 모델을 바꿔 보세요."
+            val detail = when {
+                hasWanted -> "실시간 모델 $wanted 사용 가능."
+                realtime > 0 ->
+                    "실시간 모델 ${realtime}개 있음. $wanted 은(는) 목록에 없어 대화 시작 때 다른 모델로 넘어갑니다."
+                else -> "실시간 모델(gpt-realtime)이 목록에 없습니다. 실시간 대화가 거부되면 모델을 바꿔 보세요."
             }
             return KeyCheck(true, "키가 유효합니다. 사용 가능한 모델 ${total}개. $detail")
         }

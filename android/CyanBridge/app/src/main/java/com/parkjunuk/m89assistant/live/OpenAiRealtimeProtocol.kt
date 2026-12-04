@@ -14,7 +14,7 @@ sealed interface OpenAiEvent {
 
     data object SpeechStarted : OpenAiEvent
 
-    /** 24 kHz mono PCM16 model audio from `response.audio.delta`. */
+    /** 24 kHz mono PCM16 model audio from `response.output_audio.delta`. */
     class Audio(val pcm: ByteArray) : OpenAiEvent
 
     data class InputDelta(val text: String) : OpenAiEvent
@@ -32,87 +32,140 @@ sealed interface OpenAiEvent {
 
 /**
  * The OpenAI Realtime WebSocket codec: the connect request, every outgoing frame and the incoming
- * events. Both the GA session shape (`audio.input.format`, `response.output_audio.delta`) and the
- * older preview shape (`input_audio_format`, `response.audio.delta`) are recognised, so either
- * model selection works.
+ * events, written to the GA (generally available) interface at `/v1/realtime`.
+ *
+ * The Beta interface (`OpenAI-Beta: realtime=v1` on the same URL) was retired; sending that header
+ * is what produced "The Realtime Beta API is no longer supported. Please use /v1/realtime for the
+ * GA API." So the request carries no Beta header, and the session object always uses the GA shape
+ * (`session.type`, `audio.input` / `audio.output`, `output_modalities`).
+ *
+ * Incoming names are read in both the GA spelling (`response.output_audio.delta`,
+ * `response.output_audio_transcript.delta`) and the older preview spelling, so a server that
+ * still emits either one never goes silent.
  */
 object OpenAiRealtimeProtocol {
     const val ENDPOINT = "https://api.openai.com/v1/realtime"
+    const val DEFAULT_MODEL = "gpt-realtime"
     const val INPUT_SAMPLE_RATE_HZ = 24_000
     const val OUTPUT_SAMPLE_RATE_HZ = 24_000
+    const val DEFAULT_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
+
+    /** GA picker list shown in the settings. */
+    val MODELS = listOf("gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini", "gpt-realtime-2.1-mini")
+
+    /**
+     * Tried in order when the account cannot open the model it asked for (`model_not_found`,
+     * no access). The chosen model always comes first; this is only the tail of that chain.
+     */
+    val MODEL_FALLBACKS = listOf("gpt-realtime", "gpt-realtime-mini")
+
+    /** Voices the GA Realtime API accepts. */
+    val VOICES = listOf("alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar")
+
+    /**
+     * Beta-era preview names cannot be opened on the GA interface, and keeping one in the saved
+     * settings would fail every start. They are mapped to their GA replacement instead.
+     */
+    fun normalizeModel(model: String): String {
+        val trimmed = model.trim()
+        if (trimmed.isBlank()) return DEFAULT_MODEL
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("gpt-4o-realtime") || lower.startsWith("gpt-4o-mini-realtime")) {
+            return DEFAULT_MODEL
+        }
+        return trimmed
+    }
+
+    /** The model to try first, then the fallbacks, without duplicates. */
+    fun modelChain(model: String): List<String> =
+        (listOf(normalizeModel(model)) + MODEL_FALLBACKS).distinct()
+
+    fun normalizeVoice(voice: String): String {
+        val trimmed = voice.trim().lowercase()
+        return if (trimmed in VOICES) trimmed else "alloy"
+    }
 
     /** OkHttp only accepts http/https; `newWebSocket` upgrades this URL itself. */
     fun buildConnectRequest(apiKey: String, model: String): Request {
         val url = ENDPOINT.toHttpUrl().newBuilder()
-            .addQueryParameter("model", model.trim().ifBlank { "gpt-realtime" })
+            .addQueryParameter("model", normalizeModel(model))
             .build()
         return Request.Builder()
             .url(url)
             .header("Authorization", "Bearer ${apiKey.trim()}")
-            .header("OpenAI-Beta", "realtime=v1")
+            // Deliberately no `OpenAI-Beta: realtime=v1`: that header selects the retired Beta API.
             .build()
     }
 
+    /** How much of the session configuration a `session.update` carries. */
+    enum class SessionShape {
+        /** Everything the app wants: noise-free VAD tuning and Korean-capable transcription. */
+        FULL,
+
+        /**
+         * Only the fields the session cannot work without. Sent once when the server rejects a
+         * field of [FULL] as an unknown/unsupported parameter.
+         */
+        MINIMAL,
+    }
+
     /**
-     * [legacy] true builds the preview-era session shape; false builds the GA shape. The session
-     * flips this once when the server reports an unknown parameter.
+     * Builds the GA `session.update`. `session.type` must be `realtime`, output audio lives under
+     * `session.audio.output` and the modalities field is `output_modalities`; the preview-era flat
+     * fields (`modalities`, `voice`, `input_audio_format`) are not sent at all.
      */
     fun buildSessionUpdate(
         instructions: String,
         voice: String,
         transcribeModel: String,
-        legacy: Boolean,
+        shape: SessionShape = SessionShape.FULL,
     ): String {
-        val session = JSONObject()
-        // Only documented fields: an unknown parameter makes the server reject the whole session.
-        session.put("instructions", instructions.take(8_000))
-        val turnDetection = JSONObject()
-            .put("type", "server_vad")
-            .put("threshold", 0.5)
-            .put("prefix_padding_ms", 300)
-            .put("silence_duration_ms", 500)
-        if (legacy) {
-            session.put("modalities", JSONArray().put("audio").put("text"))
-            session.put("voice", voice)
-            session.put("input_audio_format", "pcm16")
-            session.put("output_audio_format", "pcm16")
-            session.put("input_audio_transcription", JSONObject().put("model", transcribeModel))
-            session.put("turn_detection", turnDetection)
-        } else {
-            session.put("type", "realtime")
-            session.put("output_modalities", JSONArray().put("audio"))
-            session.put(
-                "audio",
-                JSONObject()
-                    .put(
-                        "input",
-                        JSONObject()
-                            .put(
-                                "format",
-                                JSONObject()
-                                    .put("type", "audio/pcm")
-                                    .put("rate", INPUT_SAMPLE_RATE_HZ),
-                            )
-                            .put("transcription", JSONObject().put("model", transcribeModel))
-                            .put("turn_detection", turnDetection),
-                    )
-                    .put(
-                        "output",
-                        JSONObject()
-                            .put(
-                                "format",
-                                JSONObject()
-                                    .put("type", "audio/pcm")
-                                    .put("rate", OUTPUT_SAMPLE_RATE_HZ),
-                            )
-                            .put("voice", voice),
+        val audioInput = JSONObject().put("format", pcmFormat(INPUT_SAMPLE_RATE_HZ))
+        when (shape) {
+            SessionShape.FULL -> {
+                audioInput.put(
+                    "transcription",
+                    JSONObject().put(
+                        "model",
+                        transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL },
                     ),
+                )
+                audioInput.put("turn_detection", serverVad())
+            }
+            SessionShape.MINIMAL -> audioInput.put(
+                "turn_detection",
+                JSONObject().put("type", "server_vad"),
             )
         }
-        // The language hint lives in the instructions text; neither session shape has its own field.
+        val audio = JSONObject()
+            .put("input", audioInput)
+            .put(
+                "output",
+                JSONObject()
+                    .put("format", pcmFormat(OUTPUT_SAMPLE_RATE_HZ))
+                    .put("voice", normalizeVoice(voice)),
+            )
+        val session = JSONObject()
+            .put("type", "realtime")
+            .put("instructions", instructions.take(8_000))
+            .put("output_modalities", JSONArray().put("audio"))
+            .put("audio", audio)
         return JSONObject().put("type", "session.update").put("session", session).toString()
     }
 
+    private fun pcmFormat(rate: Int): JSONObject = JSONObject()
+        .put("type", "audio/pcm")
+        .put("rate", rate)
+
+    private fun serverVad(): JSONObject = JSONObject()
+        .put("type", "server_vad")
+        .put("threshold", 0.5)
+        .put("prefix_padding_ms", 300)
+        .put("silence_duration_ms", 500)
+        .put("create_response", true)
+        .put("interrupt_response", true)
+
+    /** `input_audio_buffer.append` at the session's 24 kHz PCM16 input format. */
     fun buildAudioAppend(pcm24k: ByteArray): String = JSONObject()
         .put("type", "input_audio_buffer.append")
         .put("audio", Base64.encodeToString(pcm24k, Base64.NO_WRAP))
@@ -127,7 +180,8 @@ object OpenAiRealtimeProtocol {
                     .put(
                         "image_url",
                         "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP),
-                    ),
+                    )
+                    .put("detail", "high"),
             )
             .put(JSONObject().put("type", "input_text").put("text", text.take(2_000)))
         return itemCreate(content)
@@ -148,7 +202,10 @@ object OpenAiRealtimeProtocol {
             .toString()
     }
 
-    fun buildResponseCreate(): String = JSONObject().put("type", "response.create").toString()
+    fun buildResponseCreate(): String = JSONObject()
+        .put("type", "response.create")
+        .put("response", JSONObject().put("output_modalities", JSONArray().put("audio")))
+        .toString()
 
     fun buildResponseCancel(): String = JSONObject().put("type", "response.cancel").toString()
 
@@ -165,15 +222,32 @@ object OpenAiRealtimeProtocol {
                 message.optString("delta").takeIf { it.isNotBlank() }?.let { events += OpenAiEvent.InputDelta(it) }
             "conversation.item.input_audio_transcription.completed" ->
                 message.optString("transcript").takeIf { it.isNotBlank() }?.let { events += OpenAiEvent.InputDone(it) }
-            "response.audio_transcript.delta", "response.output_audio_transcript.delta" ->
-                message.optString("delta").takeIf { it.isNotBlank() }?.let { events += OpenAiEvent.OutputDelta(it) }
-            "response.audio_transcript.done", "response.output_audio_transcript.done" -> {
+            "conversation.item.input_audio_transcription.failed" -> {
+                val error = message.optJSONObject("error")
+                events += OpenAiEvent.ServerError(
+                    message = "음성 받아쓰기에 실패했습니다: " +
+                        (error?.optString("message").orEmpty().ifBlank { raw.take(300) }),
+                    param = error?.optString("param")?.takeIf { it.isNotBlank() },
+                    code = error?.optString("code")?.takeIf { it.isNotBlank() },
+                )
+            }
+            // GA spelling first, the preview spelling kept as a fallback.
+            "response.output_audio_transcript.delta",
+            "response.audio_transcript.delta",
+            "response.output_text.delta",
+            "response.text.delta",
+            -> message.optString("delta").takeIf { it.isNotBlank() }?.let { events += OpenAiEvent.OutputDelta(it) }
+            "response.output_audio_transcript.done",
+            "response.audio_transcript.done",
+            "response.output_text.done",
+            "response.text.done",
+            -> {
                 val text = message.optString("transcript")
                     .ifBlank { message.optString("text") }
                     .ifBlank { message.optString("delta") }
                 if (text.isNotBlank()) events += OpenAiEvent.OutputDone(text)
             }
-            "response.audio.delta", "response.output_audio.delta" -> {
+            "response.output_audio.delta", "response.audio.delta" -> {
                 val encoded = message.optString("delta")
                 if (encoded.isNotBlank()) {
                     runCatching { Base64.decode(encoded, Base64.DEFAULT) }

@@ -274,7 +274,7 @@ fun SettingsTab(
                                 openAiResult = null
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
-                                        OpenAiApi.checkKey(openAiKeyDraft)
+                                        OpenAiApi.checkKey(openAiKeyDraft, prefs.openAiLiveModel)
                                     }
                                     openAiResult = result.message
                                     openAiResultOk = result.ok
