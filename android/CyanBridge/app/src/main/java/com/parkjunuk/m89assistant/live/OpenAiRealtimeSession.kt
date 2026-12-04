@@ -185,6 +185,11 @@ class OpenAiRealtimeSession(
 
     private val socketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            // A socket we already replaced (model retry / reconnect) must not take over the session.
+            if (socket !== webSocket) {
+                runCatching { webSocket.close(1000, "stale") }
+                return
+            }
             if (!active) {
                 runCatching { webSocket.close(1000, "idle") }
                 return
@@ -200,21 +205,32 @@ class OpenAiRealtimeSession(
             )
         }
 
-        override fun onMessage(webSocket: WebSocket, text: String) = handleFrame(text)
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            if (socket === webSocket) handleFrame(text)
+        }
 
-        override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) = handleFrame(bytes.utf8())
+        override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
+            if (socket === webSocket) handleFrame(bytes.utf8())
+        }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             runCatching { webSocket.close(1000, null) }
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (socket === webSocket) socket = null
+            // Only the current socket decides the session's fate; a socket replaced by a model
+            // retry closing on purpose must not start another reconnect.
+            if (socket !== webSocket) return
+            socket = null
             if (active) handleDisconnect("소켓이 닫혔습니다 (code=$code${if (reason.isBlank()) "" else ", $reason"})")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (socket === webSocket) socket = null
+            if (socket !== webSocket) {
+                Log.w(TAG, "ignore failure of a replaced socket: ${t.message} http=${response?.code}")
+                return
+            }
+            socket = null
             val httpCode = response?.code
             val body = response?.body?.let { runCatching { it.string() }.getOrNull() }
             Log.w(TAG, "OpenAI realtime failure: ${t.message} http=$httpCode body=${body?.take(300)}")
