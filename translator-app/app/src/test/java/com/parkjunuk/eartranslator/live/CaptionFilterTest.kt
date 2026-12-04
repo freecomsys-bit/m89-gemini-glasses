@@ -96,4 +96,35 @@ class CaptionFilterTest {
         assertTrue(CaptionFilter.shouldDrop("", "", AssistantMode.ASSISTANT))
         assertTrue(CaptionFilter.shouldDrop("  ", "  ", AssistantMode.INTERPRET))
     }
+
+    // ── 1.0.4: 👥 동시대화통역 keeps both people's lines ───────────────────
+
+    @Test
+    fun theDualEarModeKeepsAKoreanSentenceAndItsOtherLanguageTranslation() {
+        // One of the two people is the Korean speaker here, so neither side is "the app's echo".
+        assertFalse(
+            CaptionFilter.shouldDrop(
+                "오늘 날씨가 좋네요",
+                "The weather is nice today.",
+                AssistantMode.DUAL_EAR,
+            ),
+        )
+        assertFalse(
+            CaptionFilter.shouldDrop("今日はいい天気ですね", "오늘 날씨가 좋네요", AssistantMode.DUAL_EAR),
+        )
+    }
+
+    @Test
+    fun theDualEarModeStillHidesTheListeningFiller() {
+        assertTrue(CaptionFilter.hideTranslation("대기 중입니다", AssistantMode.DUAL_EAR))
+        assertFalse(CaptionFilter.hideTranslation("Hello", AssistantMode.DUAL_EAR))
+        // A Korean utterance is not hidden as the app's own playback in this mode.
+        assertFalse(CaptionFilter.hideOriginal("오늘 날씨가 좋네요", AssistantMode.DUAL_EAR))
+    }
+
+    @Test
+    fun theDualEarModeKeepsAKoreanSentenceWithNoTranslation() {
+        // 반대편 언어로 번역되기 전에는 자막이 비어 있을 뿐, 원문을 숨기지 않는다.
+        assertFalse(CaptionFilter.shouldDrop("오늘 날씨가 좋네요", "", AssistantMode.DUAL_EAR))
+    }
 }

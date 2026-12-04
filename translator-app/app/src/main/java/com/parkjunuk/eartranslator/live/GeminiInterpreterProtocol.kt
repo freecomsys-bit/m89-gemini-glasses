@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import okhttp3.HttpUrl
@@ -68,8 +69,13 @@ object GeminiInterpreterProtocol {
 
     /**
      * Builds the `setup` frame. The speech config sits in `generationConfig` (a top-level one is
-     * rejected with 1007), and the output language is always Korean: the earbuds must hear Korean
+     * rejected with 1007), and the output language is Korean: the earbuds must hear Korean
      * whatever the other person speaks.
+     *
+     * 1.0.4 adds one exception, [AssistantMode.DUAL_EAR]: there the output alternates between two
+     * languages, so no single `languageCode` is pinned and the model speaks each translation in the
+     * language it was written in. Pinning `ko-KR` there would read a Japanese translation with a
+     * Korean voice instead of giving the R ear Japanese.
      */
     fun buildSetup(
         model: String,
@@ -79,25 +85,27 @@ object GeminiInterpreterProtocol {
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
         searchTools: Boolean = true,
+        left: ConversationLanguage = ConversationLanguage.KOREAN,
+        right: ConversationLanguage = ConversationLanguage.ENGLISH,
     ): String {
+        val speechConfig = JSONObject()
+        if (mode != AssistantMode.DUAL_EAR) {
+            speechConfig.put("languageCode", OUTPUT_LANGUAGE)
+        }
+        speechConfig.put(
+            "voiceConfig",
+            JSONObject().put(
+                "prebuiltVoiceConfig",
+                JSONObject().put("voiceName", voice.ifBlank { "Kore" }),
+            ),
+        )
         val generationConfig = JSONObject()
             .put("responseModalities", JSONArray().put("AUDIO"))
-            .put(
-                "speechConfig",
-                JSONObject()
-                    .put("languageCode", OUTPUT_LANGUAGE)
-                    .put(
-                        "voiceConfig",
-                        JSONObject().put(
-                            "prebuiltVoiceConfig",
-                            JSONObject().put("voiceName", voice.ifBlank { "Kore" }),
-                        ),
-                    ),
-            )
+            .put("speechConfig", speechConfig)
         val systemInstruction = JSONObject().put(
             "parts",
             JSONArray().put(
-                JSONObject().put("text", InterpreterPrompt.systemInstruction(mode, listen)),
+                JSONObject().put("text", InterpreterPrompt.systemInstruction(mode, listen, left, right)),
             ),
         )
         val setup = JSONObject()

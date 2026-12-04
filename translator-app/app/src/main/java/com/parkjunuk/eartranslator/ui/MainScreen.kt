@@ -59,6 +59,7 @@ import com.parkjunuk.eartranslator.live.InterpreterController
 import com.parkjunuk.eartranslator.live.KeyCheck
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
@@ -79,6 +80,8 @@ fun MainScreen(
     onMode: (AssistantMode) -> Unit,
     onAsk: (String) -> Unit,
     onMyTarget: (PartnerLanguage) -> Unit,
+    onDualLeft: (ConversationLanguage) -> Unit,
+    onDualRight: (ConversationLanguage) -> Unit,
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
 ) {
@@ -98,8 +101,15 @@ fun MainScreen(
 
         OutputBadge(state.outputLabel, state.outputBluetooth, state.outputHeadset)
 
-        if (state.mode == AssistantMode.INTERPRET) {
-            LanguageChips(state.listen, onListen)
+        when (state.mode) {
+            AssistantMode.INTERPRET -> LanguageChips(state.listen, onListen)
+            AssistantMode.DUAL_EAR -> DualEarLanguageChips(
+                left = state.dualLeft,
+                right = state.dualRight,
+                onLeft = onDualLeft,
+                onRight = onDualRight,
+            )
+            AssistantMode.ASSISTANT -> Unit
         }
 
         BigButton(
@@ -123,6 +133,8 @@ fun MainScreen(
 
         if (state.mode == AssistantMode.ASSISTANT) {
             AskCard(state, onAsk)
+        } else if (state.mode == AssistantMode.DUAL_EAR) {
+            DualEarGuideCard(state)
         } else {
             PttCard(state, onPtt, onReplayPtt, onMyTarget)
         }
@@ -154,7 +166,7 @@ fun MainScreen(
     }
 }
 
-/** The two ways the one live session is used, side by side in the header. */
+/** The three ways the one live session is used, side by side in the header. */
 @Composable
 private fun ModeTabs(
     selected: AssistantMode,
@@ -170,7 +182,7 @@ private fun ModeTabs(
                     .weight(1f)
                     .height(40.dp),
                 shape = RoundedCornerShape(12.dp),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 6.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 2.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (active) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.surfaceVariant,
@@ -180,7 +192,11 @@ private fun ModeTabs(
             ) {
                 Text(
                     text = "${candidate.emoji} ${candidate.label}",
-                    fontSize = 14.sp,
+                    // Three tabs on one row: 13 sp is the size at which "👥 동시대화통역" still fits
+                    // a 360 dp phone without being cut.
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    softWrap = false,
                     fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                 )
             }
@@ -255,6 +271,86 @@ private fun LanguageChips(selected: ListenLanguage, onListen: (ListenLanguage) -
     }
 }
 
+/**
+ * 👥 동시대화통역: the language of each earbud's wearer, one row per ear.
+ *
+ * Both rows carry the same five languages in the same order, so the second person can be chosen
+ * as easily as the first, and the L/R label sits at the left edge of its own row.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DualEarLanguageChips(
+    left: ConversationLanguage,
+    right: ConversationLanguage,
+    onLeft: (ConversationLanguage) -> Unit,
+    onRight: (ConversationLanguage) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        EarLanguageRow("👂 L", left, onLeft)
+        EarLanguageRow("👂 R", right, onRight)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EarLanguageRow(
+    tag: String,
+    selected: ConversationLanguage,
+    onSelect: (ConversationLanguage) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = tag,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.width(34.dp),
+        )
+        FlowRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            ConversationLanguage.entries.forEach { language ->
+                FilterChip(
+                    selected = selected == language,
+                    onClick = { onSelect(language) },
+                    label = { Text(language.chip, fontSize = 11.sp) },
+                    colors = FilterChipDefaults.filterChipColors(),
+                )
+            }
+        }
+    }
+}
+
+/** The one sentence that explains why both people share a microphone, in the dual-ear mode. */
+@Composable
+private fun DualEarGuideCard(state: InterpreterController.UiState) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = "L ${state.dualLeft.label}  ↔  R ${state.dualRight.label}",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
+                    "AI가 언어를 구분해 왼쪽(L)과 오른쪽(R) 귀로 각각 번역해 들려줍니다. " +
+                    "번갈아 말씀하세요.",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
 @Composable
 private fun BigButton(mode: AssistantMode, running: Boolean, busy: Boolean, onToggle: () -> Unit) {
     Button(
@@ -272,9 +368,11 @@ private fun BigButton(mode: AssistantMode, running: Boolean, busy: Boolean, onTo
         Text(
             text = when {
                 running && mode == AssistantMode.ASSISTANT -> "⏹  AI 비서 중지"
+                running && mode == AssistantMode.DUAL_EAR -> "⏹  동시대화통역 중지"
                 running -> "⏹  실시간 동시통역 중지"
                 busy -> "연결 중…"
                 mode == AssistantMode.ASSISTANT -> "🤖  AI 비서 시작"
+                mode == AssistantMode.DUAL_EAR -> "👥  동시대화통역 시작"
                 else -> "🎧  실시간 동시통역 시작"
             },
             fontSize = 20.sp,
@@ -300,12 +398,16 @@ private fun CaptionList(state: InterpreterController.UiState, modifier: Modifier
         if (rows == 0) {
             Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    text = if (state.mode == AssistantMode.ASSISTANT) {
-                        "시작을 누르고 말을 걸면 AI가 한국어로 대답합니다.\n" +
-                            "아래 칸에 글자로 물어봐도 됩니다."
-                    } else {
-                        "시작을 누르면 상대 말을 계속 듣습니다.\n" +
-                            "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다."
+                    text = when (state.mode) {
+                        AssistantMode.ASSISTANT ->
+                            "시작을 누르고 말을 걸면 AI가 한국어로 대답합니다.\n" +
+                                "아래 칸에 글자로 물어봐도 됩니다."
+                        AssistantMode.DUAL_EAR ->
+                            "시작을 누르면 두 사람의 말을 번갈아 듣습니다.\n" +
+                                "번역은 각자 자기 귀(왼쪽 L / 오른쪽 R)로만 들립니다."
+                        AssistantMode.INTERPRET ->
+                            "시작을 누르면 상대 말을 계속 듣습니다.\n" +
+                                "번역은 이어폰으로, 원문과 한국어는 여기에 큼직하게 나옵니다."
                     },
                     fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

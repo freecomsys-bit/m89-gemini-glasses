@@ -126,6 +126,8 @@ private fun AppRoot() {
                     onMode = { runCatching { InterpreterController.setMode(it) } },
                     onAsk = { runCatching { InterpreterController.askText(it) } },
                     onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
+                    onDualLeft = { runCatching { InterpreterController.setDualLeft(it) } },
+                    onDualRight = { runCatching { InterpreterController.setDualRight(it) } },
                     onDismissError = { runCatching { InterpreterController.clearError() } },
                     onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
                 )

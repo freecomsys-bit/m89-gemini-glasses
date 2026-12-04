@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import org.json.JSONObject
@@ -225,5 +226,76 @@ class GeminiInterpreterProtocolTest {
     fun aTypedQuestionGoesAsRealtimeText() {
         val frame = JSONObject(GeminiInterpreterProtocol.buildText("오늘 날씨 어때?"))
         assertEquals("오늘 날씨 어때?", frame.getJSONObject("realtimeInput").getString("text"))
+    }
+
+    // ── 1.0.4: 👥 동시대화통역 ───────────────────────────────────────────────
+
+    private fun dualSetup(
+        left: ConversationLanguage = ConversationLanguage.KOREAN,
+        right: ConversationLanguage = ConversationLanguage.ENGLISH,
+    ): JSONObject = JSONObject(
+        GeminiInterpreterProtocol.buildSetup(
+            model = "gemini-4-live",
+            listen = ListenLanguage.AUTO,
+            voice = "Kore",
+            mode = AssistantMode.DUAL_EAR,
+            left = left,
+            right = right,
+        ),
+    ).getJSONObject("setup")
+
+    @Test
+    fun theDualEarSetupCarriesTheTwoWayInstruction() {
+        val text = systemText(dualSetup())
+        assertEquals(
+            InterpreterPrompt.dualEarInstruction(ConversationLanguage.KOREAN, ConversationLanguage.ENGLISH),
+            text,
+        )
+        assertTrue(text.contains("LEFT earbud (L) speaks Korean"))
+        assertTrue(text.contains("RIGHT earbud (R) speaks English"))
+    }
+
+    @Test
+    fun theDualEarSetupDoesNotPinKoreanAsTheOnlyOutputLanguage() {
+        // The two translations alternate between the two languages, so a single `ko-KR` would read
+        // the English half of the conversation with a Korean voice.
+        val speech = dualSetup().getJSONObject("generationConfig").getJSONObject("speechConfig")
+        assertEquals(false, speech.has("languageCode"))
+        // The voice itself is still the one chosen in the settings.
+        assertEquals(
+            "Kore",
+            speech.getJSONObject("voiceConfig")
+                .getJSONObject("prebuiltVoiceConfig")
+                .getString("voiceName"),
+        )
+    }
+
+    @Test
+    fun theDualEarSetupKeepsBothSubtitlesAndNoTools() {
+        val setup = dualSetup()
+        assertNotNull(setup.optJSONObject("inputAudioTranscription"))
+        assertNotNull(setup.optJSONObject("outputAudioTranscription"))
+        assertNull(setup.optJSONArray("tools"))
+    }
+
+    @Test
+    fun theOtherModesStillAskForKoreanAudioWhateverTheEarbudLanguagesAre() {
+        val setup = JSONObject(
+            GeminiInterpreterProtocol.buildSetup(
+                model = "gemini-4-live",
+                listen = ListenLanguage.AUTO,
+                voice = "Kore",
+                mode = AssistantMode.INTERPRET,
+                left = ConversationLanguage.JAPANESE,
+                right = ConversationLanguage.CHINESE,
+            ),
+        ).getJSONObject("setup")
+        assertEquals(
+            "ko-KR",
+            setup.getJSONObject("generationConfig")
+                .getJSONObject("speechConfig")
+                .getString("languageCode"),
+        )
+        assertTrue(systemText(setup).startsWith(InterpreterPrompt.STRICT))
     }
 }

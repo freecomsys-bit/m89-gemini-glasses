@@ -192,16 +192,27 @@ class OpenAiInterpreterSession(
                 }
                 is OpenAiInterpreterEvent.OriginalDelta -> {
                     originalSeen = true
+                    audio?.noteOriginalDelta(event.text)
                     listener.onOriginalDelta(event.text)
                 }
                 is OpenAiInterpreterEvent.OriginalDone -> {
-                    if (!originalSeen) listener.onOriginalDelta(event.text)
+                    if (!originalSeen) {
+                        audio?.noteOriginalDelta(event.text)
+                        listener.onOriginalDelta(event.text)
+                    }
                     originalSeen = true
                 }
-                is OpenAiInterpreterEvent.TranslationDelta -> listener.onTranslationDelta(event.text)
+                is OpenAiInterpreterEvent.TranslationDelta -> {
+                    audio?.noteTranslationDelta(event.text)
+                    listener.onTranslationDelta(event.text)
+                }
                 is OpenAiInterpreterEvent.Audio -> audio?.play(event.pcm)
                 is OpenAiInterpreterEvent.FunctionCall -> runToolCall(event)
-                OpenAiInterpreterEvent.ResponseDone -> listener.onTurnFinished()
+                OpenAiInterpreterEvent.ResponseDone -> {
+                    // 1.0.4: in the dual-ear mode this releases the line still waiting for its ear.
+                    audio?.finishUtterance()
+                    listener.onTurnFinished()
+                }
                 is OpenAiInterpreterEvent.ServerError -> handleServerError(event)
             }
         }
@@ -268,6 +279,8 @@ class OpenAiInterpreterSession(
                 shape = shape,
                 mode = prefs.mode,
                 searchTools = !toolsRetried,
+                left = prefs.dualLeft,
+                right = prefs.dualRight,
             ),
         )
     }
@@ -285,6 +298,7 @@ class OpenAiInterpreterSession(
                 context = appContext,
                 onChunk = { chunk -> sendMic(chunk) },
                 onError = { detail -> listener.onError(detail) },
+                dualEar = dualEarRouter(),
             ).also {
                 it.muted = muted
                 it.startCapture()
@@ -295,6 +309,14 @@ class OpenAiInterpreterSession(
         }
         setState(InterpreterSession.State.LISTENING, "듣고 있어요")
     }
+
+    /** 👥 동시대화통역 gets a stereo router; the other two modes play into both ears as before. */
+    private fun dualEarRouter(): DualEarRouter? =
+        if (prefs.mode == AssistantMode.DUAL_EAR) {
+            DualEarRouter(prefs.dualLeft, prefs.dualRight)
+        } else {
+            null
+        }
 
     /** 16 kHz mic chunk → 24 kHz PCM16 → `input_audio_buffer.append`. */
     private fun sendMic(chunk: ByteArray) {

@@ -41,11 +41,20 @@ import java.util.concurrent.atomic.AtomicInteger
  * after it, the microphone is still hearing the app's own Korean and must not forward it. Silence of
  * the same length is sent instead of nothing, so the server keeps seeing a live stream at real-time
  * pace and its voice-activity detector never mistakes the gap for the end of the conversation.
+ *
+ * 1.0.4 adds the 👥 동시대화통역 output: with a [dualEar] router the track is opened as 24 kHz
+ * **stereo**, and every translated line is written with the sample on one side and silence on the
+ * other ([StereoPcm]), so the person wearing L hears one language and the person wearing R hears
+ * the other. The line waits in [DualEarPlayback] for at most 350 ms while its transcript decides
+ * the ear, which keeps the first syllable from leaking into the wrong ear. Without a router
+ * (🎧 실시간 통역 and 🤖 AI 비서) playback is the 1.0.3 mono track, unchanged.
  */
 class InterpreterAudioIo(
     private val context: Context,
     private val onChunk: (ByteArray) -> Unit,
     private val onError: (String) -> Unit,
+    /** DUAL_EAR only: which ear each translated line goes to; null plays into both ears. */
+    private val dualEar: DualEarRouter? = null,
 ) {
     companion object {
         private const val TAG = "InterpreterAudioIo"
@@ -57,9 +66,26 @@ class InterpreterAudioIo(
 
         /** How often the echo tail and the pinned device are re-read while running. */
         private const val ROUTING_REFRESH_MS = 1_000L
+
+        /** How much of the input transcript is remembered to read whose turn it is. */
+        private const val ROUTING_TEXT_LIMIT = 400
     }
 
     val sampleRate: Int get() = INPUT_RATE
+
+    /**
+     * The dual-ear output gate, or null for the ordinary mono track. It holds the opening of a line
+     * until the transcript says which ear it belongs to.
+     */
+    private val dualPlayback: DualEarPlayback? = dualEar?.let { router ->
+        DualEarPlayback(fallback = { router.fallbackChannel() })
+    }
+
+    /** What the person who is speaking right now said, for [DualEarRouter.noteSpeaker]. */
+    private val spokenOriginal = StringBuilder()
+
+    /** The translation of the line being played, for [DualEarRouter.translationChannel]. */
+    private val spokenTranslation = StringBuilder()
 
     @Volatile
     var muted: Boolean = false
@@ -204,17 +230,82 @@ class InterpreterAudioIo(
         abandonAudioFocus()
     }
 
-    /** Plays one 24 kHz PCM16 chunk of Korean speech. */
+    /** Plays one 24 kHz PCM16 chunk of speech, into the ear the dual-ear router asks for. */
     fun play(pcm: ByteArray) {
         if (pcm.isEmpty()) return
         refreshRouting(SystemClock.elapsedRealtime())
-        val output = ensureTrack() ?: return
+        if (ensureTrack() == null) return
+        val gate = dualPlayback
+        if (gate == null) {
+            writeFrame(pcm, null)
+            return
+        }
+        gate.onAudio(pcm, SystemClock.elapsedRealtime()).forEach { frame ->
+            writeFrame(frame.pcm, frame.channel)
+        }
+    }
+
+    /**
+     * A fragment of what the person in front said, in their own language. In 👥 동시대화통역 this is
+     * what tells the router whose turn it is, which is the fallback when the translation's own
+     * language is ambiguous.
+     */
+    fun noteOriginalDelta(text: String) {
+        val router = dualEar ?: return
+        spokenOriginal.append(text)
+        if (spokenOriginal.length > ROUTING_TEXT_LIMIT) {
+            spokenOriginal.delete(0, spokenOriginal.length - ROUTING_TEXT_LIMIT)
+        }
+        router.noteSpeaker(spokenOriginal.toString())
+    }
+
+    /**
+     * A fragment of the translation. The moment its language is clear, the audio held by
+     * [DualEarPlayback] goes into that ear in one write.
+     */
+    fun noteTranslationDelta(text: String) {
+        val router = dualEar ?: return
+        val gate = dualPlayback ?: return
+        spokenTranslation.append(text)
+        if (spokenTranslation.length > ROUTING_TEXT_LIMIT) {
+            spokenTranslation.delete(0, spokenTranslation.length - ROUTING_TEXT_LIMIT)
+        }
+        val channel = router.translationChannel(spokenTranslation.toString())
+        gate.onTranscript(channel, SystemClock.elapsedRealtime()).forEach { frame ->
+            writeFrame(frame.pcm, frame.channel)
+        }
+    }
+
+    /**
+     * One utterance is over. Anything the gate still holds is played now (rather than dropped), and
+     * the next line starts with a clean ear decision.
+     */
+    fun finishUtterance() {
+        val gate = dualPlayback ?: return
+        gate.flush(SystemClock.elapsedRealtime()).forEach { frame -> writeFrame(frame.pcm, frame.channel) }
+        gate.reset()
+        clearRoutingText()
+    }
+
+    private fun clearRoutingText() {
+        spokenOriginal.setLength(0)
+        spokenTranslation.setLength(0)
+    }
+
+    /**
+     * Writes one chunk on the playback thread. [channel] null is the 1.0.3 mono track; a channel
+     * means the chunk is first laid out as interleaved stereo.
+     */
+    private fun writeFrame(pcm: ByteArray, channel: EarChannel?) {
+        val output = track ?: return
+        val bytes = if (channel == null) pcm else StereoPcm.interleave(pcm, channel)
+        if (bytes.isEmpty()) return
         pendingPlayback.incrementAndGet()
         val queued = runCatching {
             playback.execute {
                 try {
                     if (output.playState != AudioTrack.PLAYSTATE_PLAYING) output.play()
-                    output.write(pcm, 0, pcm.size)
+                    output.write(bytes, 0, bytes.size)
                 } catch (error: Throwable) {
                     Log.w(TAG, "AudioTrack write failed: ${error.message}")
                 } finally {
@@ -232,6 +323,8 @@ class InterpreterAudioIo(
 
     /** Drops the queued translation after the speaker interrupted the model. */
     fun interrupt() {
+        dualPlayback?.reset()
+        clearRoutingText()
         val output = track ?: return
         runCatching {
             output.pause()
@@ -252,6 +345,8 @@ class InterpreterAudioIo(
         pendingPlayback.set(0)
         lastPlaybackEndAtMillis = 0L
         gateLogged = false
+        dualPlayback?.reset()
+        clearRoutingText()
         playback.shutdownNow()
     }
 
@@ -290,9 +385,16 @@ class InterpreterAudioIo(
 
     private fun ensureTrack(): AudioTrack? {
         track?.let { return it }
+        // The dual-ear mode needs the two channels a stereo track gives; everything else keeps the
+        // mono track 1.0.0 shipped.
+        val channelMask = if (dualPlayback != null) {
+            AudioFormat.CHANNEL_OUT_STEREO
+        } else {
+            AudioFormat.CHANNEL_OUT_MONO
+        }
         val minBuffer = AudioTrack.getMinBufferSize(
             OUTPUT_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
+            channelMask,
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(4_800)
         val created = runCatching {
@@ -307,7 +409,7 @@ class InterpreterAudioIo(
                     AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(OUTPUT_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setChannelMask(channelMask)
                         .build(),
                 )
                 .setTransferMode(AudioTrack.MODE_STREAM)

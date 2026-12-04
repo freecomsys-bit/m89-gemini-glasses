@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
@@ -25,6 +26,10 @@ import com.parkjunuk.eartranslator.prefs.PartnerLanguage
  * 1.0.2 adds the AI 비서 mode: the same session, key, engine and voice, with the assistant
  * instruction instead of the interpreter one and the Korean-echo caption filter switched off.
  * Switching mode restarts the live session, because the instruction is part of it.
+ *
+ * 1.0.4 adds 👥 동시대화통역: two people, one earbud each, so the state carries the language of
+ * each ear ([UiState.dualLeft], [UiState.dualRight]) and a change of either restarts the session
+ * for the same reason — the two languages are half of the session's instruction.
  *
  * One live session exists at a time ([GeminiInterpreterSession] or [OpenAiInterpreterSession],
  * chosen by the settings). Changing the language pair restarts it, because the language is part of
@@ -44,6 +49,10 @@ object InterpreterController : InterpreterSession.Listener {
         val mode: AssistantMode = AssistantMode.INTERPRET,
         val listen: ListenLanguage = ListenLanguage.AUTO,
         val myTarget: PartnerLanguage = PartnerLanguage.JAPANESE,
+        /** 👥 동시대화통역: the language of the person wearing the LEFT earbud. */
+        val dualLeft: ConversationLanguage = ConversationLanguage.KOREAN,
+        /** 👥 동시대화통역: the language of the person wearing the RIGHT earbud. */
+        val dualRight: ConversationLanguage = ConversationLanguage.ENGLISH,
         val original: String = "",
         val translation: String = "",
         val history: List<Caption> = emptyList(),
@@ -97,6 +106,8 @@ object InterpreterController : InterpreterSession.Listener {
                     mode = prefs.mode,
                     listen = prefs.listen,
                     myTarget = prefs.myTarget,
+                    dualLeft = prefs.dualLeft,
+                    dualRight = prefs.dualRight,
                 )
             }
             refreshOutput()
@@ -159,6 +170,8 @@ object InterpreterController : InterpreterSession.Listener {
                 mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
+                dualLeft = prefs.dualLeft,
+                dualRight = prefs.dualRight,
                 error = null,
                 original = "",
                 translation = "",
@@ -203,6 +216,26 @@ object InterpreterController : InterpreterSession.Listener {
         EarPrefs.get(app).listen = language
         _state.update { it.copy(listen = language) }
         if (_state.value.running) restartSession()
+    }
+
+    /**
+     * The 👥 동시대화통역 languages. They live in the session instruction, so a running session is
+     * replaced; with nothing running only the screen changes.
+     */
+    fun setDualLeft(language: ConversationLanguage) {
+        val app = appContext ?: return
+        if (_state.value.dualLeft == language) return
+        EarPrefs.get(app).dualLeft = language
+        _state.update { it.copy(dualLeft = language) }
+        if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) restartSession()
+    }
+
+    fun setDualRight(language: ConversationLanguage) {
+        val app = appContext ?: return
+        if (_state.value.dualRight == language) return
+        EarPrefs.get(app).dualRight = language
+        _state.update { it.copy(dualRight = language) }
+        if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) restartSession()
     }
 
     /**
@@ -282,6 +315,8 @@ object InterpreterController : InterpreterSession.Listener {
                 mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
+                dualLeft = prefs.dualLeft,
+                dualRight = prefs.dualRight,
             )
         }
         if (_state.value.running && sessionChanged) restartSession()

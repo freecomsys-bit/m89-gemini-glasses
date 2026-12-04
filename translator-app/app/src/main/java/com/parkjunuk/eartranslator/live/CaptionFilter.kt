@@ -13,6 +13,11 @@ import com.parkjunuk.eartranslator.prefs.AssistantMode
  * All of that is about the interpreter. In the AI 비서 mode Korean is the conversation itself — my
  * question and the answer — so the Korean-echo rules are switched off there, while the echo gate
  * in [InterpreterAudioIo] keeps working exactly as before.
+ *
+ * 1.0.4's 👥 동시대화통역 is the same case for the same reason: one of the two people may be
+ * speaking Korean, so a Korean "original" is a real line of the conversation and cannot be thrown
+ * away as echo. The echo gate still does the work that matters there — the microphone is closed
+ * while a translation plays.
  */
 object CaptionFilter {
     /** Filler the model must never speak; the list also guards the screen if it does. */
@@ -79,7 +84,8 @@ object CaptionFilter {
         val korean = translation.trim()
         if (heard.isEmpty() && korean.isEmpty()) return true
         // AI 비서: my Korean question and its Korean answer are the point, not an echo.
-        if (mode == AssistantMode.ASSISTANT) return false
+        // 👥 동시대화통역: either of the two people may be speaking Korean, so the same holds.
+        if (mode != AssistantMode.INTERPRET) return false
         if (korean.isEmpty()) {
             // No translation at all: a Korean "original" is the app hearing itself, and a filler
             // original is the model clearing its throat.
@@ -99,7 +105,12 @@ object CaptionFilter {
     fun hideOriginal(fragment: String, mode: AssistantMode): Boolean =
         mode == AssistantMode.INTERPRET && (isMostlyKorean(fragment) || isFiller(fragment))
 
-    /** Same for the Korean side: only the interpreter's "I am listening" filler is hidden. */
+    /**
+     * Same for the Korean side: only the interpreter's "I am listening" filler is hidden.
+     *
+     * 1.0.4's 👥 동시대화통역 hides the filler as well — it is noise in either person's ear — while
+     * the Korean-echo rule above stays off, because a Korean line is a real utterance there.
+     */
     fun hideTranslation(fragment: String, mode: AssistantMode): Boolean =
-        mode == AssistantMode.INTERPRET && isFiller(fragment)
+        mode != AssistantMode.ASSISTANT && isFiller(fragment)
 }

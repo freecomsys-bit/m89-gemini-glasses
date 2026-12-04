@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -101,6 +102,10 @@ object OpenAiInterpreterProtocol {
     /**
      * The GA `session.update`: Korean output audio, the input transcription that feeds the original
      * subtitle, and server VAD that answers as soon as the speaker stops.
+     *
+     * 1.0.4: in [AssistantMode.DUAL_EAR] the input transcription is left to the model (`listen`
+     * is one fixed partner language there, but two people speak), and the instruction is the
+     * dual-ear one built from [left] and [right].
      */
     fun buildSessionUpdate(
         listen: ListenLanguage,
@@ -109,12 +114,15 @@ object OpenAiInterpreterProtocol {
         shape: SessionShape = SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
         searchTools: Boolean = true,
+        left: ConversationLanguage = ConversationLanguage.KOREAN,
+        right: ConversationLanguage = ConversationLanguage.ENGLISH,
     ): String {
         val transcription = JSONObject()
             .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
         // Telling the transcriber the language stops an English word inside Japanese from being
-        // heard as English. AUTO leaves it to the model.
-        listen.partner?.let { transcription.put("language", it.apiCode) }
+        // heard as English. AUTO leaves it to the model, and so does the dual-ear mode, where the
+        // speaker changes from sentence to sentence.
+        if (mode != AssistantMode.DUAL_EAR) listen.partner?.let { transcription.put("language", it.apiCode) }
         val audioInput = JSONObject().put("format", pcmFormat(INPUT_SAMPLE_RATE_HZ))
         if (shape == SessionShape.FULL) {
             audioInput.put("transcription", transcription)
@@ -145,7 +153,7 @@ object OpenAiInterpreterProtocol {
             )
         val session = JSONObject()
             .put("type", "realtime")
-            .put("instructions", InterpreterPrompt.systemInstruction(mode, listen).take(8_000))
+            .put("instructions", InterpreterPrompt.systemInstruction(mode, listen, left, right).take(8_000))
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
         // The assistant may search the live web; the interpreter gets no tool, because a tool

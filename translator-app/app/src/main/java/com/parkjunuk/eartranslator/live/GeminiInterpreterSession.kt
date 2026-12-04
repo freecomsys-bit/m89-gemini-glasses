@@ -75,6 +75,8 @@ class GeminiInterpreterSession(
     private val voice: String get() = prefs.geminiVoice
     private val listen get() = prefs.listen
     private val mode get() = prefs.mode
+    private val left get() = prefs.dualLeft
+    private val right get() = prefs.dualRight
 
     override fun start() {
         if (active) return
@@ -194,11 +196,21 @@ class GeminiInterpreterSession(
                     Log.i(TAG, "goAway timeLeft=${event.timeLeft}")
                     if (active) reconnectOrFail("세션이 곧 갱신됩니다", pauseMs = GO_AWAY_PAUSE_MS)
                 }
-                is InterpreterEvent.OriginalDelta -> listener.onOriginalDelta(event.text)
-                is InterpreterEvent.TranslationDelta -> listener.onTranslationDelta(event.text)
+                is InterpreterEvent.OriginalDelta -> {
+                    audio?.noteOriginalDelta(event.text)
+                    listener.onOriginalDelta(event.text)
+                }
+                is InterpreterEvent.TranslationDelta -> {
+                    audio?.noteTranslationDelta(event.text)
+                    listener.onTranslationDelta(event.text)
+                }
                 InterpreterEvent.Interrupted -> audio?.interrupt()
                 is InterpreterEvent.Audio -> audio?.play(event.pcm)
-                InterpreterEvent.TurnComplete -> listener.onTurnFinished()
+                InterpreterEvent.TurnComplete -> {
+                    // 1.0.4: in the dual-ear mode this releases the line still waiting for its ear.
+                    audio?.finishUtterance()
+                    listener.onTurnFinished()
+                }
             }
         }
     }
@@ -233,6 +245,7 @@ class GeminiInterpreterSession(
                 context = appContext,
                 onChunk = { chunk -> sendMic(chunk) },
                 onError = { detail -> listener.onError(detail) },
+                dualEar = dualEarRouter(),
             ).also {
                 it.muted = muted
                 it.startCapture()
@@ -243,6 +256,10 @@ class GeminiInterpreterSession(
         }
         setState(InterpreterSession.State.LISTENING, "듣고 있어요")
     }
+
+    /** 👥 동시대화통역 gets a stereo router; the other two modes play into both ears as before. */
+    private fun dualEarRouter(): DualEarRouter? =
+        if (mode == AssistantMode.DUAL_EAR) DualEarRouter(left, right) else null
 
     private fun sendMic(chunk: ByteArray) {
         if (!ready || muted) return
@@ -259,6 +276,8 @@ class GeminiInterpreterSession(
                 resumeHandle = resumeHandle,
                 mode = mode,
                 searchTools = !toolsDropped,
+                left = left,
+                right = right,
             ),
         )
     }

@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import org.junit.Assert.assertEquals
@@ -208,5 +209,141 @@ class InterpreterPromptTest {
                 InterpreterPrompt.systemInstruction(AssistantMode.INTERPRET, language),
             )
         }
+    }
+
+    // ── 1.0.4: the 👥 동시대화통역 instruction ──────────────────────────────
+
+    @Test
+    fun theDualEarInstructionNamesEachEarAndItsLanguage() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.JAPANESE,
+        )
+        assertTrue(text.contains("LEFT earbud (L) speaks Korean"))
+        assertTrue(text.contains("RIGHT earbud (R) speaks Japanese"))
+    }
+
+    @Test
+    fun eachDirectionIsTranslatedIntoTheOtherLanguageOnly() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.JAPANESE,
+        )
+        // Korean in → Japanese out, played into the RIGHT ear.
+        assertTrue(
+            text.contains(
+                "While Korean is spoken, translate it immediately and ONLY into Japanese: " +
+                    "that translation is played into the RIGHT ear.",
+            ),
+        )
+        // Japanese in → Korean out, played into the LEFT ear.
+        assertTrue(
+            text.contains(
+                "While Japanese is spoken, translate it immediately and ONLY into Korean: " +
+                    "that translation is played into the LEFT ear.",
+            ),
+        )
+        assertTrue(text.contains("Never translate into any other language"))
+    }
+
+    @Test
+    fun theDualEarModeNeverAnswersAndNeverFillsTheSilence() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+        )
+        assertTrue(text.contains("NEVER answer questions"))
+        assertTrue(text.contains("NEVER converse"))
+        assertTrue(text.contains("output ONLY the translation"))
+        assertTrue(text.contains("대기 중입니다"))
+        assertTrue(text.contains("기다리는 중"))
+        assertTrue(text.endsWith("silence is the only correct output."))
+    }
+
+    @Test
+    fun theDualEarModeDoesNotAskForADirectionTagThatCouldBeReadOutLoud() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+        )
+        // The tag exists only as a thing the model is told NOT to say: the app reads the script.
+        assertTrue(text.contains("never speak or write a tag such as [TO_L] or [TO_R]"))
+        assertTrue(text.contains("the app decides the ear from the language of your text"))
+    }
+
+    @Test
+    fun theDualEarModeKeepsTheModelFromTranslatingItsOwnVoice() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+        )
+        assertTrue(text.contains("Never translate your own voice coming back from the earbuds"))
+    }
+
+    @Test
+    fun theDualEarInstructionIsNotTheKoreanEchoRule() {
+        // Korean is a language one of the two people may speak here, so the interpreter's
+        // "Korean is always my own echo, stay silent" sentence must not be in this instruction.
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+        )
+        assertEquals(false, text.startsWith(InterpreterPrompt.STRICT))
+        assertEquals(false, text.contains("If what you hear is Korean"))
+    }
+
+    @Test
+    fun theDualEarInstructionFollowsTheTwoChosenLanguages() {
+        val koreanEnglish = InterpreterPrompt.systemInstruction(
+            AssistantMode.DUAL_EAR,
+            ListenLanguage.AUTO,
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+        )
+        val filipinoChinese = InterpreterPrompt.systemInstruction(
+            AssistantMode.DUAL_EAR,
+            ListenLanguage.AUTO,
+            ConversationLanguage.FILIPINO,
+            ConversationLanguage.CHINESE,
+        )
+        assertEquals(
+            InterpreterPrompt.dualEarInstruction(ConversationLanguage.KOREAN, ConversationLanguage.ENGLISH),
+            koreanEnglish,
+        )
+        assertTrue(filipinoChinese.contains("LEFT earbud (L) speaks Filipino (Tagalog)"))
+        assertTrue(filipinoChinese.contains("RIGHT earbud (R) speaks Mandarin Chinese"))
+        assertTrue(filipinoChinese.contains("ONLY into Filipino"))
+    }
+
+    @Test
+    fun theTwoOtherModesIgnoreTheEarbudLanguages() {
+        assertEquals(
+            InterpreterPrompt.systemInstruction(ListenLanguage.AUTO),
+            InterpreterPrompt.systemInstruction(
+                AssistantMode.INTERPRET,
+                ListenLanguage.AUTO,
+                ConversationLanguage.JAPANESE,
+                ConversationLanguage.CHINESE,
+            ),
+        )
+        assertEquals(
+            InterpreterPrompt.ASSISTANT,
+            InterpreterPrompt.systemInstruction(
+                AssistantMode.ASSISTANT,
+                ListenLanguage.AUTO,
+                ConversationLanguage.JAPANESE,
+                ConversationLanguage.CHINESE,
+            ),
+        )
+    }
+
+    @Test
+    fun theSameLanguageOnBothSidesStillGetsAnInstructionThatMakesSense() {
+        val text = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.ENGLISH,
+            ConversationLanguage.ENGLISH,
+        )
+        assertTrue(text.contains("Both people in this conversation speak English"))
+        assertTrue(text.contains("NEVER answer questions"))
     }
 }

@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 
 /**
@@ -87,7 +88,62 @@ object InterpreterPrompt {
     fun shortInstruction(listen: ListenLanguage): String =
         "$STRICT ${languageRule(listen)} $SILENCE_RULE"
 
-    /** The instruction for the mode the main screen is in; the interpreter rule is unchanged. */
-    fun systemInstruction(mode: AssistantMode, listen: ListenLanguage): String =
-        if (mode == AssistantMode.ASSISTANT) ASSISTANT else systemInstruction(listen)
+    /**
+     * The 👥 동시대화통역 instruction: two people, one earbud each, taking turns.
+     *
+     * It is built from [left] and [right] because both the direction and the output language change
+     * with them, and it is deliberately *not* the [STRICT] sentence: there, Korean is the app's own
+     * echo and must stay silent, while here either person may be the Korean speaker.
+     *
+     * The instruction asks for no `[TO_L]` / `[TO_R]` tag. A live speech model can read a tag out
+     * loud, and the app does not need one: it reads the script of the translation itself
+     * ([DualEarRouter]) to decide the ear, which works on the first fragment and cannot be spoken.
+     */
+    fun dualEarInstruction(left: ConversationLanguage, right: ConversationLanguage): String {
+        if (left == right) {
+            return "You are a strict two-way interpreter. Both people in this conversation speak " +
+                "${left.spoken}, and each is wearing one earbud of the same pair. Repeat each " +
+                "complete utterance once, word for word in ${left.spoken}, and nothing else. " +
+                "NEVER answer questions, NEVER converse, NEVER comment and NEVER add anything of " +
+                "your own. Never translate your own voice coming back from the earbuds. $NO_FILLER"
+        }
+        return "You are a strict two-way simultaneous interpreter for two people who take turns " +
+            "talking, each wearing one earbud of the same pair. The person on the LEFT earbud (L) " +
+            "speaks ${left.spoken}. The person on the RIGHT earbud (R) speaks ${right.spoken}. " +
+            "While ${left.spoken} is spoken, translate it immediately and ONLY into " +
+            "${right.spoken}: that translation is played into the RIGHT ear. While ${right.spoken} " +
+            "is spoken, translate it immediately and ONLY into ${left.spoken}: that translation is " +
+            "played into the LEFT ear. Never translate into any other language and never into the " +
+            "language that was just spoken. " +
+            "NEVER answer questions, NEVER converse, NEVER comment, NEVER greet, NEVER explain and " +
+            "NEVER add anything of your own: output ONLY the translation of the last complete " +
+            "utterance, in the language of the person who did not say it. " +
+            "Never say which language you heard, never announce or name the direction, and never " +
+            "speak or write a tag such as [TO_L] or [TO_R] out loud: the app decides the ear from " +
+            "the language of your text, so write nothing but the translated sentence. " +
+            "Never translate your own voice coming back from the earbuds: if the only thing you can " +
+            "hear is the translation you just spoke, stay completely silent. $NO_FILLER"
+    }
+
+    /** The last line of every interpreter instruction: silence instead of "I am listening". */
+    private const val NO_FILLER =
+        "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
+            "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
+
+    /**
+     * The instruction for the mode the main screen is in.
+     *
+     * [left] and [right] only matter for [AssistantMode.DUAL_EAR]; the other two modes keep the
+     * instruction they had, whatever the two earbud languages are set to.
+     */
+    fun systemInstruction(
+        mode: AssistantMode,
+        listen: ListenLanguage,
+        left: ConversationLanguage = ConversationLanguage.KOREAN,
+        right: ConversationLanguage = ConversationLanguage.ENGLISH,
+    ): String = when (mode) {
+        AssistantMode.ASSISTANT -> ASSISTANT
+        AssistantMode.DUAL_EAR -> dualEarInstruction(left, right)
+        AssistantMode.INTERPRET -> systemInstruction(listen)
+    }
 }

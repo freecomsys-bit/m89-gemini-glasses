@@ -182,6 +182,22 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { AssistantMode.valueOf(str("mode") ?: "") }
             .getOrDefault(AssistantMode.INTERPRET)
         set(value) = write { putString("mode", value.name) }
+
+    /**
+     * The language of the person wearing the LEFT earbud in 👥 동시대화통역. Both of my own Korean
+     * languages are one setting each: L speaks this one, R speaks [dualRight], and the app plays
+     * each translation into the ear of the person who does not understand it.
+     */
+    var dualLeft: ConversationLanguage
+        get() = runCatching { ConversationLanguage.valueOf(str("dual_left") ?: "") }
+            .getOrDefault(ConversationLanguage.KOREAN)
+        set(value) = write { putString("dual_left", value.name) }
+
+    /** The language of the person wearing the RIGHT earbud in 👥 동시대화통역. */
+    var dualRight: ConversationLanguage
+        get() = runCatching { ConversationLanguage.valueOf(str("dual_right") ?: "") }
+            .getOrDefault(ConversationLanguage.ENGLISH)
+        set(value) = write { putString("dual_right", value.name) }
 }
 
 /**
@@ -192,6 +208,12 @@ class EarPrefs private constructor(context: Context) {
  */
 enum class AssistantMode(val label: String, val emoji: String, val title: String) {
     INTERPRET("실시간 통역", "🎧", "실시간 통역"),
+
+    /**
+     * 1.0.4: two people, one earbud each. The same microphone hears both, the model tells the two
+     * languages apart, and each translation is played into the ear of the person who needs it.
+     */
+    DUAL_EAR("동시대화통역", "👥", "동시대화통역"),
     ASSISTANT("AI 비서", "🤖", "AI 비서"),
 }
 
@@ -200,6 +222,42 @@ enum class AiEngine(val label: String) {
     GEMINI("Gemini"),
     OPENAI("OpenAI (ChatGPT)"),
 }
+
+/**
+ * One of the five languages a 👥 동시대화통역 side can be set to.
+ *
+ * It is separate from [PartnerLanguage] because Korean is a full member here — in the dual-ear
+ * mode either person may be the Korean speaker, so "Korean" cannot be the fixed output language
+ * the way it is in the interpreter.
+ *
+ * [script] is what lets the app decide the ear from the translation itself: the model is never
+ * asked to write a `[TO_L]` / `[TO_R]` tag, because a tag can be read out loud, while the script of
+ * the text cannot lie and is free to read.
+ */
+enum class ConversationLanguage(
+    val label: String,
+    val flag: String,
+    val spoken: String,
+    val script: LanguageScript,
+    val ttsTags: List<String>,
+) {
+    KOREAN("한국어", "🇰🇷", "Korean", LanguageScript.HANGUL, listOf("ko-KR")),
+    ENGLISH("영어", "🇺🇸", "English", LanguageScript.LATIN, listOf("en-US")),
+    JAPANESE("일본어", "🇯🇵", "Japanese", LanguageScript.KANA, listOf("ja-JP")),
+    CHINESE("중국어", "🇨🇳", "Mandarin Chinese", LanguageScript.HAN, listOf("zh-CN")),
+    FILIPINO("필리핀어", "🇵🇭", "Filipino (Tagalog)", LanguageScript.LATIN, listOf("fil-PH", "tl-PH", "en-US")),
+    ;
+
+    /** The five chips, in the order the 👥 screen shows them. */
+    val chip: String get() = "$flag $label"
+}
+
+/**
+ * The writing system a language is read in. Two languages can share one ([ConversationLanguage.
+ * ENGLISH] and [ConversationLanguage.FILIPINO]), which is exactly when the ear cannot be decided
+ * from the text alone.
+ */
+enum class LanguageScript { HANGUL, KANA, HAN, LATIN }
 
 /**
  * The languages the app translates into Korean, plus the automatic choice.

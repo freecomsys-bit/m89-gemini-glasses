@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import java.util.Base64
 import org.json.JSONObject
@@ -203,6 +204,36 @@ class OpenAiInterpreterProtocolTest {
         assertNull(
             session(mode = AssistantMode.ASSISTANT, searchTools = false).optJSONArray("tools"),
         )
+    }
+
+    @Test
+    fun theSessionHelperTakesTheDualEarLanguagesToo() {
+        val dual = JSONObject(
+            OpenAiInterpreterProtocol.buildSessionUpdate(
+                listen = ListenLanguage.JAPANESE,
+                voice = "marin",
+                transcribeModel = "gpt-4o-mini-transcribe",
+                mode = AssistantMode.DUAL_EAR,
+                left = ConversationLanguage.KOREAN,
+                right = ConversationLanguage.JAPANESE,
+            ),
+        ).getJSONObject("session")
+        assertEquals(
+            InterpreterPrompt.dualEarInstruction(ConversationLanguage.KOREAN, ConversationLanguage.JAPANESE),
+            dual.getString("instructions"),
+        )
+        // Two people speak here, so the transcriber is not told one fixed language.
+        val transcription = dual.getJSONObject("audio")
+            .getJSONObject("input")
+            .getJSONObject("transcription")
+        assertFalse(transcription.has("language"))
+        // The turn detection the dual-ear mode lives on stays in place.
+        assertEquals(
+            "server_vad",
+            dual.getJSONObject("audio").getJSONObject("input")
+                .getJSONObject("turn_detection").getString("type"),
+        )
+        assertNull(dual.optJSONArray("tools"))
     }
 
     @Test
