@@ -3,6 +3,7 @@ package com.parkjunuk.m89assistant.live
 import android.content.Context
 import android.util.Log
 import com.parkjunuk.m89assistant.prefs.AppPrefs
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONObject
 
 /**
  * Realtime voice session against OpenAI (ChatGPT) instead of Gemini.
@@ -59,6 +61,10 @@ class OpenAiRealtimeSession(
     private var shape = OpenAiRealtimeProtocol.SessionShape.FULL
     private var modelIndex = 0
     private var imageSupported = true
+    /** False only when the server refused the tool declaration (the session then talks, without 📷). */
+    private var toolsEnabled = true
+    /** Tool calls already being handled, so a repeated call is not photographed twice. */
+    private val handledToolCalls: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
     private val appContext: Context = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -99,11 +105,18 @@ class OpenAiRealtimeSession(
             append("You are the voice assistant inside the user's M89-S smart glasses. ")
             append("Answer in Korean by default, unless the user speaks another language or asks to switch. ")
             append("Keep spoken answers short (usually one to three sentences) and put the most useful point first. ")
-            append("When a photo arrives, look at it first and describe what is most relevant to the question. ")
-            append("A photo from the glasses can arrive a few seconds after the user starts speaking, and it is usually on its way. ")
-            append("Never say that no photo was sent, and never answer as if the picture were missing; if there is no photo yet, ask them to press 📸. ")
-            append("Do not guess when unsure; say it is unclear.")
+            append("When the user asks about what they are looking at — what something is, what is in front of them, ")
+            append("reading a menu, sign, label or price, translating visible text, or checking a person or object — ")
+            append("call the take_photo function ONCE before you answer. The picture arrives in the messages after the call; ")
+            append("answer only from what it actually shows, most important first. ")
+            append("Never call take_photo for weather, news, general knowledge, small talk or language practice: ")
+            append("answer those immediately, with no photo. ")
+            append("If the tool result says the photo failed, say so in one short sentence and suggest the 📸 button; ")
+            append("never pretend you saw a picture. Do not guess when unsure; say it is unclear.")
         }
+
+    /** The server answers the moment the user stops, unless the old photo-on-speech option is on. */
+    private val serverAnswers: Boolean get() = !prefs.autoPhotoOnSpeech
 
     override fun start() {
         if (active) return
@@ -113,6 +126,8 @@ class OpenAiRealtimeSession(
         shapeRetried = false
         shape = OpenAiRealtimeProtocol.SessionShape.FULL
         modelIndex = 0
+        toolsEnabled = true
+        handledToolCalls.clear()
         openSocket()
     }
 
@@ -128,6 +143,7 @@ class OpenAiRealtimeSession(
         photoInFlight = null
         heldPhoto = null
         responseActive = false
+        handledToolCalls.clear()
         turnGate.reset()
         inputTranscript.setLength(0)
         outputTranscript.setLength(0)
@@ -222,15 +238,8 @@ class OpenAiRealtimeSession(
                 runCatching { webSocket.close(1000, "idle") }
                 return
             }
-            Log.i(TAG, "OpenAI realtime socket open; sending GA session.update model=$model shape=$shape")
-            webSocket.send(
-                OpenAiRealtimeProtocol.buildSessionUpdate(
-                    instructions = instructions,
-                    voice = voice,
-                    transcribeModel = transcribeModel,
-                    shape = shape,
-                ),
-            )
+            Log.i(TAG, "OpenAI realtime socket open; sending GA session.update model=$model shape=$shape create_response=$serverAnswers tools=$toolsEnabled")
+            sendSessionUpdate()
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
@@ -332,6 +341,7 @@ class OpenAiRealtimeSession(
                     }
                     photoInFlight = null
                 }
+                is OpenAiEvent.FunctionCall -> onFunctionCall(event)
                 is OpenAiEvent.ServerError -> handleServerError(event)
             }
         }
@@ -358,15 +368,12 @@ class OpenAiRealtimeSession(
             if (isShapeProblem(text) && !shapeRetried) {
                 shapeRetried = true
                 shape = OpenAiRealtimeProtocol.SessionShape.MINIMAL
-                Log.i(TAG, "session.update refused; retrying with the minimal GA shape")
-                socket?.send(
-                    OpenAiRealtimeProtocol.buildSessionUpdate(
-                        instructions = instructions,
-                        voice = voice,
-                        transcribeModel = transcribeModel,
-                        shape = shape,
-                    ),
-                )
+                if (toolsEnabled && text.contains("tool")) {
+                    // The refusal is the tool declaration itself, not another field.
+                    toolsEnabled = false
+                }
+                Log.i(TAG, "session.update refused; retrying with the minimal GA shape tools=$toolsEnabled")
+                sendSessionUpdate()
                 return
             }
             fail(friendly(message))
@@ -381,7 +388,98 @@ class OpenAiRealtimeSession(
             } ?: listener.onError("이 모델은 사진을 직접 볼 수 없습니다. 정밀 분석으로 대신합니다.")
             return
         }
+        // A tool the model could not run must not close the conversation: report it, keep listening.
+        if (text.contains("function_call") || text.contains("tool")) {
+            listener.onError("카메라 도구 오류: $message")
+            return
+        }
         listener.onError(message)
+    }
+
+    /** Sends `session.update` with the flags this session is currently running with. */
+    private fun sendSessionUpdate() {
+        socket?.send(
+            OpenAiRealtimeProtocol.buildSessionUpdate(
+                instructions = instructions,
+                voice = voice,
+                transcribeModel = transcribeModel,
+                shape = shape,
+                createResponse = serverAnswers,
+                tools = toolsEnabled,
+            ),
+        )
+    }
+
+    // ── camera tool ──────────────────────────────────────────────────────────
+
+    /**
+     * `response.function_call_arguments.done`: the model wants a function run.
+     *
+     * `take_photo` goes to the screen's own capture path, so the "최근 안경 사진" preview and the
+     * 촬영 중 indicator update exactly as for the 📸 button. The picture then travels as its own
+     * `input_image` item right after the `function_call_output`, and one `response.create` asks for
+     * the spoken answer — `function_call_output.output` is text only and cannot carry the JPEG.
+     */
+    private fun onFunctionCall(event: OpenAiEvent.FunctionCall) {
+        if (event.name != TAKE_PHOTO_TOOL) {
+            socket?.send(
+                OpenAiRealtimeProtocol.buildFunctionCallOutput(
+                    event.callId,
+                    "{\"status\":\"error\",\"message\":\"unsupported tool: ${event.name}\"}",
+                ),
+            )
+            createResponse()
+            return
+        }
+        if (!handledToolCalls.add(event.callId)) return
+        listener.onPhotoRequested { jpeg -> answerPhotoCall(event.callId, jpeg) }
+    }
+
+    private fun answerPhotoCall(callId: String, jpeg: ByteArray?) {
+        if (jpeg == null) {
+            socket?.send(
+                OpenAiRealtimeProtocol.buildFunctionCallOutput(
+                    callId,
+                    "{\"status\":\"error\",\"message\":\"안경 사진을 찍지 못했다. 사진 없이 짧게 답하고, " +
+                        "다시 보려면 📸 버튼을 눌러 달라고 안내한다.\"}",
+                ),
+            )
+            createResponse()
+            return
+        }
+        if (!imageSupported) {
+            analyzeForCall(callId, jpeg)
+            return
+        }
+        socket?.send(
+            OpenAiRealtimeProtocol.buildFunctionCallOutput(
+                callId,
+                "{\"status\":\"ok\",\"note\":\"방금 안경 카메라로 찍은 사진 한 장을 함께 보낸다.\"}",
+            ),
+        )
+        socket?.send(
+            OpenAiRealtimeProtocol.buildImageTurn(
+                jpeg,
+                "방금 안경 카메라로 찍은 사진이다. 이 사진에 실제로 보이는 것만 근거로, " +
+                    "사용자가 물은 것부터 짧게 답한다.",
+            ),
+        )
+        createResponse()
+    }
+
+    /** The realtime model takes no images: the tool answer carries a full vision model's reading. */
+    private fun analyzeForCall(callId: String, jpeg: ByteArray) {
+        scope.launch {
+            val result = VisionAnalyzer.analyze(prefs, jpeg, "사진에 보이는 것을 정확히 읽고 정리한다.")
+            val output = if (result.ok) {
+                JSONObject().put("status", "ok").put("analysis", result.text)
+            } else {
+                JSONObject().put("status", "error")
+                    .put("message", result.error ?: "사진 분석에 실패했다")
+            }
+            socket?.send(OpenAiRealtimeProtocol.buildFunctionCallOutput(callId, output.toString()))
+            createResponse()
+        }
     }
 
     /** True when the error is about the model name or this key's access to it. */
@@ -432,7 +530,7 @@ class OpenAiRealtimeSession(
         return when {
             lower.contains("beta api is no longer supported") ->
                 "OpenAI가 베타 실시간 API를 종료했습니다. 이 버전은 GA 방식으로 연결합니다. " +
-                    "계속 뜨면 앱을 최신 버전(1.0.5-m89)으로 다시 설치해 주세요."
+                    "계속 뜨면 앱을 최신 버전(1.0.6-m89)으로 다시 설치해 주세요."
             isModelProblem(lower) ->
                 "$message\n(설정에서 실시간 모델을 gpt-realtime 으로 바꿔 보세요. " +
                     "이 키로 쓸 수 있는 모델이 아닐 수 있습니다.)"
@@ -451,6 +549,9 @@ class OpenAiRealtimeSession(
             sendPhotoTurn(held.first, held.second)
             return
         }
+        // Fast mode: the server itself answers at speech_stopped, so creating a second response
+        // here would only collide with it. The camera tool is what waits for a picture.
+        if (serverAnswers) return
         when (turnGate.onSpeechStopped(listener.isPhotoPending())) {
             OpenAiTurnGate.Answer.NOW -> createResponse()
             OpenAiTurnGate.Answer.AFTER_PHOTO -> {

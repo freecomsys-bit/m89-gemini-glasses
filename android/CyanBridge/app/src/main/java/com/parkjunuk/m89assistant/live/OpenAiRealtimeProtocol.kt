@@ -1,10 +1,10 @@
 package com.parkjunuk.m89assistant.live
 
-import android.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Base64
 
 /** One decoded OpenAI Realtime server event the session reacts to. */
 sealed interface OpenAiEvent {
@@ -32,6 +32,9 @@ sealed interface OpenAiEvent {
     data class OutputDone(val text: String) : OpenAiEvent
 
     data class ServerError(val message: String, val param: String?, val code: String?) : OpenAiEvent
+
+    /** The model asked for a function; [arguments] is the raw JSON string of its arguments. */
+    data class FunctionCall(val callId: String, val name: String, val arguments: String) : OpenAiEvent
 
     data object ResponseDone : OpenAiEvent
 }
@@ -119,12 +122,21 @@ object OpenAiRealtimeProtocol {
      * Builds the GA `session.update`. `session.type` must be `realtime`, output audio lives under
      * `session.audio.output` and the modalities field is `output_modalities`; the preview-era flat
      * fields (`modalities`, `voice`, `input_audio_format`) are not sent at all.
+     *
+     * [tools] declares the camera function (`session.tools`, the GA flattened function shape) and
+     * `tool_choice = auto`, so the model itself decides whether a question needs a picture.
+     * [createResponse] is the fast talking speed: the server answers as soon as the user stops
+     * speaking, because ordinary talk no longer takes a photo. When the "photo on every speech"
+     * option is on, the session keeps `create_response = false` and creates the response itself
+     * after the photo is in.
      */
     fun buildSessionUpdate(
         instructions: String,
         voice: String,
         transcribeModel: String,
         shape: SessionShape = SessionShape.FULL,
+        createResponse: Boolean = false,
+        tools: Boolean = true,
     ): String {
         val audioInput = JSONObject().put("format", pcmFormat(INPUT_SAMPLE_RATE_HZ))
         when (shape) {
@@ -136,13 +148,15 @@ object OpenAiRealtimeProtocol {
                         transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL },
                     ),
                 )
-                audioInput.put("turn_detection", serverVad())
+                audioInput.put("turn_detection", serverVad(createResponse))
             }
-            // The minimal shape still keeps `create_response = false`: answering is the app's job
-            // (see [serverVad]), so a fallback session must not start answering on its own.
+            // The minimal shape keeps the same turn detection rule as FULL: answering is still
+            // decided by the same option, so a fallback session behaves the same way.
             SessionShape.MINIMAL -> audioInput.put(
                 "turn_detection",
-                JSONObject().put("type", "server_vad").put("create_response", false),
+                JSONObject()
+                    .put("type", "server_vad")
+                    .put("create_response", createResponse),
             )
         }
         val audio = JSONObject()
@@ -158,35 +172,69 @@ object OpenAiRealtimeProtocol {
             .put("instructions", instructions.take(8_000))
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
+        if (tools) {
+            session.put("tools", toolsDeclaration())
+            session.put("tool_choice", "auto")
+        }
         return JSONObject().put("type", "session.update").put("session", session).toString()
     }
+
+    /**
+     * `session.tools` on the GA interface: one function object whose name, description and
+     * parameters sit directly on it (the Beta nested `function` object is not used).
+     */
+    fun toolsDeclaration(): JSONArray = JSONArray().put(
+        JSONObject()
+            .put("type", "function")
+            .put("name", TAKE_PHOTO_TOOL)
+            .put(
+                "description",
+                "Takes one photo with the smart-glasses camera and returns it. " +
+                    "Call this BEFORE answering whenever the user asks about what they are looking at: " +
+                    "what something is, what is in front of them, reading a menu, sign, label or price, " +
+                    "translating text they can see, or checking a person or an object. " +
+                    "One photo is enough for one question. " +
+                    "Do not call it for weather, news, general knowledge, small talk or language practice.",
+            )
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("type", "object")
+                    .put("properties", JSONObject())
+                    .put("required", JSONArray()),
+            ),
+    )
 
     private fun pcmFormat(rate: Int): JSONObject = JSONObject()
         .put("type", "audio/pcm")
         .put("rate", rate)
 
     /**
-     * Server VAD finds where the user's turn ends, but it does not answer on its own.
+     * Server VAD finds where the user's turn ends.
      *
-     * `create_response = true` made the server answer 500 ms after the user stopped talking — long
-     * before the glasses photo (about 4.2 s from the moment they started) was in the conversation.
-     * The model then answered a question about what the user was looking at without ever seeing
-     * it and said no photo was sent. The session now creates the response itself when
-     * `input_audio_buffer.speech_stopped` arrives, after the photo is in.
+     * With [createResponse] the server answers 500 ms after the user stops talking, which is the
+     * natural pace now that ordinary talk takes no photo: a question about what the user is looking
+     * at comes back as a `take_photo` call, and the answer follows the picture.
+     *
+     * Without it the session answers itself at `input_audio_buffer.speech_stopped`, after the photo
+     * the "말할 때마다 새 사진" option takes is in. That early answer — 500 ms after the user
+     * stopped, about four seconds before the glasses photo was in — is what made the model say
+     * "전송되는 사진이 없다".
      */
-    private fun serverVad(): JSONObject = JSONObject()
+    private fun serverVad(createResponse: Boolean): JSONObject = JSONObject()
         .put("type", "server_vad")
         .put("threshold", 0.5)
         .put("prefix_padding_ms", 300)
-        // A little more than 500 ms: a Korean sentence that trails off keeps its last syllable.
-        .put("silence_duration_ms", 700)
-        .put("create_response", false)
+        // A little more than 500 ms when the app answers: a Korean sentence that trails off keeps
+        // its last syllable.
+        .put("silence_duration_ms", if (createResponse) 500 else 700)
+        .put("create_response", createResponse)
         .put("interrupt_response", true)
 
     /** `input_audio_buffer.append` at the session's 24 kHz PCM16 input format. */
     fun buildAudioAppend(pcm24k: ByteArray): String = JSONObject()
         .put("type", "input_audio_buffer.append")
-        .put("audio", Base64.encodeToString(pcm24k, Base64.NO_WRAP))
+        .put("audio", Base64.getEncoder().encodeToString(pcm24k))
         .toString()
 
     /**
@@ -205,7 +253,7 @@ object OpenAiRealtimeProtocol {
                     .put("type", "input_image")
                     .put(
                         "image_url",
-                        "data:image/jpeg;base64," + Base64.encodeToString(image, Base64.NO_WRAP),
+                        "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(image),
                     )
                     .put("detail", "high"),
             )
@@ -234,6 +282,22 @@ object OpenAiRealtimeProtocol {
         .toString()
 
     fun buildResponseCancel(): String = JSONObject().put("type", "response.cancel").toString()
+
+    /**
+     * `conversation.item.create` with a `function_call_output` item: the result of one tool call,
+     * matched to it by [callId]. [output] is free text; it cannot carry an image, so a photo goes
+     * in as its own `input_image` user item right after it.
+     */
+    fun buildFunctionCallOutput(callId: String, output: String): String {
+        val item = JSONObject()
+            .put("type", "function_call_output")
+            .put("call_id", callId)
+            .put("output", output.take(8_000))
+        return JSONObject()
+            .put("type", "conversation.item.create")
+            .put("item", item)
+            .toString()
+    }
 
     /** Decodes one server frame; `null` when it is not a JSON object. */
     fun parseServerMessage(raw: String): List<OpenAiEvent>? {
@@ -278,13 +342,24 @@ object OpenAiRealtimeProtocol {
             "response.output_audio.delta", "response.audio.delta" -> {
                 val encoded = message.optString("delta")
                 if (encoded.isNotBlank()) {
-                    runCatching { Base64.decode(encoded, Base64.DEFAULT) }
+                    runCatching { Base64.getMimeDecoder().decode(encoded) }
                         .getOrNull()
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { events += OpenAiEvent.Audio(it) }
                 }
             }
             "response.done" -> events += OpenAiEvent.ResponseDone
+            "response.function_call_arguments.done" -> {
+                val callId = message.optString("call_id")
+                val name = message.optString("name")
+                if (callId.isNotBlank() && name.isNotBlank()) {
+                    events += OpenAiEvent.FunctionCall(
+                        callId = callId,
+                        name = name,
+                        arguments = message.optString("arguments"),
+                    )
+                }
+            }
             "error" -> {
                 val error = message.optJSONObject("error")
                 events += OpenAiEvent.ServerError(

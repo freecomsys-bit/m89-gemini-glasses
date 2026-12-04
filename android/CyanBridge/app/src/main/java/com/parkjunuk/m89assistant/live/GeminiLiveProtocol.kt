@@ -1,11 +1,14 @@
 package com.parkjunuk.m89assistant.live
 
-import android.util.Base64
+import java.util.Base64
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+
+/** One function call the server asks the client to run (`toolCall.functionCalls[]`). */
+data class LiveFunctionCall(val id: String, val name: String, val args: JSONObject?)
 
 /** One reaction-worthy item of a Gemini Live server message, in the order it must be handled. */
 sealed interface LiveServerEvent {
@@ -26,13 +29,23 @@ sealed interface LiveServerEvent {
     class ModelAudio(val pcm: ByteArray) : LiveServerEvent
 
     data object TurnComplete : LiveServerEvent
+
+    /** The model wants these functions run, and each answered with a matching `id`. */
+    data class ToolCall(val calls: List<LiveFunctionCall>) : LiveServerEvent
+
+    /** Calls withdrawn because the user interrupted: no response may be sent for these ids. */
+    data class ToolCallCancellation(val ids: List<String>) : LiveServerEvent
 }
 
 /**
  * Pure Gemini Live WebSocket codec: builds every outgoing frame and decodes incoming frames.
- * Ported unchanged from the sixth-patch build (`GeminiLiveProtocol`): the setup shape —
- * `generationConfig.speechConfig`, `TURN_INCLUDES_ALL_INPUT`, the MINIMAL fallback — is what the
- * M89-S device verified.
+ *
+ * The setup shape (`generationConfig.speechConfig`, VAD tuning, MINIMAL fallback) is the one the
+ * M89-S device verified in 1.0.5. 1.0.6 adds the `take_photo` function tool: declared in
+ * `setup.tools[].functionDeclarations` (OpenAPI-style `parameters` with the v1beta uppercase
+ * `OBJECT` schema type), called by the model through a top-level `toolCall` message, and answered
+ * with a top-level `toolResponse` whose `functionResponses[]` carry the matching `id` and — for a
+ * photo — the JPEG as `parts[].inlineData` (the documented multimodal function response).
  */
 object GeminiLiveProtocol {
     const val INPUT_SAMPLE_RATE_HZ = 16_000
@@ -40,13 +53,23 @@ object GeminiLiveProtocol {
     const val INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=$INPUT_SAMPLE_RATE_HZ"
     const val IMAGE_MIME_TYPE = "image/jpeg"
 
-    /** How much of the documented setup a key-only session sends. */
-    enum class SetupProfile { FULL, MINIMAL }
+    /** The only function the app declares: the glasses take one photo the model can look at. */
+    const val TAKE_PHOTO = TAKE_PHOTO_TOOL
 
     /**
-     * Builds the `setup` frame. [FULL] carries VAD tuning, context compression, resumption and
-     * transcriptions; [MINIMAL] carries only the fields every Live model accepts and is used to
-     * retry once when the server rejects [FULL] with "Invalid JSON payload".
+     * How much of the documented setup a key-only session sends.
+     *
+     * The camera tool is the point of 1.0.6, so it survives every profile except [BARE]. A key or
+     * model that refuses a FULL-only field (Live Search, VAD tuning, compression) falls to
+     * [MINIMAL], which still carries `take_photo`; only a model that refuses function calling
+     * falls all the way to [BARE], where the conversation still works and 📸 still works.
+     */
+    enum class SetupProfile { FULL, MINIMAL, BARE }
+
+    /**
+     * Builds the `setup` frame. [FULL] carries VAD tuning, context compression, resumption,
+     * transcriptions, Live Search and the camera tool; [MINIMAL] carries the camera tool and the
+     * fields every Live model accepts; [BARE] carries neither tool.
      */
     fun buildSetup(
         model: String,
@@ -56,12 +79,14 @@ object GeminiLiveProtocol {
         profile: SetupProfile = SetupProfile.FULL,
     ): String {
         val assistantPrompt = systemPrompt.trim().take(4_000).ifBlank { DEFAULT_ASSISTANT_PROMPT }
+        val toolsEnabled = profile != SetupProfile.BARE
         val systemInstructionText = listOf(
             assistantPrompt,
             "You are Gemini Live in the user's M89-S smart glasses.",
             "You support 97 languages. Respond in the language the user is currently speaking, defaulting to $language only when unclear. Switch immediately when the user asks to speak another language.",
             "Keep spoken answers concise, helpful, and safe for a hands-free conversation.",
             "When a fresh glasses photo comes with a question, use it as visual context and answer what matters first.",
+            if (toolsEnabled) CAMERA_TOOL_POLICY else NO_CAMERA_TOOL_POLICY,
         ).joinToString(" ")
         val systemInstruction = JSONObject().put(
             "parts",
@@ -73,35 +98,73 @@ object GeminiLiveProtocol {
             .put("model", model)
             .put("generationConfig", generationConfig)
             .put("systemInstruction", systemInstruction)
-        if (profile == SetupProfile.FULL) {
-            val automaticActivityDetection = JSONObject()
-                .put("disabled", false)
-                .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-                .put("prefixPaddingMs", 40)
-                .put("silenceDurationMs", 500)
-            val realtimeInputConfig = JSONObject()
-                .put("automaticActivityDetection", automaticActivityDetection)
-                .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
-                // The documented enum; the older TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO is
-                // rejected by the current API and made the server refuse the whole setup.
-                .put("turnCoverage", "TURN_INCLUDES_ALL_INPUT")
-            val contextWindowCompression = JSONObject()
-                .put("triggerTokens", 25_000)
-                .put("slidingWindow", JSONObject().put("targetTokens", 8_000))
-            setup.put("realtimeInputConfig", realtimeInputConfig)
-            // Live Google Search: the model can answer about today's weather, news, prices and other
-            // current facts instead of only what it was trained on. If a key or model refuses the
-            // tool, the server rejects this FULL setup and the session retries MINIMAL, which
-            // carries no tools.
-            setup.put("tools", JSONArray().put(JSONObject().put("googleSearch", JSONObject())))
-            setup.put("inputAudioTranscription", JSONObject())
-            setup.put("outputAudioTranscription", JSONObject())
-            setup.put("sessionResumption", JSONObject())
-            setup.put("contextWindowCompression", contextWindowCompression)
+        when (profile) {
+            SetupProfile.FULL -> {
+                val automaticActivityDetection = JSONObject()
+                    .put("disabled", false)
+                    .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
+                    .put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+                    .put("prefixPaddingMs", 40)
+                    // Short silence before the model answers: ordinary talk is answered quickly,
+                    // and a look-at-this question is answered by the camera tool instead, which
+                    // the model runs before it speaks (behavior BLOCKING).
+                    .put("silenceDurationMs", 500)
+                val realtimeInputConfig = JSONObject()
+                    .put("automaticActivityDetection", automaticActivityDetection)
+                    .put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+                    // The documented enum; the older TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO is
+                    // rejected by the current API and made the server refuse the whole setup.
+                    .put("turnCoverage", "TURN_INCLUDES_ALL_INPUT")
+                val contextWindowCompression = JSONObject()
+                    .put("triggerTokens", 25_000)
+                    .put("slidingWindow", JSONObject().put("targetTokens", 8_000))
+                setup.put("realtimeInputConfig", realtimeInputConfig)
+                // Live Google Search: the model can answer about today's weather, news, prices and
+                // other current facts instead of only what it was trained on. If a key or model
+                // refuses the tool, the server rejects this FULL setup and the session retries
+                // MINIMAL, which keeps the camera tool but drops the search tool.
+                setup.put("tools", tools(profile))
+                setup.put("inputAudioTranscription", JSONObject())
+                setup.put("outputAudioTranscription", JSONObject())
+                setup.put("sessionResumption", JSONObject())
+                setup.put("contextWindowCompression", contextWindowCompression)
+            }
+            SetupProfile.MINIMAL -> setup.put("tools", tools(profile))
+            SetupProfile.BARE -> Unit
         }
         return JSONObject().put("setup", setup).toString()
     }
+
+    /** `setup.tools`: Live Search first (FULL only), then the camera function declaration. */
+    private fun tools(profile: SetupProfile): JSONArray {
+        val tools = JSONArray()
+        if (profile == SetupProfile.FULL) {
+            tools.put(JSONObject().put("googleSearch", JSONObject()))
+        }
+        tools.put(
+            JSONObject().put("functionDeclarations", JSONArray().put(takePhotoDeclaration())),
+        )
+        return tools
+    }
+
+    /**
+     * `take_photo`: no arguments, and BLOCKING so the model waits for the picture before it
+     * answers instead of talking first and looking afterwards.
+     */
+    fun takePhotoDeclaration(): JSONObject = JSONObject()
+        .put("name", TAKE_PHOTO)
+        .put(
+            "description",
+            "Takes one photo with the smart-glasses camera and returns it to you. " +
+                "Call this BEFORE you answer whenever the user asks about what they are looking at: " +
+                "what something is, what is in front of them, reading a menu, sign, label or price, " +
+                "translating text they can see, or checking a person or an object. " +
+                "One photo is enough for one question. " +
+                "Do not call it for weather, news, general knowledge, small talk or language practice.",
+        )
+        // Only supported (and only needed) on BidiGenerateContent.
+        .put("behavior", "BLOCKING")
+        .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
     /** `speechConfig` belongs to `generationConfig`; a top-level one is rejected with 1007. */
     private fun speechConfig(language: String, voice: String): JSONObject {
@@ -118,32 +181,76 @@ object GeminiLiveProtocol {
     /** A completed user text turn (`clientContent`), capped at 2,000 characters. */
     fun buildClientTextTurn(text: String): String {
         val parts = JSONArray().put(JSONObject().put("text", text.take(2_000)))
-        return clientContentTurn(parts)
+        return clientContentTurn(parts, turnComplete = true)
     }
 
     /**
      * A photo question as one completed user turn: the image (`inlineData`) and then its text,
-     * both in `clientContent`, which the model receives in order.
+     * both in `clientContent`, which the model receives in order. One ordered turn is what keeps
+     * the model from answering before the picture is in — the failure that said "전송된 사진이 없다".
      */
     fun buildClientImageTurn(mimeType: String, bytes: ByteArray, text: String): String {
         val parts = JSONArray()
-            .put(
-                JSONObject().put(
-                    "inlineData",
-                    JSONObject()
-                        .put("mimeType", mimeType)
-                        .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)),
-                ),
-            )
+            .put(inlineDataPart(mimeType, bytes))
             .put(JSONObject().put("text", text.take(2_000)))
-        return clientContentTurn(parts)
+        return clientContentTurn(parts, turnComplete = true)
     }
 
-    private fun clientContentTurn(parts: JSONArray): String {
+    /**
+     * A photo added to the conversation as context only (`turnComplete = false`): the model keeps
+     * it for the next question but says nothing now. This is how a session that opens right after
+     * 📸 can answer about that picture without taking another.
+     */
+    fun buildClientImageContext(mimeType: String, bytes: ByteArray, note: String): String {
+        val parts = JSONArray()
+            .put(inlineDataPart(mimeType, bytes))
+            .put(JSONObject().put("text", note.take(2_000)))
+        return clientContentTurn(parts, turnComplete = false)
+    }
+
+    private fun inlineDataPart(mimeType: String, bytes: ByteArray): JSONObject = JSONObject().put(
+        "inlineData",
+        JSONObject()
+            .put("mimeType", mimeType)
+            .put("data", encode(bytes)),
+    )
+
+    private fun clientContentTurn(parts: JSONArray, turnComplete: Boolean): String {
         val content = JSONObject()
             .put("turns", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put("turnComplete", true)
+            .put("turnComplete", turnComplete)
         return JSONObject().put("clientContent", content).toString()
+    }
+
+    /**
+     * Answers one `toolCall` with the matching `id` and `name`. [image] goes in as the
+     * `functionResponse.parts[].inlineData` the Live API documents for multimodal function
+     * responses, so the model has the picture the moment it reads the result.
+     */
+    fun buildToolResponse(
+        callId: String,
+        name: String,
+        payload: JSONObject,
+        image: ByteArray? = null,
+        mimeType: String = IMAGE_MIME_TYPE,
+    ): String {
+        val response = JSONObject()
+            .put("id", callId)
+            .put("name", name)
+            .put("response", payload)
+        if (image != null) {
+            // Function responses attach media in `parts`, not inside the `response` JSON.
+            val part = JSONObject().put(
+                "inlineData",
+                JSONObject()
+                    .put("mimeType", mimeType)
+                    .put("data", encode(image)),
+            )
+            response.put("parts", JSONArray().put(part))
+        }
+        return JSONObject()
+            .put("toolResponse", JSONObject().put("functionResponses", JSONArray().put(response)))
+            .toString()
     }
 
     /** A `realtimeInput` media blob; [field] is `audio` or `video`. */
@@ -152,7 +259,7 @@ object GeminiLiveProtocol {
             field,
             JSONObject()
                 .put("mimeType", mimeType)
-                .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP)),
+                .put("data", encode(bytes)),
         )
         return JSONObject().put("realtimeInput", realtimeInput).toString()
     }
@@ -206,6 +313,35 @@ object GeminiLiveProtocol {
             events += LiveServerEvent.GoAway(goAway.optString("timeLeft"))
         }
 
+        message.optJSONObject("toolCall")?.let { toolCall ->
+            val calls = mutableListOf<LiveFunctionCall>()
+            val listed = toolCall.optJSONArray("functionCalls")
+            if (listed != null) {
+                for (index in 0 until listed.length()) {
+                    val call = listed.optJSONObject(index) ?: continue
+                    val name = call.optString("name")
+                    if (name.isBlank()) continue
+                    calls += LiveFunctionCall(
+                        id = call.optString("id"),
+                        name = name,
+                        args = call.optJSONObject("args"),
+                    )
+                }
+            }
+            if (calls.isNotEmpty()) events += LiveServerEvent.ToolCall(calls)
+        }
+
+        message.optJSONObject("toolCallCancellation")?.let { cancellation ->
+            val ids = mutableListOf<String>()
+            val listed = cancellation.optJSONArray("ids")
+            if (listed != null) {
+                for (index in 0 until listed.length()) {
+                    listed.optString(index).takeIf { it.isNotBlank() }?.let { ids += it }
+                }
+            }
+            if (ids.isNotEmpty()) events += LiveServerEvent.ToolCallCancellation(ids)
+        }
+
         val serverContent = message.optJSONObject("serverContent") ?: return events
         serverContent.optJSONObject("inputTranscription")
             ?.optString("text")
@@ -226,7 +362,7 @@ object GeminiLiveProtocol {
                     ?.optString("data")
                     .orEmpty()
                 if (encoded.isNotBlank()) {
-                    runCatching { Base64.decode(encoded, Base64.DEFAULT) }
+                    runCatching { decode(encoded) }
                         .getOrNull()
                         ?.let { events += LiveServerEvent.ModelAudio(it) }
                 }
@@ -235,6 +371,15 @@ object GeminiLiveProtocol {
         if (serverContent.optBoolean("turnComplete", false)) events += LiveServerEvent.TurnComplete
         return events
     }
+
+    /**
+     * Base64 without line breaks, as the API expects. `java.util.Base64` rather than the Android
+     * one so the protocol can be checked by a plain JVM unit test.
+     */
+    private fun encode(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
+
+    /** Tolerates line breaks a server may wrap base64 in. */
+    private fun decode(text: String): ByteArray = Base64.getMimeDecoder().decode(text)
 
     /**
      * The v1beta bidiGenerateContent WebSocket of the Generative Language API, in its native `wss`
@@ -248,4 +393,21 @@ object GeminiLiveProtocol {
     const val DEFAULT_ASSISTANT_PROMPT =
         "You are the user's AI assistant for M89-S smart glasses. " +
             "Answer the user's request directly, most useful answer first, then stop."
+
+    /**
+     * The camera rule, kept out of the user's own prompt so a custom prompt cannot switch the
+     * glasses into taking a picture of every sentence.
+     */
+    const val CAMERA_TOOL_POLICY =
+        "Camera: call take_photo ONCE before answering when the answer depends on what is in front of " +
+            "the user — what something is, what they are looking at, reading a menu, sign, label, price " +
+            "or notice, translating visible text, or checking a person or object. The photo comes back " +
+            "with the tool result; answer only from what it actually shows, most important first. " +
+            "Never call take_photo for weather, news, general knowledge, small talk, or language " +
+            "practice: answer those immediately without a photo. If the tool result says the photo " +
+            "failed, say that in one short sentence and move on instead of retrying."
+
+    const val NO_CAMERA_TOOL_POLICY =
+        "Camera: this session has no camera tool. If the user asks about what they are looking at, " +
+            "say in one short sentence that the camera is unavailable and answer what you can without it."
 }

@@ -357,7 +357,7 @@ fun SettingsTab(
                     Column(Modifier.weight(1f)) {
                         Text("말할 때마다 새 사진 자동 촬영", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         Text(
-                            "말을 시작하면 안경으로 한 장 찍어 함께 보냅니다. (8초에 한 번)",
+                            "기본은 꺼짐입니다. 끄면 AI가 눈앞을 봐야 하는 질문일 때만 안경으로 한 장 찍어 답합니다(셔터 소리 없음). 켜면 말을 시작할 때마다 찍어 함께 보냅니다(8초에 한 번).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

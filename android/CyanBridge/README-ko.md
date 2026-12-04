@@ -12,14 +12,14 @@ applicationId와 서명이 분리되어 있습니다. 같은 안경에 두 앱�
 | 🎙️ AI 대화 | 안경 연결 배지 · 실시간 AI 비서(기본 `gemini-4-live`) · 🔍 정밀 사진 분석(`gemini-3.8-flash` → `gemini-2.5-flash` 폴백, 한국어 TTS) · 최근 안경 사진 크게 보기/다시 찍기 |
 | 🗣️ 통역 | 일본어/영어/중국어 · 내가 말하기(폰 스피커 출력) · 상대 말 듣기(블루투스/이어피스로 나만 듣기) |
 | 📷 카메라 | 일반 사진 촬영(`0x22 30`) · 동영상 녹화 시작/중지(`0x23`/`0x24`) |
-| ⚙️ 연결·설정 | 안경 검색/연결/해제 · API 키(Keystore 암호화) · 키 확인(Live probe) · 모델/목소리/언어 · 자동 촬영 · 맞춤 프롬프트 |
+| ⚙️ 연결·설정 | 안경 검색/연결/해제 · API 키(Keystore 암호화) · 키 확인(Live probe) · 모델/목소리/언어 · 말할 때마다 자동 촬영(기본 OFF) · 맞춤 프롬프트 |
 
 ## 실기기에서 검증해 온 코드 (그대로 이식)
 
 - `EyevueProtocol` (AB55/AC55 프레임, `0x57 00`→`0x22 31` 촬영, `EyevueRxFrameDecoder`, `EyevuePhotoAssembler`)
 - `EyevueGattClient` (AA12/AA13/AA14/AA15, MTU 512/2M PHY, 셔터 후 진단 카운터)
 - `GlassesPhotoValidation` / `GlassesPhotoTransfer` (JPEG/PNG 컨테이너 보정, 청크 갭 6초)
-- `GeminiLiveProtocol` (`generationConfig.speechConfig`, `TURN_INCLUDES_ALL_INPUT`, FULL→MINIMAL 폴백)
+- `GeminiLiveProtocol` (`generationConfig.speechConfig`, `TURN_INCLUDES_ALL_INPUT`, FULL→MINIMAL→BARE 폴백, `take_photo` 도구)
 - `LiveAudioIo` (16k VOICE_COMMUNICATION 캡처, 24k 재생)
 
 ## 빌드
@@ -66,3 +66,41 @@ OpenAI 실시간 대화에서 **“전송되는 사진이 없다”**고 답하�
 - 확인: GA 스펙(`input_image` + `data:image/jpeg;base64,…` + `detail: auto|low|high`)을 공식
   문서로 재확인했고, `gpt-realtime`·`gpt-realtime-2`·`gpt-realtime-mini` 모두 이미지 입력을
   지원합니다. JVM 유닛 테스트 17건(타이밍 규칙 6건 포함) 통과.
+
+### 1.0.6-m89 변경 — AI가 필요할 때만 사진을 찍는다
+
+"말할 때마다 찍히고 셔터 소리가 나는" 불편을 없앴습니다. 이제 평소 대화는 사진 없이 바로
+답하고, **눈앞을 봐야 답할 수 있는 질문일 때만 AI가 스스로 안경 사진을 한 장 찍어** 보고
+대답합니다. Gemini Live와 OpenAI Realtime 양쪽에 같은 방식으로 들어갔습니다.
+
+- **카메라 도구 `take_photo`** (양쪽 공통): "이거 뭐야", "앞에 뭐 있어", "메뉴판 읽어줘",
+  "번역해줘", "얼마야" 처럼 시각 정보가 필요한 질문에서만 모델이 도구를 호출합니다. 날씨·잡담·
+  지식·통역 연습처럼 눈앞을 볼 필요가 없는 질문에는 호출하지 않습니다(프롬프트에 명시).
+  촬영은 화면의 📸과 같은 경로(`LiveController.captureAndSave`)라 **최근 안경 사진 미리보기와
+  촬영 중 표시가 그대로 갱신**됩니다. 안경은 한 번에 한 장만 찍으므로 뮤텍스로 줄을 세웁니다.
+- **Gemini Live**: `setup.tools[].functionDeclarations`에 `take_photo`를 선언하고
+  (`behavior: BLOCKING`, 빈 `OBJECT` 파라미터), 최상위 `toolCall`을 받으면 사진을 찍어
+  `toolResponse.functionResponses[]`로 답합니다. 사진은 `response`가 아니라
+  **`parts[].inlineData`**(멀티모달 함수 응답, v1beta 스키마에 존재)로 넣습니다 — `response`는
+  JSON만 담을 수 있습니다. 서버가 인라인 이미지를 거절하면 같은 사진을 `realtimeInput.video`
+  프레임으로 먼저 보내고 이미지 없는 응답을 보내는 식으로 한 단계 물러섭니다.
+  `toolCallCancellation`이 오면 그 호출에는 응답하지 않습니다.
+- **Gemini 사진 전송 자체를 수정**: 📸(`askAboutPhoto`)는 `realtimeInput.video` + 1.5초 대기 +
+  텍스트 턴 대신 **사진과 질문을 한 `clientContent` 턴**으로 보냅니다(순서 보장). `primePhoto`도
+  구현해, AI 대화를 시작할 때 2분 안에 찍은 사진을 `turnComplete=false`로 조용히 문맥에 넣습니다.
+  즉 "전송된 사진이 없다"고 답할 경로가 없습니다.
+- **설정 사다리**: `FULL`(Live Search + 카메라 도구 + VAD/압축/전사) → `MINIMAL`(카메라 도구만)
+  → `BARE`(도구 없음, 대화는 계속). 서버가 어느 단계를 거절해도 카메라 도구는 마지막까지 남기고,
+  모델이 함수 호출 자체를 못 받을 때만 도구 없이 대화합니다.
+- **OpenAI Realtime GA**: `session.tools`에 GA 평면 형태(`type/name/description/parameters`)로
+  `take_photo`를 넣고 `tool_choice: auto`. `response.function_call_arguments.done`에서
+  촬영 → `conversation.item.create`로 `function_call_output`(상태 JSON) + `input_image`(JPEG) →
+  `response.create`. 이미지를 못 받는 모델이면 정밀 비전 분석 결과를 도구 출력으로 넣습니다.
+- **대화 속도 복구**: 이제 평소 말에는 사진이 없으므로 서버 VAD가 다시 말이 끝나고 0.5초 뒤
+  답합니다(`create_response=true`, `silence_duration_ms=500`). "말할 때마다 새 사진 자동 촬영"
+  옵션을 켠 경우에만 예전처럼 `create_response=false` + `OpenAiTurnGate`로 사진을 기다립니다
+  (기본값 OFF 유지).
+- 확인: Gemini v1beta Discovery 스키마로 `FunctionDeclaration`/`FunctionResponse.parts`/
+  `FunctionResponsePart.inlineData`를, OpenAI GA 문서로 `session.tools`·`function_call_output`·
+  `input_image`를 대조했습니다. JVM 유닛 테스트 35건(도구 직렬화·`toolCall` 파싱·함수 호출
+  이벤트 포함) 통과, 로컬 debug APK 빌드 성공.

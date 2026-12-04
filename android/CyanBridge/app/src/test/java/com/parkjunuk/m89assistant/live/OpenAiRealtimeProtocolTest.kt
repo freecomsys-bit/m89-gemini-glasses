@@ -195,4 +195,73 @@ class OpenAiRealtimeProtocolTest {
         assertEquals("model", error.param)
         assertEquals("model_not_found", error.code)
     }
+
+    @Test
+    fun theSessionDeclaresTheCameraToolInTheGaFlattenedShape() {
+        val session = session(
+            OpenAiRealtimeProtocol.buildSessionUpdate(
+                instructions = "hi",
+                voice = "marin",
+                transcribeModel = "gpt-4o-mini-transcribe",
+            ),
+        )
+        assertEquals("auto", session.getString("tool_choice"))
+        val tool = session.getJSONArray("tools").getJSONObject(0)
+        assertEquals("function", tool.getString("type"))
+        assertEquals("take_photo", tool.getString("name"))
+        // GA puts name/description/parameters on the tool itself, not under a nested `function`.
+        assertFalse(tool.has("function"))
+        assertEquals("object", tool.getJSONObject("parameters").getString("type"))
+        assertTrue(tool.getString("description").contains("BEFORE answering"))
+    }
+
+    @Test
+    fun aSessionCanBeSentWithoutTools() {
+        val session = session(
+            OpenAiRealtimeProtocol.buildSessionUpdate(
+                instructions = "hi",
+                voice = "marin",
+                transcribeModel = "",
+                tools = false,
+            ),
+        )
+        assertFalse(session.has("tools"))
+    }
+
+    @Test
+    fun fastModeLetsTheServerAnswerAtSpeechStopped() {
+        val turnDetection = session(
+            OpenAiRealtimeProtocol.buildSessionUpdate(
+                instructions = "hi",
+                voice = "marin",
+                transcribeModel = "",
+                createResponse = true,
+            ),
+        ).getJSONObject("audio").getJSONObject("input").getJSONObject("turn_detection")
+        // Ordinary talk takes no photo now, so the conversation is answered at the natural pace.
+        assertTrue(turnDetection.getBoolean("create_response"))
+        assertEquals(500, turnDetection.getInt("silence_duration_ms"))
+    }
+
+    @Test
+    fun theFunctionCallEventIsRead() {
+        val events = OpenAiRealtimeProtocol.parseServerMessage(
+            """{"type":"response.function_call_arguments.done","call_id":"call-9","name":"take_photo","arguments":"{}"}""",
+        )
+        val call = events?.single() as OpenAiEvent.FunctionCall
+        assertEquals("call-9", call.callId)
+        assertEquals("take_photo", call.name)
+        assertEquals("{}", call.arguments)
+    }
+
+    @Test
+    fun theFunctionCallOutputMatchesTheCall() {
+        val item = JSONObject(
+            OpenAiRealtimeProtocol.buildFunctionCallOutput("call-9", "{\"status\":\"ok\"}"),
+        ).getJSONObject("item")
+        assertEquals("function_call_output", item.getString("type"))
+        assertEquals("call-9", item.getString("call_id"))
+        // `output` is free text: a photo cannot go here, so the app sends it as an input_image item.
+        assertEquals("{\"status\":\"ok\"}", item.getString("output"))
+    }
 }

@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * One place that ties the Live session, the glasses and what the screen shows.
@@ -58,6 +60,8 @@ object LiveController : LiveSession.Listener {
     private var lastAutoPhotoAt = 0L
     /** The photo already handed to the running session as context, so it is not sent twice. */
     private var primedPhotoPath: String? = null
+    /** The glasses take one photo at a time: 📸, 정밀 분석 and the AI's take_photo all queue here. */
+    private val captureLock = Mutex()
 
     fun init(context: Context) {
         runCatching {
@@ -134,22 +138,13 @@ object LiveController : LiveSession.Listener {
     private fun askPhotoInternal(question: String?) {
         val app = context() ?: return
         if (state.value.capturingPhoto) return
-        _state.update { it.copy(capturingPhoto = true, error = null) }
         if (session == null) {
             // The photo needs a session to answer in; start it while the shutter runs.
             LiveService.start(app)
         }
         scope.launch {
             try {
-                val jpeg = GlassesManager.get(app).capturePhotoForAi()
-                val path = savePhoto(app, jpeg)
-                _state.update {
-                    it.copy(
-                        capturingPhoto = false,
-                        lastPhotoPath = path,
-                        lastPhotoAtMillis = System.currentTimeMillis(),
-                    )
-                }
+                val jpeg = captureAndSave(app)
                 val mode = prefs()?.mode ?: AssistantMode.GENERAL
                 var target = session
                 if (target == null) {
@@ -171,6 +166,47 @@ object LiveController : LiveSession.Listener {
                     it.copy(capturingPhoto = false, error = error.message ?: "사진 촬영에 실패했습니다")
                 }
             }
+        }
+    }
+
+    /**
+     * The AI's `take_photo` tool call: one glasses photo, shown in the preview as usual and handed
+     * to the session, which answers the call with it. A failed capture hands back `null` so the
+     * model can say it could not see instead of describing a picture it never got.
+     */
+    override fun onPhotoRequested(onPhoto: (ByteArray?) -> Unit) {
+        val app = context()
+        if (app == null) {
+            onPhoto(null)
+            return
+        }
+        scope.launch {
+            val jpeg = runCatching { captureAndSave(app) }
+                .onFailure { error -> Log.w(TAG, "AI photo request failed: ${error.message}") }
+                .getOrNull()
+            onPhoto(jpeg)
+        }
+    }
+
+    /**
+     * Takes one glasses photo and saves it, so every capture path (📸, the AI tool call) updates the
+     * same "최근 안경 사진" preview and the same 촬영 중 flag.
+     */
+    private suspend fun captureAndSave(app: Context): ByteArray = captureLock.withLock {
+        _state.update { it.copy(capturingPhoto = true, error = null) }
+        try {
+            val jpeg = GlassesManager.get(app).capturePhotoForAi()
+            val path = savePhoto(app, jpeg)
+            _state.update {
+                it.copy(
+                    capturingPhoto = false,
+                    lastPhotoPath = path,
+                    lastPhotoAtMillis = System.currentTimeMillis(),
+                )
+            }
+            jpeg
+        } finally {
+            _state.update { it.copy(capturingPhoto = false) }
         }
     }
 
@@ -205,7 +241,7 @@ object LiveController : LiveSession.Listener {
         }
         scope.launch {
             try {
-                val jpeg = GlassesManager.get(app).capturePhotoForAi()
+                val jpeg = captureLock.withLock { GlassesManager.get(app).capturePhotoForAi() }
                 val path = savePhoto(app, jpeg)
                 _state.update {
                     it.copy(capturingPhoto = false, lastPhotoPath = path, lastPhotoAtMillis = System.currentTimeMillis())
