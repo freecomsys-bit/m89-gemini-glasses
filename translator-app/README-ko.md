@@ -11,6 +11,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 | 항목 | 값 |
 | --- | --- |
 | 앱 이름 | `실시간 통역` |
+| 버전 | `1.0.1` (versionCode 2) — 1.0.0 위에 그대로 덮어쓰기 설치 |
 | applicationId | `com.parkjunuk.eartranslator` |
 | 빌드 | `translator-app/` (독립 Gradle 빌드, AGP 9.3.3 / Kotlin 2.4.21) |
 | 서명 | `translator-app/debug.keystore` — `M89 비서`와 **같은 고정 debug 키** |
@@ -19,6 +20,24 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 
 `M89 비서`(`android/CyanBridge`, `com.parkjunuk.m89assistant`)와 applicationId 가 달라 한 폰에
 나란히 설치되고, 서로의 업데이트에 영향을 주지 않습니다.
+
+## 1.0.1 수정 (스피커 에코 무한 반복)
+
+1.0.0 에서는 폰 스피커로 재생되는 상태에서 시작하면, AI 가 낸 한국어("대기 중입니다", "기다리는 중")가
+폰 마이크로 다시 들어가 또 번역되고 또 재생되는 **무한 반복**이 생겼습니다. 1.0.1 은 세 겹으로 막습니다.
+
+1. **에코 게이트** — 번역 음성이 `AudioTrack` 에 남아 있거나 재생 중인 동안, 그리고 마지막 조각을 쓴
+   뒤 잔향 시간(폰 스피커 450 ms / 이어폰 120 ms) 동안에는 마이크 입력을 서버로 보내지 않고 같은 길이의
+   묵음을 보냅니다. 스피커 출력에서는 루프가 원천적으로 불가능하고, 이어폰에서는 상대 말을 놓치지 않도록
+   대기를 짧게 둡니다. (`EchoGate`, `InterpreterAudioIo`)
+2. **한국어 침묵 지시** — 지시문이 "들리는 것이 한국어면(스피커에서 되돌아온 자기 목소리 포함) 번역하지도
+   대답하지도 말고 완전히 침묵하라"고 못박고, `대기 중입니다`·`기다리는 중` 같은 안내 문구를 절대 내지
+   말라고 명시합니다. 1.0.0 의 "한국어면 그대로 출력" 규칙은 삭제했습니다. (`InterpreterPrompt`)
+3. **자막 정리** — 서버가 그래도 안내 문구를 보내거나 한국어를 "원문"으로 올리면 자막 목록에 넣지 않고,
+   진행 중인 자막 줄에서도 감춥니다. (`CaptionFilter`)
+
+블루투스 감지는 `A2DP`·`SCO`·`BLE_HEADSET`·`BLE_SPEAKER`·`HEARING_AID` 와 유선/USB 헤드셋을 모두
+확인하고, `registerAudioDeviceCallback` 을 메인 스레드로 받아 연결/해제가 배지에 바로 반영됩니다.
 
 ## 오디오 설계 (이어폰이 핵심)
 
@@ -34,6 +53,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
   `STREAM_VOICE_CALL` 로 재생해, 앞에 있는 사람이 듣게 합니다. 끝나면 `MODE_NORMAL` 로 되돌립니다.
 - 상대 말을 통역하는 동안 `내 말 통역하기` 를 누르면 라이브 세션 마이크는 잠시 음소거되어
   내 한국어가 이어폰으로 통역되는 일이 없습니다.
+- 번역이 재생되는 동안과 끝난 직후에는 에코 게이트가 마이크를 막습니다(위 1.0.1 항목 1).
 
 ## 동시통역 지시문
 
@@ -42,7 +62,11 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 ```
 You are a strict simultaneous interpreter. Translate everything you hear into natural Korean
 immediately and concisely. NEVER answer questions, NEVER converse, NEVER add greetings or
-explanations. Output ONLY the Korean translation.
+explanations. Output ONLY the Korean translation. If what you hear is Korean - including your own
+voice coming back from the phone speaker - or is not meaningful speech in Japanese, English or
+Mandarin Chinese, do not translate, do not reply and stay completely silent: no text, no audio.
+NEVER say or write filler such as "대기 중입니다", "기다리는 중", "listening" or "I am waiting".
+When there is nothing to translate, silence is the only correct output.
 ```
 
 언어 칩(`자동(일/영/중)`, `일본어`, `영어`, `중국어`)을 고르면 그 언어를 알려 주는 한 줄이 뒤에

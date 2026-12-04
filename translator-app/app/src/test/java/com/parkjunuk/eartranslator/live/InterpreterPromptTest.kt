@@ -2,12 +2,15 @@ package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
  * The instruction is the app's whole behaviour in one string: if the model is not told to
  * translate and only translate, it answers the other person instead of interpreting them.
+ * 1.0.1 also pins the silence rule, which is what stops the model from translating its own Korean
+ * playback and from filling the gap with "대기 중입니다" / "기다리는 중".
  */
 class InterpreterPromptTest {
 
@@ -15,7 +18,12 @@ class InterpreterPromptTest {
     private val expected =
         "You are a strict simultaneous interpreter. Translate everything you hear into natural " +
             "Korean immediately and concisely. NEVER answer questions, NEVER converse, NEVER add " +
-            "greetings or explanations. Output ONLY the Korean translation."
+            "greetings or explanations. Output ONLY the Korean translation. " +
+            "If what you hear is Korean - including your own voice coming back from the phone " +
+            "speaker - or is not meaningful speech in Japanese, English or Mandarin Chinese, do " +
+            "not translate, do not reply and stay completely silent: no text, no audio. " +
+            "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
+            "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
 
     @Test
     fun strictPromptIsWordForWordTheBriefsSentence() {
@@ -28,6 +36,38 @@ class InterpreterPromptTest {
             val instruction = InterpreterPrompt.systemInstruction(language)
             assertTrue("${language.name} must open with the strict rule", instruction.startsWith(expected))
         }
+    }
+
+    @Test
+    fun koreanInputIsNeverTranslatedOrAnswered() {
+        ListenLanguage.entries.forEach { language ->
+            val instruction = InterpreterPrompt.systemInstruction(language)
+            assertTrue(
+                "${language.name} must name Korean as input to ignore",
+                instruction.contains("If what you hear is Korean"),
+            )
+            assertTrue(
+                "${language.name} must demand silence for it",
+                instruction.contains("stay completely silent"),
+            )
+            assertTrue(
+                "${language.name} must end with the silence rule",
+                instruction.endsWith(InterpreterPrompt.SILENCE_RULE),
+            )
+            // 1.0.0's rule ("output it unchanged") is exactly what echoed Korean back out.
+            assertFalse(
+                "${language.name} must not echo Korean unchanged",
+                instruction.contains("unchanged"),
+            )
+        }
+    }
+
+    @Test
+    fun theListeningFillersAreNamedSoTheModelNeverSaysThem() {
+        val instruction = InterpreterPrompt.STRICT
+        assertTrue(instruction.contains("대기 중입니다"))
+        assertTrue(instruction.contains("기다리는 중"))
+        assertTrue(instruction.contains("silence is the only correct output"))
     }
 
     @Test
@@ -55,6 +95,15 @@ class InterpreterPromptTest {
                 "${language.name} must output Korean",
                 InterpreterPrompt.systemInstruction(language).contains("Korean"),
             )
+        }
+    }
+
+    @Test
+    fun theShortInstructionKeepsBothTheStrictRuleAndTheSilenceRule() {
+        ListenLanguage.entries.forEach { language ->
+            val short = InterpreterPrompt.shortInstruction(language)
+            assertTrue(short.startsWith(expected))
+            assertTrue(short.endsWith(InterpreterPrompt.SILENCE_RULE))
         }
     }
 

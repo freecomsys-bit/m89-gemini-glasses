@@ -1,0 +1,65 @@
+package com.parkjunuk.eartranslator.live
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * What must never reach the subtitle list: the model's "I am listening" filler and the user's own
+ * Korean coming back through the microphone. What must still reach it: a real translation.
+ */
+class CaptionFilterTest {
+
+    @Test
+    fun theFillerTheUserSawIsRecognised() {
+        assertTrue(CaptionFilter.isFiller("대기 중입니다"))
+        assertTrue(CaptionFilter.isFiller("대기 중입니다."))
+        assertTrue(CaptionFilter.isFiller("기다리는 중"))
+        assertTrue(CaptionFilter.isFiller("기다리는 중…"))
+        assertTrue(CaptionFilter.isFiller("(기다리는 중)"))
+        assertTrue(CaptionFilter.isFiller("듣고 있어요"))
+        assertTrue(CaptionFilter.isFiller("대기 중입니다. 듣고 있어요."))
+        assertTrue(CaptionFilter.isFiller("Listening..."))
+        assertTrue(CaptionFilter.isFiller("   "))
+        assertTrue(CaptionFilter.isFiller("…"))
+    }
+
+    @Test
+    fun aRealTranslationIsNotFiller() {
+        assertFalse(CaptionFilter.isFiller("도쿄역은 어디에 있나요?"))
+        assertFalse(CaptionFilter.isFiller("기다려 주세요"))  // "please wait" is something the partner says
+        assertFalse(CaptionFilter.isFiller("말씀해 주셔서 감사합니다"))
+        assertFalse(CaptionFilter.isFiller("내일 세 시에 만나요"))
+    }
+
+    @Test
+    fun koreanInputIsDetectedAsTheAppsOwnPlayback() {
+        assertTrue(CaptionFilter.isMostlyKorean("대기 중입니다"))
+        assertTrue(CaptionFilter.isMostlyKorean("안녕하세요, 만나서 반갑습니다"))
+        assertFalse(CaptionFilter.isMostlyKorean("東京はどこですか"))
+        assertFalse(CaptionFilter.isMostlyKorean("Where is the station?"))
+        assertFalse(CaptionFilter.isMostlyKorean(""))
+    }
+
+    @Test
+    fun fillerTurnsAreDropped() {
+        assertTrue(CaptionFilter.shouldDrop("대기 중입니다", "대기 중입니다"))
+        assertTrue(CaptionFilter.shouldDrop("", "기다리는 중"))
+        assertTrue(CaptionFilter.shouldDrop("기다리는 중", ""))
+        assertTrue(CaptionFilter.shouldDrop("", ""))
+    }
+
+    @Test
+    fun theUsersOwnKoreanRepeatedBackIsDropped() {
+        // The loop as it appeared: the model heard the app's Korean and "translated" it to itself.
+        assertTrue(CaptionFilter.shouldDrop("오늘 날씨가 좋네요", "오늘 날씨가 좋네요"))
+        assertTrue(CaptionFilter.shouldDrop("오늘 날씨가 좋네요", ""))
+    }
+
+    @Test
+    fun aRealTranslationKeepsItsCaption() {
+        assertFalse(CaptionFilter.shouldDrop("東京はどこですか", "도쿄는 어디에 있나요?"))
+        assertFalse(CaptionFilter.shouldDrop("Where is the station?", "역이 어디에 있나요?"))
+        assertFalse(CaptionFilter.shouldDrop("", "안녕하세요"))
+    }
+}

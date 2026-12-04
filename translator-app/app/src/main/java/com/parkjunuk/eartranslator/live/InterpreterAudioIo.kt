@@ -8,9 +8,11 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The earbud interpreter's two audio paths.
@@ -29,6 +31,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * [muted] drops microphone chunks without closing the device (the push-to-talk button uses it so
  * the live interpreter does not translate my own Korean into the earbud).
+ *
+ * The echo gate is the second, continuous reason to drop microphone chunks: while a translation is
+ * queued or playing, and for [AudioRouting.HEADSET_ECHO_TAIL_MS] / [AudioRouting.SPEAKER_ECHO_TAIL_MS]
+ * after it, the microphone is still hearing the app's own Korean and must not forward it. Silence of
+ * the same length is sent instead of nothing, so the server keeps seeing a live stream at real-time
+ * pace and its voice-activity detector never mistakes the gap for the end of the conversation.
  */
 class InterpreterAudioIo(
     private val context: Context,
@@ -42,6 +50,9 @@ class InterpreterAudioIo(
 
         /** 100 ms of 16 kHz mono PCM16: 1,600 samples, 3,200 bytes per Live frame. */
         private const val CHUNK_SAMPLES = 1_600
+
+        /** How often the echo tail is re-read while running, in case earbuds come or go. */
+        private const val ROUTING_REFRESH_MS = 1_000L
     }
 
     val sampleRate: Int get() = INPUT_RATE
@@ -59,6 +70,23 @@ class InterpreterAudioIo(
         Thread(runnable, "ear-interpreter-playback").apply { isDaemon = true }
     }
     private var focusRequest: android.media.AudioFocusRequest? = null
+
+    /** Chunks handed to [play] that have not finished being written yet. */
+    private val pendingPlayback = AtomicInteger(0)
+
+    /** Elapsed realtime of the last finished write; the echo tail counts from here. */
+    @Volatile
+    private var lastPlaybackEndAtMillis = 0L
+
+    /** Tail for the current output: long on the phone speaker, short in an earbud. */
+    @Volatile
+    private var echoTailMillis = AudioRouting.SPEAKER_ECHO_TAIL_MS
+
+    @Volatile
+    private var lastRoutingReadMillis = 0L
+
+    @Volatile
+    private var gateLogged = false
 
     @SuppressLint("MissingPermission")
     fun startCapture() {
@@ -100,6 +128,7 @@ class InterpreterAudioIo(
             onError("마이크 녹음을 시작하지 못했습니다: ${started.exceptionOrNull()?.message}")
             return
         }
+        refreshEchoTail(SystemClock.elapsedRealtime())
         requestAudioFocus()
         val thread = Thread({ captureLoop(created) }, "ear-interpreter-mic").apply { isDaemon = true }
         captureThread = thread
@@ -119,6 +148,21 @@ class InterpreterAudioIo(
                 continue
             }
             if (muted) continue
+            val now = SystemClock.elapsedRealtime()
+            if (EchoGate.shouldMute(now, lastPlaybackEndAtMillis, pendingPlayback.get(), echoTailMillis)) {
+                // Sending silence keeps the 100 ms stream ticking without feeding the app's own voice
+                // back to the server.
+                if (!gateLogged) {
+                    gateLogged = true
+                    Log.i(TAG, "echo gate closed (tail ${echoTailMillis}ms)")
+                }
+                onChunk(ByteArray(read * 2))
+                continue
+            }
+            if (gateLogged) {
+                gateLogged = false
+                Log.i(TAG, "echo gate open")
+            }
             for (index in 0 until read) {
                 val value = samples[index].toInt()
                 bytes[index * 2] = (value and 0xFF).toByte()
@@ -144,11 +188,25 @@ class InterpreterAudioIo(
     fun play(pcm: ByteArray) {
         if (pcm.isEmpty()) return
         val output = ensureTrack() ?: return
-        playback.execute {
-            runCatching {
-                if (output.playState != AudioTrack.PLAYSTATE_PLAYING) output.play()
-                output.write(pcm, 0, pcm.size)
-            }.onFailure { Log.w(TAG, "AudioTrack write failed: ${it.message}") }
+        refreshEchoTail(SystemClock.elapsedRealtime())
+        pendingPlayback.incrementAndGet()
+        val queued = runCatching {
+            playback.execute {
+                try {
+                    if (output.playState != AudioTrack.PLAYSTATE_PLAYING) output.play()
+                    output.write(pcm, 0, pcm.size)
+                } catch (error: Throwable) {
+                    Log.w(TAG, "AudioTrack write failed: ${error.message}")
+                } finally {
+                    lastPlaybackEndAtMillis = SystemClock.elapsedRealtime()
+                    pendingPlayback.decrementAndGet()
+                }
+            }
+        }
+        if (queued.isFailure) {
+            // The session was released under a late frame: nothing will play, so nothing to gate.
+            pendingPlayback.decrementAndGet()
+            Log.w(TAG, "playback rejected: ${queued.exceptionOrNull()?.message}")
         }
     }
 
@@ -169,7 +227,18 @@ class InterpreterAudioIo(
             runCatching { output.release() }
         }
         track = null
+        pendingPlayback.set(0)
+        lastPlaybackEndAtMillis = 0L
+        gateLogged = false
         playback.shutdownNow()
+    }
+
+    /** Re-reads the output type so the echo tail matches where the translation is going. */
+    private fun refreshEchoTail(nowMillis: Long) {
+        if (nowMillis - lastRoutingReadMillis < ROUTING_REFRESH_MS) return
+        lastRoutingReadMillis = nowMillis
+        echoTailMillis = runCatching { AudioRouting.echoTailMillis(context) }
+            .getOrDefault(AudioRouting.SPEAKER_ECHO_TAIL_MS)
     }
 
     private fun ensureTrack(): AudioTrack? {

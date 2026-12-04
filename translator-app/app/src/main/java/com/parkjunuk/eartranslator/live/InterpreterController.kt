@@ -33,7 +33,7 @@ object InterpreterController : InterpreterSession.Listener {
 
     data class UiState(
         val phase: Phase = Phase.IDLE,
-        val status: String = "대기 중",
+        val status: String = "꺼짐",
         val running: Boolean = false,
         val engine: AiEngine = AiEngine.GEMINI,
         val listen: ListenLanguage = ListenLanguage.AUTO,
@@ -156,7 +156,7 @@ object InterpreterController : InterpreterSession.Listener {
             it.copy(
                 running = false,
                 phase = Phase.IDLE,
-                status = "대기 중",
+                status = "꺼짐",
                 original = "",
                 translation = "",
                 pttRecording = false,
@@ -340,12 +340,22 @@ object InterpreterController : InterpreterSession.Listener {
 
     override fun onOriginalDelta(text: String) {
         original.append(text)
-        _state.update { it.copy(original = original.toString().trimStart()) }
+        val shown = original.toString().trimStart()
+        _state.update {
+            // A Korean "original" is the phone microphone hearing the app's own translation, and
+            // filler is the model announcing itself: neither belongs in the subtitle row.
+            it.copy(
+                original = if (CaptionFilter.isMostlyKorean(shown) || CaptionFilter.isFiller(shown)) "" else shown,
+            )
+        }
     }
 
     override fun onTranslationDelta(text: String) {
         translation.append(text)
-        _state.update { it.copy(translation = translation.toString().trimStart()) }
+        val shown = translation.toString().trimStart()
+        _state.update {
+            it.copy(translation = if (CaptionFilter.isFiller(shown)) "" else shown)
+        }
     }
 
     override fun onTurnFinished() {
@@ -361,6 +371,12 @@ object InterpreterController : InterpreterSession.Listener {
         val korean = translation.toString().trim()
         clearBuffers()
         if (spoken.isBlank() && korean.isBlank()) {
+            _state.update { it.copy(original = "", translation = "") }
+            return
+        }
+        if (CaptionFilter.shouldDrop(spoken, korean)) {
+            // The loop of 1.0.0 showed up here as "대기 중입니다" or the user's own Korean repeated
+            // back; keep it out of the history entirely.
             _state.update { it.copy(original = "", translation = "") }
             return
         }
