@@ -42,6 +42,12 @@ sealed interface InterpreterEvent {
 
     /** The model withdrew a tool call before the app answered it. */
     data class ToolCallCancellation(val ids: List<String>) : InterpreterEvent
+
+    /**
+     * 1.0.9: `usageMetadata` of a turn the server priced itself (audio and text tokens apart).
+     * The balance card prefers this over its own per-second estimate.
+     */
+    data class Usage(val usage: UsageTracker.TokenUsage) : InterpreterEvent
 }
 
 /** One function call the server asks the app to run. */
@@ -315,6 +321,9 @@ object GeminiInterpreterProtocol {
             return listOf(InterpreterEvent.Error(error.optString("message"), error.toString()))
         }
         val events = mutableListOf<InterpreterEvent>()
+        parseUsageMetadata(message.optJSONObject("usageMetadata"))?.let {
+            events += InterpreterEvent.Usage(it)
+        }
         if (message.has("setupComplete")) events += InterpreterEvent.SetupComplete
         message.optJSONObject("sessionResumptionUpdate")
             ?.optString("newHandle")
@@ -373,6 +382,78 @@ object GeminiInterpreterProtocol {
         }
         if (serverContent.optBoolean("turnComplete", false)) events += InterpreterEvent.TurnComplete
         return events
+    }
+
+    /**
+     * `usageMetadata` of one Live turn (or of one REST answer) as token counts per modality.
+     *
+     * The Live API reports `promptTokenCount` / `responseTokenCount` with `promptTokensDetails[]` /
+     * `responseTokensDetails[]` carrying the modality of each slice; a REST answer reports only the
+     * totals. Without the details the whole prompt counts as audio input and the whole answer as
+     * audio output, which is what a live conversation is made of; the REST callers price by their
+     * own table instead. `null` when the object holds no token count at all.
+     */
+    fun parseUsageMetadata(usage: JSONObject?): UsageTracker.TokenUsage? {
+        if (usage == null) return null
+        val prompt = usage.optLong("promptTokenCount", 0L)
+        val response = usage.optLong("responseTokenCount", 0L)
+            .takeIf { it > 0L } ?: usage.optLong("candidatesTokenCount", 0L)
+        val cached = usage.optLong("cachedContentTokenCount", 0L)
+        if (prompt <= 0L && response <= 0L && cached <= 0L) return null
+
+        var inputAudio = 0L
+        var inputText = 0L
+        var sawPromptDetails = false
+        val promptDetails = usage.optJSONArray("promptTokensDetails")
+        if (promptDetails != null) {
+            for (index in 0 until promptDetails.length()) {
+                val entry = promptDetails.optJSONObject(index) ?: continue
+                val count = entry.optLong("tokenCount", 0L)
+                if (count <= 0L) continue
+                sawPromptDetails = true
+                if (entry.optString("modality").uppercase() == "AUDIO") {
+                    inputAudio += count
+                } else {
+                    inputText += count
+                }
+            }
+        }
+        if (!sawPromptDetails) {
+            inputAudio = prompt
+        } else if (prompt > inputAudio + inputText) {
+            // Whatever the details did not classify still came in on the prompt.
+            inputText += prompt - inputAudio - inputText
+        }
+
+        var outputAudio = 0L
+        var outputText = 0L
+        var sawResponseDetails = false
+        val responseDetails = usage.optJSONArray("responseTokensDetails")
+        if (responseDetails != null) {
+            for (index in 0 until responseDetails.length()) {
+                val entry = responseDetails.optJSONObject(index) ?: continue
+                val count = entry.optLong("tokenCount", 0L)
+                if (count <= 0L) continue
+                sawResponseDetails = true
+                if (entry.optString("modality").uppercase() == "AUDIO") {
+                    outputAudio += count
+                } else {
+                    outputText += count
+                }
+            }
+        }
+        if (!sawResponseDetails) outputAudio = response
+
+        // The cached slice is already part of the prompt above and is priced separately, so it is
+        // taken out of the text side to keep one token from being paid for twice.
+        val cachedFromText = minOf(cached, inputText)
+        return UsageTracker.TokenUsage(
+            inputAudioTokens = inputAudio,
+            inputTextTokens = inputText - cachedFromText,
+            cachedInputTokens = cached,
+            outputAudioTokens = outputAudio,
+            outputTextTokens = outputText,
+        )
     }
 
     const val ENDPOINT =

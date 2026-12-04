@@ -1,5 +1,8 @@
 package com.parkjunuk.eartranslator.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -58,6 +61,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -70,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.parkjunuk.eartranslator.live.InterpreterController
 import com.parkjunuk.eartranslator.live.KeyCheck
+import com.parkjunuk.eartranslator.live.UsageTracker
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
@@ -1332,6 +1337,13 @@ private fun SettingsSheet(
     var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
+    // 1.0.9: the charge the user typed in and the app's own estimate since the last reset.
+    var geminiCharge by remember { mutableStateOf(prefs.chargeUsd(AiEngine.GEMINI)) }
+    var openAiCharge by remember { mutableStateOf(prefs.chargeUsd(AiEngine.OPENAI)) }
+    var geminiUsed by remember { mutableStateOf(prefs.usedUsd(AiEngine.GEMINI)) }
+    var openAiUsed by remember { mutableStateOf(prefs.usedUsd(AiEngine.OPENAI)) }
+    val context = LocalContext.current
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1493,6 +1505,30 @@ private fun SettingsSheet(
             Text(message, fontSize = 12.sp, color = EarPalette.TextSecondary)
         }
 
+        // 💳 예상 잔액 · 사용량 (1.0.9): right under the key and its 확인 row, where the user looks
+        // after the provider told him the credit was low.
+        UsageBalanceCard(
+            active = engine,
+            geminiCharge = geminiCharge,
+            geminiUsed = geminiUsed,
+            openAiCharge = openAiCharge,
+            openAiUsed = openAiUsed,
+            onCharge = { target, value ->
+                prefs.setChargeUsd(target, value)
+                if (target == AiEngine.GEMINI) geminiCharge = value else openAiCharge = value
+            },
+            onReset = { target ->
+                prefs.resetUsage(target)
+                if (target == AiEngine.GEMINI) geminiUsed = 0.0 else openAiUsed = 0.0
+            },
+            onOpenBilling = { target ->
+                openBillingPage(
+                    context,
+                    if (target == AiEngine.GEMINI) GEMINI_BILLING_URL else OPENAI_BILLING_URL,
+                )
+            },
+        )
+
         HorizontalDivider(Modifier.padding(vertical = 4.dp), color = EarPalette.Border)
 
         FlowRowLabel("상대 말 → 한국어")
@@ -1570,4 +1606,227 @@ private fun KeyField(
             }) { Text(if (saved) "저장됨" else "저장", fontSize = 12.sp) }
         },
     )
+}
+
+// ── 💳 예상 잔액 · 사용량 (1.0.9) ──────────────────────────────────────────────
+
+/** Where each provider's own billing page lives: the only place the real number is. */
+private const val GEMINI_BILLING_URL = "https://aistudio.google.com/spend"
+private const val OPENAI_BILLING_URL =
+    "https://platform.openai.com/settings/organization/billing/overview"
+
+/** The balance page opens in whatever the phone uses for links, like any other link. */
+private fun openBillingPage(context: Context, url: String) {
+    runCatching {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+    }
+}
+
+/** What the charge field shows for a stored amount: "10" rather than "10.0". */
+private fun chargeUsdInput(charge: Double?): String {
+    if (charge == null) return ""
+    return if (charge == Math.floor(charge) && !charge.isInfinite()) {
+        charge.toLong().toString()
+    } else {
+        charge.toString()
+    }
+}
+
+/**
+ * The 💳 card of 1.0.9: the amount the user typed in on each provider's site, what the app
+ * estimates it spent, what is left of the charge, a reset for when he tops up again, and the way
+ * to the provider's own billing page.
+ *
+ * Both providers are on the card at once — the interpreter can be switched between them in the
+ * chips just above, so hiding one behind the current engine would hide the number he came to
+ * check — and the one in use is marked rather than merged into a total.
+ */
+@Composable
+private fun UsageBalanceCard(
+    active: AiEngine,
+    geminiCharge: Double?,
+    geminiUsed: Double,
+    openAiCharge: Double?,
+    openAiUsed: Double,
+    onCharge: (AiEngine, Double?) -> Unit,
+    onReset: (AiEngine) -> Unit,
+    onOpenBilling: (AiEngine) -> Unit,
+) {
+    SurfaceCard(radius = 16.dp) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "💳 예상 잔액 · 사용량",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = EarPalette.TextPrimary,
+                )
+                Spacer(Modifier.weight(1f))
+                Text("추정치", fontSize = 10.sp, color = EarPalette.TextTertiary)
+            }
+            BalanceEngineBlock(
+                engine = AiEngine.GEMINI,
+                title = "Gemini",
+                active = active == AiEngine.GEMINI,
+                charge = geminiCharge,
+                used = geminiUsed,
+                onCharge = { value -> onCharge(AiEngine.GEMINI, value) },
+                onReset = { onReset(AiEngine.GEMINI) },
+                onOpenBilling = { onOpenBilling(AiEngine.GEMINI) },
+            )
+            HorizontalDivider(color = EarPalette.Border)
+            BalanceEngineBlock(
+                engine = AiEngine.OPENAI,
+                title = "OpenAI",
+                active = active == AiEngine.OPENAI,
+                charge = openAiCharge,
+                used = openAiUsed,
+                onCharge = { value -> onCharge(AiEngine.OPENAI, value) },
+                onReset = { onReset(AiEngine.OPENAI) },
+                onOpenBilling = { onOpenBilling(AiEngine.OPENAI) },
+            )
+            Text(
+                "정확한 실시간 잔액은 각사 정책상 API로 제공되지 않아, 이 앱의 사용량으로 계산한 추정치입니다.",
+                fontSize = 10.sp,
+                lineHeight = 14.sp,
+                color = EarPalette.TextTertiary,
+            )
+        }
+    }
+}
+
+/** One provider's row of the 💳 card: charge, estimate, what is left, reset, billing link. */
+@Composable
+private fun BalanceEngineBlock(
+    engine: AiEngine,
+    title: String,
+    active: Boolean,
+    charge: Double?,
+    used: Double,
+    onCharge: (Double?) -> Unit,
+    onReset: () -> Unit,
+    onOpenBilling: () -> Unit,
+) {
+    // The field starts from what is saved; saving or clearing it re-reads the stored amount.
+    var text by remember(charge) { mutableStateOf(chargeUsdInput(charge)) }
+    var note by remember(engine) { mutableStateOf<String?>(null) }
+
+    val remaining = UsageTracker.remainingUsd(charge, used)
+    val over = UsageTracker.overCharge(charge, used)
+
+    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                title,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) EarPalette.PrimaryDeep else EarPalette.TextSecondary,
+            )
+            if (active) {
+                Spacer(Modifier.width(6.dp))
+                Pill("사용 중", EarPalette.PrimarySoft, EarPalette.PrimaryDeep, fontSize = 9.5.sp)
+            }
+        }
+
+        OutlinedTextField(
+            value = text,
+            onValueChange = { input ->
+                // Digits, one dollar sign, one decimal point: anything else cannot be a charge.
+                val cleaned = input.filter { it.isDigit() || it == '.' || it == '$' || it == ',' }
+                if (cleaned.count { it == '.' } <= 1 && cleaned.count { it == '$' } <= 1) {
+                    text = cleaned
+                    note = null
+                }
+            },
+            label = { Text("충전한 금액 (USD)", fontSize = 12.sp) },
+            placeholder = { Text("충전액 미입력 (예: 10)", fontSize = 12.sp) },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.fillMaxWidth(),
+            trailingIcon = {
+                TextButton(
+                    onClick = {
+                        val trimmed = text.trim()
+                        if (trimmed.isEmpty()) {
+                            onCharge(null)
+                            note = "충전액을 지웠습니다"
+                        } else {
+                            val parsed = UsageTracker.parseCharge(trimmed)
+                            if (parsed == null) {
+                                note = "숫자로 입력해 주세요 (예: 10)"
+                            } else {
+                                onCharge(parsed)
+                                note = "저장됨"
+                            }
+                        }
+                    },
+                ) { Text("저장", fontSize = 12.sp) }
+            },
+        )
+
+        BalanceLine("앱 추정 사용액", UsageTracker.formatUsdWithKrw(used))
+        BalanceLine(
+            label = "남은 예상 잔액",
+            value = when {
+                charge == null -> "충전액 미입력"
+                over -> "초과 " + UsageTracker.formatUsd(used - charge)
+                else -> UsageTracker.formatUsd(remaining ?: 0.0)
+            },
+            valueColor = when {
+                charge == null -> EarPalette.TextTertiary
+                over -> EarPalette.Danger
+                else -> EarPalette.TealInk
+            },
+        )
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SmallOutlineButton("초기화") {
+                onReset()
+                note = "사용액을 0으로 되돌렸습니다"
+            }
+            SmallOutlineButton("공식 잔액 확인 ↗") { onOpenBilling() }
+        }
+
+        note?.let { message ->
+            Text(message, fontSize = 10.sp, color = EarPalette.TealInk)
+        }
+    }
+}
+
+/** One "label … value" line of the 💳 card, aligned to the right edge. */
+@Composable
+private fun BalanceLine(
+    label: String,
+    value: String,
+    valueColor: Color = EarPalette.TextPrimary,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, fontSize = 11.sp, color = EarPalette.TextTertiary)
+        Spacer(Modifier.weight(1f))
+        Text(
+            value,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = valueColor,
+            textAlign = TextAlign.End,
+        )
+    }
+}
+
+/** The small bordered button the 💳 card's 초기화 and 잔액 확인 rows use. */
+@Composable
+private fun SmallOutlineButton(text: String, onClick: () -> Unit) {
+    OutlinedButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+        modifier = Modifier.height(32.dp),
+    ) { Text(text, fontSize = 11.5.sp) }
 }

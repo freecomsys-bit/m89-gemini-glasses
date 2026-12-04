@@ -43,6 +43,12 @@ sealed interface OpenAiInterpreterEvent {
 
     data class ServerError(val message: String, val param: String?, val code: String?) :
         OpenAiInterpreterEvent
+
+    /**
+     * 1.0.9: `response.done`'s `usage` — the tokens the server actually billed for the turn.
+     * Sent just before [ResponseDone]; the balance card prices this instead of its own estimate.
+     */
+    data class Usage(val usage: UsageTracker.TokenUsage) : OpenAiInterpreterEvent
 }
 
 /**
@@ -336,7 +342,12 @@ object OpenAiInterpreterProtocol {
                         ?.let { events += OpenAiInterpreterEvent.Audio(it) }
                 }
             }
-            "response.done" -> events += OpenAiInterpreterEvent.ResponseDone
+            "response.done" -> {
+                parseUsage(message.optJSONObject("response")?.optJSONObject("usage"))?.let {
+                    events += OpenAiInterpreterEvent.Usage(it)
+                }
+                events += OpenAiInterpreterEvent.ResponseDone
+            }
             "response.function_call_arguments.done" -> {
                 val name = message.optString("name")
                 val callId = message.optString("call_id")
@@ -358,5 +369,40 @@ object OpenAiInterpreterProtocol {
             }
         }
         return events
+    }
+
+    /**
+     * `response.usage` of one Realtime turn as token counts per kind.
+     *
+     * GA reports `input_tokens` / `output_tokens` with `input_token_details.audio_tokens`,
+     * `.text_tokens` and `.cached_tokens`, and `output_token_details.audio_tokens` /
+     * `.text_tokens`. Without the details the whole input is audio (a realtime turn is microphone
+     * audio) and the whole output is audio (the model speaks). `null` when nothing was reported.
+     */
+    fun parseUsage(usage: JSONObject?): UsageTracker.TokenUsage? {
+        if (usage == null) return null
+        val input = usage.optLong("input_tokens", 0L)
+        val output = usage.optLong("output_tokens", 0L)
+        if (input <= 0L && output <= 0L) return null
+
+        val inputDetails = usage.optJSONObject("input_token_details")
+        val outputDetails = usage.optJSONObject("output_token_details")
+        val cached = inputDetails?.optLong("cached_tokens", 0L) ?: 0L
+        var textIn = inputDetails?.optLong("text_tokens", 0L) ?: 0L
+        val audioOut = outputDetails?.optLong("audio_tokens", 0L) ?: 0L
+        val textOut = outputDetails?.optLong("text_tokens", 0L) ?: 0L
+
+        // No split at all: everything came in as microphone audio and was spoken back.
+        val inputAudio = if (inputDetails == null) input else inputDetails.optLong("audio_tokens", 0L)
+        val outputAudio = if (outputDetails == null) output else audioOut
+        val outputText = if (outputDetails == null) 0L else textOut
+
+        return UsageTracker.TokenUsage(
+            inputAudioTokens = inputAudio,
+            inputTextTokens = maxOf(0L, textIn - cached),
+            cachedInputTokens = cached,
+            outputAudioTokens = outputAudio,
+            outputTextTokens = outputText,
+        )
     }
 }

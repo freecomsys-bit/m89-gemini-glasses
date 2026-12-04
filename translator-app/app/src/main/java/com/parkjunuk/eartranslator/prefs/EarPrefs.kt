@@ -207,6 +207,63 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { OneTouchMode.valueOf(str("one_touch_mode") ?: "") }
             .getOrDefault(OneTouchMode.GENERAL)
         set(value) = write { putString("one_touch_mode", value.name) }
+
+    // ── 1.0.9: the estimated balance card ────────────────────────────────────
+    //
+    // Neither provider tells an ordinary API key what is left, so the app keeps two numbers per
+    // provider: the amount the user typed in when topping up (null until they enter one) and the
+    // app's own running estimate of what has been spent since. The estimate is stored in
+    // micro-dollars (a Long) so a hundred short calls do not drift the way repeated Double math on
+    // a text preference would.
+
+    private fun chargeKey(engine: AiEngine): String = when (engine) {
+        AiEngine.GEMINI -> "gemini_charge_usd"
+        AiEngine.OPENAI -> "openai_charge_usd"
+    }
+
+    private fun usedKey(engine: AiEngine): String = when (engine) {
+        AiEngine.GEMINI -> "gemini_used_micro_usd"
+        AiEngine.OPENAI -> "openai_used_micro_usd"
+    }
+
+    /** The top-up amount the user entered, or null when the field has never been filled in. */
+    fun chargeUsd(engine: AiEngine): Double? = runCatching {
+        if (!prefs.contains(chargeKey(engine))) null else {
+            prefs.getString(chargeKey(engine), null)?.toDoubleOrNull()
+        }
+    }.getOrNull()
+
+    /** Stores the top-up amount; a blank field (null) removes it again. */
+    fun setChargeUsd(engine: AiEngine, value: Double?) = write {
+        val safe = value?.takeIf { it.isFinite() && it >= 0.0 }
+        if (safe == null) remove(chargeKey(engine)) else putString(chargeKey(engine), safe.toString())
+    }
+
+    /** What the app estimates it has spent on [engine] since the last reset. */
+    fun usedUsd(engine: AiEngine): Double {
+        val micros = runCatching { prefs.getLong(usedKey(engine), 0L) }.getOrDefault(0L)
+        return micros / 1_000_000.0
+    }
+
+    /**
+     * Adds one estimate to the saved total. Called from the live sessions' periodic flush and from
+     * the one-shot translation and photo analysis, so it is synchronized and ignores nonsense.
+     */
+    @Synchronized
+    fun addUsage(engine: AiEngine, usd: Double) {
+        if (usd.isNaN() || usd.isInfinite() || usd <= 0.0) return
+        val key = usedKey(engine)
+        val current = runCatching { prefs.getLong(key, 0L) }.getOrDefault(0L)
+        val added = (usd * 1_000_000.0).toLong()
+        write { putLong(key, (current + added).coerceAtLeast(0L)) }
+    }
+
+    /**
+     * Starts the estimate over: the user topped up on the provider's site and types the new amount,
+     * or set the counter back to zero to match what the billing page shows.
+     */
+    @Synchronized
+    fun resetUsage(engine: AiEngine) = write { putLong(usedKey(engine), 0L) }
 }
 
 /**

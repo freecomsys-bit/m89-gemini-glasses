@@ -190,6 +190,49 @@ class GeminiInterpreterProtocolTest {
     }
 
     @Test
+    fun aPricedTurnReportsItsAudioAndTextTokens() {
+        val raw = """{"usageMetadata":{"promptTokenCount":400,"responseTokenCount":300,
+            "promptTokensDetails":[{"modality":"AUDIO","tokenCount":380},{"modality":"TEXT","tokenCount":20}],
+            "responseTokensDetails":[{"modality":"AUDIO","tokenCount":300}]},
+            "serverContent":{"turnComplete":true}}"""
+        val events = GeminiInterpreterProtocol.parseServerMessage(raw)!!
+        val usage = (events[0] as InterpreterEvent.Usage).usage
+        assertEquals(380L, usage.inputAudioTokens)
+        assertEquals(20L, usage.inputTextTokens)
+        assertEquals(300L, usage.outputAudioTokens)
+        assertEquals(0L, usage.outputTextTokens)
+        assertEquals(InterpreterEvent.TurnComplete, events[1])
+    }
+
+    @Test
+    fun usageWithoutAModalitySplitCountsEverythingAsAudio() {
+        val usage = GeminiInterpreterProtocol.parseUsageMetadata(
+            JSONObject("""{"promptTokenCount":120,"candidatesTokenCount":80}"""),
+        )!!
+        assertEquals(120L, usage.inputAudioTokens)
+        assertEquals(80L, usage.outputAudioTokens)
+        assertEquals(0L, usage.inputTextTokens)
+    }
+
+    @Test
+    fun cachedPromptTokensAreTakenOutOfTheTextSide() {
+        val usage = GeminiInterpreterProtocol.parseUsageMetadata(
+            JSONObject(
+                """{"promptTokenCount":1000,"cachedContentTokenCount":400,
+                    "promptTokensDetails":[{"modality":"TEXT","tokenCount":1000}]}""",
+            ),
+        )!!
+        assertEquals(600L, usage.inputTextTokens)
+        assertEquals(400L, usage.cachedInputTokens)
+    }
+
+    @Test
+    fun aFrameWithoutTokenCountsHasNoUsageEvent() {
+        val events = GeminiInterpreterProtocol.parseServerMessage("""{"usageMetadata":{}}""")!!
+        assertTrue(events.none { it is InterpreterEvent.Usage })
+    }
+
+    @Test
     fun aServerErrorIsTheOnlyEventOfItsFrame() {
         val events = GeminiInterpreterProtocol.parseServerMessage(
             """{"error":{"code":1007,"message":"invalid argument"}}""",

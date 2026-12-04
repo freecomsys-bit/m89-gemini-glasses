@@ -138,6 +138,38 @@ class OpenAiInterpreterProtocolTest {
     }
 
     @Test
+    fun aFinishedResponseCarriesTheTokensItBilled() {
+        val raw = """{"type":"response.done","response":{"usage":{
+            "input_tokens":1000,"output_tokens":500,
+            "input_token_details":{"audio_tokens":900,"text_tokens":100,"cached_tokens":40},
+            "output_token_details":{"audio_tokens":500}}}}"""
+        val events = OpenAiInterpreterProtocol.parseServerMessage(raw)!!
+        val usage = (events[0] as OpenAiInterpreterEvent.Usage).usage
+        assertEquals(900L, usage.inputAudioTokens)
+        assertEquals(60L, usage.inputTextTokens)
+        assertEquals(40L, usage.cachedInputTokens)
+        assertEquals(500L, usage.outputAudioTokens)
+        assertEquals(OpenAiInterpreterEvent.ResponseDone, events[1])
+    }
+
+    @Test
+    fun aUsageWithoutDetailsCountsTheWholeTurnAsAudio() {
+        val usage = OpenAiInterpreterProtocol.parseUsage(
+            JSONObject("""{"input_tokens":240,"output_tokens":120}"""),
+        )!!
+        assertEquals(240L, usage.inputAudioTokens)
+        assertEquals(120L, usage.outputAudioTokens)
+        assertEquals(0L, usage.inputTextTokens)
+    }
+
+    @Test
+    fun aFinishedResponseWithoutUsageAddsNoUsageEvent() {
+        val events = OpenAiInterpreterProtocol.parseServerMessage("""{"type":"response.done"}""")!!
+        assertEquals(1, events.size)
+        assertEquals(OpenAiInterpreterEvent.ResponseDone, events[0])
+    }
+
+    @Test
     fun aFinishedResponseEndsTheSubtitlePair() {
         val events = OpenAiInterpreterProtocol.parseServerMessage("""{"type":"response.done"}""")!!
         assertEquals(OpenAiInterpreterEvent.ResponseDone, events[0])

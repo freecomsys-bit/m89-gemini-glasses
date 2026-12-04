@@ -1,7 +1,9 @@
 package com.parkjunuk.eartranslator.live
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import java.util.Collections
@@ -40,6 +42,12 @@ class OpenAiInterpreterSession(
         private const val TAG = "OpenAiInterpreter"
         private const val SETUP_TIMEOUT_MS = 20_000L
         private const val MAX_RECONNECTS = 6
+
+        /**
+         * 1.0.9: how often the running estimate is written to the saved total while listening, so
+         * an app that is killed mid-session still shows what it spent.
+         */
+        private const val USAGE_FLUSH_MS = 30_000L
     }
 
     private val appContext: Context = context.applicationContext
@@ -62,6 +70,13 @@ class OpenAiInterpreterSession(
     private var modelIndex = 0
     private var muted = false
     private var setupWatchdog: Job? = null
+
+    // ── 1.0.9: what this session spent ──────────────────────────────────────
+    /** Microphone seconds in, model speech seconds out, measured by the session itself. */
+    private val usageMeter = LiveUsageMeter()
+    /** True once a `response.done` reported `usage`: its token prices replace the estimate. */
+    private var sawTokenUsage = false
+    private var usageFlusher: Job? = null
     /** Tool calls already being answered, so a repeated call is not photographed twice. */
     private val photoCallsInFlight: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
@@ -101,6 +116,7 @@ class OpenAiInterpreterSession(
         ready = false
         setupWatchdog?.cancel()
         setupWatchdog = null
+        stopUsageTracking()
         resampler.reset()
         val current = socket
         socket = null
@@ -114,6 +130,10 @@ class OpenAiInterpreterSession(
     override fun setMuted(muted: Boolean) {
         this.muted = muted
         audio?.muted = muted
+        // A muted microphone sends nothing, so it is not billed: close or reopen the segment.
+        if (muted) usageMeter.pauseSegment(SystemClock.elapsedRealtime()) else if (ready) {
+            usageMeter.startSegment(SystemClock.elapsedRealtime())
+        }
     }
 
     override fun sendText(text: String) {
@@ -226,8 +246,12 @@ class OpenAiInterpreterSession(
                     audio?.noteTranslationDelta(event.text)
                     listener.onTranslationDelta(event.text)
                 }
-                is OpenAiInterpreterEvent.Audio -> audio?.play(event.pcm)
+                is OpenAiInterpreterEvent.Audio -> {
+                    usageMeter.addOutputPcm(event.pcm.size)
+                    audio?.play(event.pcm)
+                }
                 is OpenAiInterpreterEvent.FunctionCall -> runToolCall(event)
+                is OpenAiInterpreterEvent.Usage -> onTokenUsage(event.usage)
                 OpenAiInterpreterEvent.ResponseDone -> {
                     // 1.0.4: in the dual-ear mode this releases the line still waiting for its ear.
                     audio?.finishUtterance()
@@ -387,6 +411,8 @@ class OpenAiInterpreterSession(
             current.muted = muted
             current.startCapture()
         }
+        usageMeter.startSegment(SystemClock.elapsedRealtime())
+        startUsageFlush()
         setState(InterpreterSession.State.LISTENING, "듣고 있어요")
     }
 
@@ -418,6 +444,10 @@ class OpenAiInterpreterSession(
 
     private fun reconnectOrFail(reason: String) {
         ready = false
+        // The microphone stops with the socket: the running estimate is settled and the segment
+        // stays closed until the next session completes.
+        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
+        settleUsage()
         val current = socket
         socket = null
         runCatching { current?.cancel() }
@@ -461,6 +491,8 @@ class OpenAiInterpreterSession(
         if (modelIndex >= modelChain.lastIndex) return false
         modelIndex++
         ready = false
+        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
+        settleUsage()
         val current = socket
         socket = null
         runCatching { current?.close(1000, "model retry") }
@@ -491,6 +523,7 @@ class OpenAiInterpreterSession(
         ready = false
         setupWatchdog?.cancel()
         setupWatchdog = null
+        stopUsageTracking()
         val current = socket
         socket = null
         runCatching { current?.cancel() }
@@ -503,5 +536,51 @@ class OpenAiInterpreterSession(
     private fun setState(next: InterpreterSession.State, detail: String) {
         state = next
         listener.onState(next, detail)
+    }
+
+    // ── 1.0.9: usage and its estimate ────────────────────────────────────────
+
+    /**
+     * One turn the server priced itself. Its tokens are added to the saved total and from then on
+     * the session is billed by what it reports, not by the per-second guess, so the two are never
+     * added for the same audio.
+     */
+    private fun onTokenUsage(usage: UsageTracker.TokenUsage) {
+        sawTokenUsage = true
+        val usd = UsageTracker.openAiRealtimeCostUsd(usage)
+        if (usd > 0.0) prefs.addUsage(AiEngine.OPENAI, usd)
+    }
+
+    /**
+     * Writes what the microphone and the model's audio have cost since the previous flush. Every
+     * 30 s while listening, and once more when the session ends.
+     */
+    private fun settleUsage() {
+        val sample = usageMeter.sample(SystemClock.elapsedRealtime())
+        if (sawTokenUsage || sample.isEmpty) return
+        val usd = UsageTracker.liveSecondsCostUsd(
+            AiEngine.OPENAI,
+            sample.inputSeconds,
+            sample.outputSeconds,
+        )
+        if (usd > 0.0) prefs.addUsage(AiEngine.OPENAI, usd)
+    }
+
+    private fun startUsageFlush() {
+        usageFlusher?.cancel()
+        usageFlusher = scope.launch {
+            while (true) {
+                delay(USAGE_FLUSH_MS)
+                settleUsage()
+            }
+        }
+    }
+
+    /** Closes the listening segment, saves what it cost, and stops the periodic flush. */
+    private fun stopUsageTracking() {
+        usageMeter.pauseSegment(SystemClock.elapsedRealtime())
+        settleUsage()
+        usageFlusher?.cancel()
+        usageFlusher = null
     }
 }

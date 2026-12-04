@@ -449,6 +449,8 @@ object InterpreterController : InterpreterSession.Listener {
                 }
                 return@launch
             }
+            // 1.0.9: the analysis was one paid REST call; its estimate joins the saved total.
+            prefs.addUsage(prefs.engine, result.costUsd)
             _state.update { it.copy(analyzing = false, analysis = result.text, analysisModel = result.model) }
             // The reading goes to the earbuds (or the speaker) in Korean; the microphone opens again
             // only after it finished, so the live session never hears it.
@@ -662,6 +664,8 @@ object InterpreterController : InterpreterSession.Listener {
                 }
                 return@launch
             }
+            // 1.0.9: one paid translation call; its estimate joins the saved total.
+            prefs.addUsage(prefs.engine, result.costUsd)
             _state.update {
                 it.copy(
                     pttBusy = false,
