@@ -13,7 +13,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 | 항목 | 값 |
 | --- | --- |
 | 앱 이름 | `실시간 통역` |
-| 버전 | `1.0.11` (versionCode 12) — 1.0.0~1.0.10 위에 그대로 덮어쓰기 설치 |
+| 버전 | `1.0.12` (versionCode 13) — 1.0.0~1.0.11 위에 그대로 덮어쓰기 설치 |
 | applicationId | `com.parkjunuk.eartranslator` |
 | 빌드 | `translator-app/` (독립 Gradle 빌드, AGP 9.3.3 / Kotlin 2.4.21) |
 | 서명 | `translator-app/debug.keystore` — `M89 비서`와 **같은 고정 debug 키** |
@@ -22,6 +22,44 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 
 `M89 비서`(`android/CyanBridge`, `com.parkjunuk.m89assistant`)와 applicationId 가 달라 한 폰에
 나란히 설치되고, 서로의 업데이트에 영향을 주지 않습니다.
+
+## 1.0.12 변경 (잡음 필터 · "불확실하면 침묵" · 상황 힌트)
+
+실시간 통역 중 가끔 **아무도 하지 않은 말**이 나오던 문제를 세 갈래로 줄였습니다.
+
+**1) 온디바이스 잡음·묵음 필터 (새 `live/AudioNoiseGate.kt`)**
+- 마이크 100 ms 프레임(PCM16 16 kHz)의 RMS가 **250**(약 -42 dBFS, 방 소음 20~120 과 조용한 말소리
+  400+ 사이) 보다 낮으면, 서버로 보내기 직전에 **같은 길이의 완전 무음**으로 바꿉니다. 소음 대신
+  무음을 보내므로 서버는 100 ms 흐름을 그대로 보면서 조용한 구간을 조용하게 읽습니다.
+- **500 ms 행오버**: 말이 끝난 뒤 500 ms 동안은 게이트를 열어 두어 `...입니다` / `...です` 같은
+  조용한 어미가 잘리지 않습니다. 말이 시작되면 첫 프레임에서 바로 열려 지연이 없습니다.
+- 위치: `InterpreterAudioIo` 캡처 루프에서 **에코 게이트를 통과한 뒤** 전송 직전. 앱이 내는 한국어
+  번역음은 에코 게이트가 먼저 막으므로 게이트를 다시 열지 않습니다.
+
+**2) "불확실하면 침묵" 강화**
+- `InterpreterPrompt.NOISE_RULE` — *배경 잡음·숨소리·기침·짧은 군말·알아들을 수 없는 조각이면
+  단어를 추측하거나 지어내지 말고 완전히 침묵(텍스트·오디오 모두)*, *환각 문장 금지* — 를 엄격
+  규칙(`STRICT`)에 넣어 **실시간 통역 · 동시대화통역 · 짧은 지시문** 모두에 전달합니다. AI 비서
+  지시문은 그대로입니다.
+- OpenAI Realtime `server_vad` **threshold 0.5 → 0.6**: 컵 부딪히는 소리·숨소리·지나가는 차가
+  "번역해야 할 한 턴"으로 잡히지 않게. `prefix_padding_ms` 250, `silence_duration_ms` 350 은 유지해
+  응답 속도는 그대로입니다.
+
+**3) 여행/상황 힌트 프리셋 (새 `prefs/SituationPreset.kt`)**
+- **💬 일반**(기본, 힌트 없음) · **✈️ 여행·공항** · **🍽️ 식당·카페** · **🛍️ 쇼핑·면세** — 한 번
+  누르면 그 상황의 문맥 문장이 지시문에 붙고 `EarPrefs` 에 저장되어 앱을 다시 켜도 유지됩니다.
+- 예: *Context: a restaurant or cafe - ordering, the menu, paying, allergies and seating. Prefer
+  natural restaurant vocabulary, and still translate only what was said: never guess a dish, a price
+  or a request that was not heard.*
+- 적용: Gemini `buildSetup`, OpenAI `buildSessionUpdate`, 그리고 **내 말 통역하기**(`Translator`)의
+  한국어 프롬프트 한 줄(`상황: 식당·카페(주문·메뉴·계산·알레르기·좌석)...`).
+- 화면: 실시간 통역·동시대화통역 탭의 언어 선택 **바로 아래 30 dp 한 줄 칩 4개**(320 dp 폰에서도
+  한 줄: `💬 일반` `✈️ 여행` `🍽️ 식당` `🛍️ 쇼핑`), 설정 시트에는 전체 이름의 **`상황 힌트`** 섹션.
+  세션 중에 바꾸면 언어를 바꿀 때처럼 세션을 다시 엽니다.
+
+- 유닛테스트 **248개** 통과 (1.0.11 의 218개 + 30개: `AudioNoiseGateTest` 14, `InterpreterPromptTest` 9,
+  `OpenAiInterpreterProtocolTest` 2, `GeminiInterpreterProtocolTest` 2, `TranslatorFastPathTest` 3).
+- `versionCode 13` / `versionName 1.0.12`, 같은 debug 키로 서명해 1.0.11 위에 덮어쓰기 설치됩니다.
 
 ## 1.0.11 변경 (Gemini 용량 소진 안내)
 
