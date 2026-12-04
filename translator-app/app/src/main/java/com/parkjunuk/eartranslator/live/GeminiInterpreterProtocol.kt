@@ -133,8 +133,19 @@ object GeminiInterpreterProtocol {
         val resumption = JSONObject()
         resumeHandle?.takeIf { it.isNotBlank() }?.let { resumption.put("handle", it) }
         setup.put("sessionResumption", resumption)
+        // The assistant answers questions about the world, so it gets Google Search grounding. The
+        // interpreter stays tool-free on purpose: a tool would let it act instead of translate.
+        if (mode == AssistantMode.ASSISTANT) {
+            setup.put("tools", assistantTools())
+        }
         return JSONObject().put("setup", setup).toString()
     }
+
+    /**
+     * The tools an AI 비서 session declares. Google Search is what turns "실시간 데이터베이스 접근
+     * 권한이 없어 알려줄 수 없다" into a real answer about today's weather, news or exchange rate.
+     */
+    fun assistantTools(): JSONArray = JSONArray().put(JSONObject().put("googleSearch", JSONObject()))
 
     /** One `realtimeInput.audio` blob: 100 ms of 16 kHz mono PCM16. */
     fun buildAudio(pcm16k: ByteArray): String = JSONObject()

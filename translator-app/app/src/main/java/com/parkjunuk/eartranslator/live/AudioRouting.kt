@@ -124,6 +124,95 @@ object AudioRouting {
      */
     fun earbuds(context: Context): AudioDeviceInfo? = output(context).device
 
+    /** The microphone "내 말 통역하기" records from, and how to name it on screen. */
+    data class Mic(
+        val label: String,
+        /** True when an earbud/headset microphone was found: the phone microphone is not used. */
+        val earbud: Boolean,
+        val bluetooth: Boolean,
+        val device: AudioDeviceInfo?,
+        val type: Int,
+    )
+
+    /**
+     * Chooses the microphone for my own Korean: the connected earbud's when there is one, the
+     * phone's own otherwise. [MicInputPolicy] decides the order; this only reads the platform.
+     */
+    fun micInput(context: Context): Mic {
+        val audio = manager(context)
+        val inputs = runCatching { audio?.getDevices(AudioManager.GET_DEVICES_INPUTS) }
+            .getOrNull()
+            .orEmpty()
+        val index = MicInputPolicy.earIndex(inputs.map { it.type }) ?: return phoneMic()
+        val device = inputs[index]
+        val kind = kindOf(device.type)
+        val fallback = when (kind) {
+            EarOutputKind.BLUETOOTH_SCO, EarOutputKind.BLE_HEADSET -> "블루투스 이어폰"
+            EarOutputKind.WIRED_HEADSET, EarOutputKind.USB_HEADSET -> "유선 이어폰"
+            else -> "이어폰"
+        }
+        return Mic(
+            label = nameOf(context, device).ifBlank { fallback } + " 마이크",
+            earbud = true,
+            bluetooth = kind.bluetooth,
+            device = device,
+            type = device.type,
+        )
+    }
+
+    private fun phoneMic(): Mic =
+        Mic(MicInputPolicy.label(false), earbud = false, bluetooth = false, device = null, type = 0)
+
+    /**
+     * Opens the route an earbud microphone needs and returns true when it is usable.
+     *
+     * A classic (HFP) headset only carries its microphone inside a call: the audio mode is switched
+     * to communication and SCO is started, which is why [closeEarbudMic] must always follow. LE
+     * Audio needs the earbud as the communication device instead. Wired and USB headsets need no
+     * mode change at all; the preferred-device pin is enough.
+     */
+    fun openEarbudMic(context: Context, mic: Mic): Boolean {
+        val audio = manager(context) ?: return false
+        if (mic.device == null) return false
+        return runCatching {
+            when {
+                MicInputPolicy.needsSco(mic.type) -> {
+                    audio.mode = AudioManager.MODE_IN_COMMUNICATION
+                    @Suppress("DEPRECATION")
+                    audio.isSpeakerphoneOn = false
+                    @Suppress("DEPRECATION")
+                    if (!audio.isBluetoothScoOn) {
+                        @Suppress("DEPRECATION")
+                        audio.startBluetoothSco()
+                        // The SCO link comes up asynchronously; a lost first syllable is worse than
+                        // this short wait.
+                        val deadline = System.currentTimeMillis() + SCO_WAIT_MS
+                        @Suppress("DEPRECATION")
+                        while (!audio.isBluetoothScoOn && System.currentTimeMillis() < deadline) {
+                            Thread.sleep(20)
+                        }
+                    }
+                    true
+                }
+                mic.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> {
+                    audio.mode = AudioManager.MODE_IN_COMMUNICATION
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val ear = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                            .firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                        if (ear != null) audio.setCommunicationDevice(ear)
+                    }
+                    true
+                }
+                else -> true
+            }
+        }.getOrDefault(false)
+    }
+
+    /** Undoes [openEarbudMic] at once, so the next media route (A2DP) is not held down. */
+    fun closeEarbudMic(context: Context) = restore(context)
+
+    private const val SCO_WAIT_MS = 600L
+
     /** How long the microphone stays gated after playback, for the current output. */
     fun echoTailMillis(context: Context): Long =
         if (output(context).headset) HEADSET_ECHO_TAIL_MS else SPEAKER_ECHO_TAIL_MS

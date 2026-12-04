@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.live
 
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -21,8 +22,8 @@ class InterpreterPromptTest {
             "Korean immediately and concisely. NEVER answer questions, NEVER converse, NEVER add " +
             "greetings or explanations. Output ONLY the Korean translation. " +
             "If what you hear is Korean - including your own voice coming back from the phone " +
-            "speaker - or is not meaningful speech in Japanese, English or Mandarin Chinese, do " +
-            "not translate, do not reply and stay completely silent: no text, no audio. " +
+            "speaker - or is not meaningful speech in Japanese, English, Mandarin Chinese or " +
+            "Filipino, do not translate, do not reply and stay completely silent: no text, no audio. " +
             "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
             "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
 
@@ -76,6 +77,8 @@ class InterpreterPromptTest {
         assertTrue(InterpreterPrompt.languageRule(ListenLanguage.JAPANESE).contains("Japanese"))
         assertTrue(InterpreterPrompt.languageRule(ListenLanguage.ENGLISH).contains("English"))
         assertTrue(InterpreterPrompt.languageRule(ListenLanguage.CHINESE).contains("Mandarin Chinese"))
+        assertTrue(InterpreterPrompt.languageRule(ListenLanguage.FILIPINO).contains("Filipino"))
+        assertTrue(InterpreterPrompt.languageRule(ListenLanguage.FILIPINO).contains("Tagalog"))
     }
 
     @Test
@@ -84,6 +87,7 @@ class InterpreterPromptTest {
         assertTrue(rule.contains("Japanese"))
         assertTrue(rule.contains("English"))
         assertTrue(rule.contains("Mandarin Chinese"))
+        assertTrue(rule.contains("Filipino"))
         assertTrue(rule.contains("into Korean"))
         // Nothing about answering: the automatic choice must not invite conversation either.
         assertTrue(!rule.contains("answer", ignoreCase = true))
@@ -109,14 +113,39 @@ class InterpreterPromptTest {
     }
 
     @Test
-    fun theFourChipsAreTheOnesTheBriefAsksFor() {
+    fun theFiveChipsAreTheOnesTheBriefAsksFor() {
         assertEquals(
-            listOf("자동(일/영/중)", "일본어", "영어", "중국어"),
+            listOf("자동(일/영/중/필)", "일본어", "영어", "중국어", "필리핀어"),
             ListenLanguage.entries.map { it.chip },
         )
         // AUTO is the only chip without one fixed partner language.
         assertEquals(null, ListenLanguage.AUTO.partner)
-        assertEquals(3, ListenLanguage.entries.count { it.partner != null })
+        assertEquals(4, ListenLanguage.entries.count { it.partner != null })
+    }
+
+    @Test
+    fun filipinoIsAFullPartnerLanguageWithItsOwnSpeechTags() {
+        val filipino = PartnerLanguage.FILIPINO
+        assertEquals("필리핀어", filipino.label)
+        assertEquals("Filipino (Tagalog)", filipino.spoken)
+        // Android engines spell it fil-PH, older ones tl-PH, and the English voice is the last
+        // resort so the partner still hears the sentence out loud.
+        assertEquals(listOf("fil-PH", "tl-PH", "en-US"), filipino.ttsTags)
+        assertEquals("tl", filipino.apiCode)
+        assertEquals(ListenLanguage.FILIPINO, ListenLanguage.entries.first { it.partner == filipino })
+    }
+
+    @Test
+    fun thePttChipsAreEnglishJapaneseChineseFilipino() {
+        assertEquals(
+            listOf(
+                PartnerLanguage.ENGLISH,
+                PartnerLanguage.JAPANESE,
+                PartnerLanguage.CHINESE,
+                PartnerLanguage.FILIPINO,
+            ),
+            PartnerLanguage.PTT_CHIPS,
+        )
     }
 
     // ── 1.0.2: the AI 비서 instruction ────────────────────────────────────────
@@ -138,6 +167,18 @@ class InterpreterPromptTest {
         // An assistant that announces itself is exactly the noise 1.0.1 removed.
         assertTrue(InterpreterPrompt.ASSISTANT.contains("Never announce that you are listening"))
         assertTrue(InterpreterPrompt.ASSISTANT.contains("stay silent"))
+    }
+
+    @Test
+    fun theAssistantIsToldToSearchInsteadOfDenyingRealTimeAccess() {
+        // The exact complaint 1.0.3 fixes: "실시간 데이터베이스 접근 권한이 없어 알려줄 수 없다".
+        val assistant = InterpreterPrompt.ASSISTANT
+        assertTrue(assistant.contains("search tool"))
+        assertTrue(assistant.contains("weather"))
+        assertTrue(assistant.contains("news"))
+        assertTrue(assistant.contains("exchange rates"))
+        assertTrue(assistant.contains("stock prices"))
+        assertTrue(assistant.contains("Never say you cannot access real-time data"))
     }
 
     @Test

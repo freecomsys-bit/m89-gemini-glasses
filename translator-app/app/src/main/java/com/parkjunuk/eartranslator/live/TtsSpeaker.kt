@@ -14,6 +14,13 @@ import java.util.Locale
  *
  * A phone whose TTS engine has no voice for the language returns [LANG_MISSING]; the caller shows
  * the text instead of pretending it was spoken.
+ *
+ * 1.0.3 makes the first sentence arrive sooner. The engine used to be created on the first
+ * [speak], so the user waited for its start-up on top of the translation itself; [prepare] now
+ * warms it up as soon as the screen opens (and again when the record button is pressed), and the
+ * speech rate is normal instead of slowed down. The language is tried from a list of tags, because
+ * Filipino is spelled `fil-PH` on some engines, `tl-PH` on older ones, and neither on a few — there
+ * the English voice reads the Tagalog text rather than saying nothing.
  */
 object TtsSpeaker {
     private const val TAG = "TtsSpeaker"
@@ -25,12 +32,27 @@ object TtsSpeaker {
     private var pending: Pending? = null
     private var onDoneHook: ((String?) -> Unit)? = null
 
-    private data class Pending(val text: String, val languageTag: String, val stream: Int)
+    private data class Pending(val text: String, val languageTags: List<String>, val stream: Int)
+
+    /** Starts the engine early so the first translation is not delayed by its start-up. */
+    fun prepare(context: Context) {
+        if (tts != null) return
+        runCatching { ensureEngine(context.applicationContext) }
+    }
 
     fun speak(
         context: Context,
         text: String,
         languageTag: String = "ko-KR",
+        stream: Int = AudioManager.STREAM_MUSIC,
+        onDone: ((String?) -> Unit)? = null,
+    ) = speak(context, text, listOf(languageTag), stream, onDone)
+
+    /** Speaks in the first of [languageTags] the phone's engine actually has. */
+    fun speak(
+        context: Context,
+        text: String,
+        languageTags: List<String>,
         stream: Int = AudioManager.STREAM_MUSIC,
         onDone: ((String?) -> Unit)? = null,
     ) {
@@ -39,7 +61,8 @@ object TtsSpeaker {
             onDone?.invoke(null)
             return
         }
-        runCatching { speakInternal(context.applicationContext, clean, languageTag, stream, onDone) }
+        val tags = languageTags.map { it.trim() }.filter { it.isNotBlank() }.ifEmpty { listOf("ko-KR") }
+        runCatching { speakInternal(context.applicationContext, clean, tags, stream, onDone) }
             .onFailure {
                 Log.w(TAG, "TTS failed: ${it.message}")
                 onDoneHook = null
@@ -50,18 +73,23 @@ object TtsSpeaker {
     private fun speakInternal(
         context: Context,
         clean: String,
-        languageTag: String,
+        languageTags: List<String>,
         stream: Int,
         onDone: ((String?) -> Unit)?,
     ) {
         onDoneHook = onDone
         val engine = tts
         if (engine != null && ready) {
-            utter(engine, clean, languageTag, stream)
+            utter(engine, clean, languageTags, stream)
             return
         }
-        pending = Pending(clean, languageTag, stream)
+        pending = Pending(clean, languageTags, stream)
         if (engine != null) return
+        ensureEngine(context)
+    }
+
+    private fun ensureEngine(context: Context) {
+        if (tts != null) return
         tts = TextToSpeech(context) { status ->
             ready = status == TextToSpeech.SUCCESS
             val current = tts
@@ -92,23 +120,22 @@ object TtsSpeaker {
             }
             pending?.let { queued ->
                 pending = null
-                runCatching { utter(current, queued.text, queued.languageTag, queued.stream) }
+                runCatching { utter(current, queued.text, queued.languageTags, queued.stream) }
             }
         }
     }
 
-    private fun utter(engine: TextToSpeech, text: String, languageTag: String, stream: Int) {
-        val locale = runCatching { Locale.forLanguageTag(languageTag) }.getOrDefault(Locale.KOREAN)
-        val available = runCatching { engine.isLanguageAvailable(locale) }
-            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-        if (available < TextToSpeech.LANG_AVAILABLE) {
+    private fun utter(engine: TextToSpeech, text: String, languageTags: List<String>, stream: Int) {
+        val locale = firstAvailableLocale(engine, languageTags)
+        if (locale == null) {
             val hook = onDoneHook
             onDoneHook = null
             runCatching { hook?.invoke(LANG_MISSING) }
             return
         }
         runCatching { engine.language = locale }
-        runCatching { engine.setSpeechRate(0.95f) }
+        // Normal rate: a slowed-down voice was part of why an answer felt late.
+        runCatching { engine.setSpeechRate(1.0f) }
         val params = android.os.Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, stream)
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
@@ -122,6 +149,20 @@ object TtsSpeaker {
             onDoneHook = null
             runCatching { hook?.invoke("음성 출력에 실패했습니다.") }
         }
+    }
+
+    /**
+     * The first tag the engine has a voice for, or null when it has none of them. Kept separate
+     * from [utter] so the tag order can be read on its own.
+     */
+    fun firstAvailableLocale(engine: TextToSpeech, languageTags: List<String>): Locale? {
+        for (tag in languageTags) {
+            val locale = runCatching { Locale.forLanguageTag(tag) }.getOrNull() ?: continue
+            val available = runCatching { engine.isLanguageAvailable(locale) }
+                .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (available >= TextToSpeech.LANG_AVAILABLE) return locale
+        }
+        return null
     }
 
     fun stop() {

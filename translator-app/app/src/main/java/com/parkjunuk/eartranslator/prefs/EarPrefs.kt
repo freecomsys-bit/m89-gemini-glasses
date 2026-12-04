@@ -201,27 +201,50 @@ enum class AiEngine(val label: String) {
     OPENAI("OpenAI (ChatGPT)"),
 }
 
-/** The languages the app translates into Korean, plus the automatic choice. */
+/**
+ * The languages the app translates into Korean, plus the automatic choice.
+ *
+ * 1.0.3 adds [FILIPINO]: the partner may speak Filipino/Tagalog, and the earbuds must hear the
+ * Korean for it like any other partner language.
+ */
 enum class ListenLanguage(
     val chip: String,
     val partner: PartnerLanguage?,
     val spoken: String,
 ) {
-    AUTO("자동(일/영/중)", null, "Japanese, English or Chinese"),
+    AUTO("자동(일/영/중/필)", null, "Japanese, English, Mandarin Chinese or Filipino"),
     JAPANESE("일본어", PartnerLanguage.JAPANESE, "Japanese"),
     ENGLISH("영어", PartnerLanguage.ENGLISH, "English"),
     CHINESE("중국어", PartnerLanguage.CHINESE, "Mandarin Chinese"),
+    FILIPINO("필리핀어", PartnerLanguage.FILIPINO, "Filipino (Tagalog)"),
 }
 
-/** The foreign languages my own Korean can be spoken back in. */
+/**
+ * The foreign languages my own Korean can be spoken back in.
+ *
+ * [ttsTags] are the locale tags the phone's TTS engine is asked for, in order. Filipino is the
+ * reason the list exists: many engines know `fil-PH`, older ones only `tl-PH`, and a few know
+ * neither — then the English voice reads the Tagalog text, which is far better than silence.
+ */
 enum class PartnerLanguage(
     val label: String,
     val flag: String,
     val spoken: String,
-    val ttsTag: String,
+    val ttsTags: List<String>,
     val apiCode: String,
 ) {
-    JAPANESE("일본어", "🇯🇵", "Japanese", "ja-JP", "ja"),
-    ENGLISH("영어", "🇺🇸", "English", "en-US", "en"),
-    CHINESE("중국어", "🇨🇳", "Mandarin Chinese", "zh-CN", "zh"),
+    JAPANESE("일본어", "🇯🇵", "Japanese", listOf("ja-JP"), "ja"),
+    ENGLISH("영어", "🇺🇸", "English", listOf("en-US"), "en"),
+    CHINESE("중국어", "🇨🇳", "Mandarin Chinese", listOf("zh-CN"), "zh"),
+    FILIPINO("필리핀어", "🇵🇭", "Filipino (Tagalog)", listOf("fil-PH", "tl-PH", "en-US"), "tl"),
+    ;
+
+    /** The locale asked for first: the one the translation is written for. */
+    val ttsTag: String get() = ttsTags.first()
+
+    companion object {
+        /** The order the "내 말 통역하기" chips are shown in: English, Japanese, Chinese, Filipino. */
+        val PTT_CHIPS: List<PartnerLanguage> =
+            listOf(ENGLISH, JAPANESE, CHINESE, FILIPINO)
+    }
 }

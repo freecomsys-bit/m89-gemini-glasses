@@ -11,7 +11,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 | 항목 | 값 |
 | --- | --- |
 | 앱 이름 | `실시간 통역` |
-| 버전 | `1.0.2` (versionCode 3) — 1.0.0/1.0.1 위에 그대로 덮어쓰기 설치 |
+| 버전 | `1.0.3` (versionCode 4) — 1.0.0~1.0.2 위에 그대로 덮어쓰기 설치 |
 | applicationId | `com.parkjunuk.eartranslator` |
 | 빌드 | `translator-app/` (독립 Gradle 빌드, AGP 9.3.3 / Kotlin 2.4.21) |
 | 서명 | `translator-app/debug.keystore` — `M89 비서`와 **같은 고정 debug 키** |
@@ -20,6 +20,55 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 
 `M89 비서`(`android/CyanBridge`, `com.parkjunuk.m89assistant`)와 applicationId 가 달라 한 폰에
 나란히 설치되고, 서로의 업데이트에 영향을 주지 않습니다.
+
+## 1.0.3 수정 (필리핀어 · 빠른 번역 · 이어폰 마이크 · AI 실시간 검색)
+
+### 1) 필리핀어(타갈로그어) 추가
+
+- `내 말 통역하기` 영역 안에 `🇺🇸 영어` `🇯🇵 일본어` `🇨🇳 중국어` `🇵🇭 필리핀어` 칩이 들어가, 설정
+  화면을 열지 않고 한 번 눌러 바꿉니다(`PartnerLanguage.PTT_CHIPS`).
+- 실시간 동시통역 칩은 `자동(일/영/중/필)` · `일본어` · `영어` · `중국어` · `필리핀어` 다섯 개이고,
+  `InterpreterPrompt` 의 지시문(STRICT 문구 포함)과 자동 인식 안내에도 Filipino/Tagalog 가 들어갑니다.
+- 폰 음성 엔진이 `fil-PH` 를 모르면 `tl-PH`, 둘 다 없으면 영어 음성(`en-US`)으로 필리핀어 문장을
+  읽어 줍니다. 그래도 없으면 글자로만 보여 줍니다(`TtsSpeaker`, `PartnerLanguage.ttsTags`).
+
+### 2) "내 말 통역하기" 번역 속도
+
+- **없는 모델을 먼저 부르던 낭비 제거**: `gemini-3.8-flash` 는 실제로 없는 이름이라 매번 404 왕복을
+  기다린 뒤에야 실제 모델로 갔습니다. 이제 `gemini-2.5-flash-lite` → `gemini-2.5-flash` 순서로 바로
+  부릅니다. (`Translator.geminiModelChain()`)
+- **thinking 지연 제거**: Gemini 요청 `generationConfig` 에
+  `thinkingConfig: {"thinkingBudget": 0}` 을 넣어 첫 토큰까지의 "생각" 시간을 없앴습니다.
+- **타임아웃·재시도 최적화**: 연결 5초 / 읽기 20초 / 전체 25초, 한도(429)·과부하(5xx)는 0.4초 뒤 한 번
+  더, 키 오류(401/403)와 잘못된 요청(400)은 즉시 실패. 네트워크 실패는 다음 모델로 넘어갑니다.
+- **OpenAI 경로**: 전사에 `language=ko` 를 못박아 언어 추정을 생략하고, `gpt-4o-mini` 답변 길이를
+  제한해 왕복을 줄였습니다.
+- **TTS 준비**: 화면이 열릴 때와 녹음 시작 때 음성 엔진을 미리 띄워(`TtsSpeaker.prepare`) 첫 문장이
+  엔진 초기화를 기다리지 않게 했고, 말 속도도 1.0 배로 올렸습니다.
+
+### 3) 이어폰 마이크 / 스마트폰 마이크 분리
+
+- **내 말 통역하기**: 블루투스 이어폰이 연결돼 있으면 **이어폰 마이크**로 녹음합니다. 우선순위는
+  BLE(LE Audio) → 블루투스 SCO → 유선 → USB 이고(`MicInputPolicy`), SCO 는 통화 채널을 잠시 열었다가
+  (최대 0.6초 대기) 녹음이 끝나는 즉시 `clearCommunicationDevice` / `stopBluetoothSco` /
+  `MODE_NORMAL` 로 되돌립니다(`AudioRouting.openEarbudMic` / `closeEarbudMic`). 이어폰이 없거나
+  경로를 열지 못하면 스마트폰 마이크로 자동 폴백합니다.
+- 버튼 아래에 `🎙 이어폰 마이크` / `🎙 스마트폰 마이크` 를 표시하고, 녹음 중에는 그 마이크 이름을
+  그대로 보여 줍니다.
+- **실시간 동시 통역 시작**은 그대로 스마트폰 마이크(`VOICE_RECOGNITION`) + `MODE_NORMAL` + A2DP
+  출력입니다. 이어폰이 HFP 로 끌려가 통역 소리가 끊기는 일이 없습니다.
+
+### 4) AI 비서 — "실시간 접근 권한이 없다" 해결
+
+- Gemini Live: `AssistantMode.ASSISTANT` 일 때 `setup.tools = [{"googleSearch": {}}]` 를 실어 Google
+  검색 그라운딩을 켭니다. 통역 모드는 도구가 없습니다(번역 대신 행동하지 못하게).
+- OpenAI Realtime: 같은 모드에서 `session.tools` 에 `web_search` 함수를 등록하고,
+  `response.function_call_arguments.done` 이 오면 앱이 Responses API(`POST /v1/responses`,
+  `gpt-4o-mini`, `tools:[{"type":"web_search_preview"}]`)로 검색한 뒤
+  `conversation.item.create(function_call_output)` + `response.create` 로 결과를 돌려줍니다
+  (`WebSearchTool`, `OpenAiInterpreterSession.runToolCall`).
+- `InterpreterPrompt.ASSISTANT` 에 날씨·날짜/시간·뉴스·환율·주가·가격은 반드시 검색 도구를 불러
+  최신 결과로 답하고 "실시간 데이터에 접근할 수 없다"고 말하지 말라는 규칙을 넣었습니다.
 
 ## 1.0.2 수정 (이어폰 무음 버그 + AI 비서 모드)
 
@@ -75,7 +124,9 @@ A2DP → BLE_HEADSET/BLE_SPEAKER → 유선·USB 헤드셋 → 보청기. **SCO 
   `VOICE_COMMUNICATION` 은 플랫폼에 "통화 중"이라고 알려 줘서, 많은 폰이 연결된 이어폰을
   HFP/SCO 로 끌어내립니다. 그러면 마이크 음질이 통화 품질로 떨어지고 이어폰이 미디어 경로를
   잃어 번역 음성을 들을 수 없습니다. `VOICE_RECOGNITION` 은 A2DP 를 그대로 두고 통화용
-  에코 캔슬러도 걸지 않아 상대 목소리가 또렷하게 들어옵니다.
+  에코 캔슬러도 걸지 않아 상대 목소리가 또렷하게 들어옵니다. 이 규칙은 **실시간 동시 통역**에만
+  적용되고, **내 말 통역하기**는 1.0.3 부터 연결된 이어폰 마이크를 씁니다(녹음 동안만 SCO/통신
+  장치를 열고 끝나면 즉시 원복).
 - **출력**: 24 kHz PCM16, `USAGE_MEDIA` + `CONTENT_TYPE_SPEECH`, 오디오 모드는 `MODE_NORMAL`.
   이어폰이 연결돼 있으면 `AudioTrack.setPreferredDevice()` 로 그 이어폰의 **미디어(A2DP)** 경로에
   고정해, 재생 도중 다른 장치로 새지 않게 합니다. 통화용 SCO 경로는 고정하지 않습니다(1.0.2).
@@ -93,14 +144,14 @@ A2DP → BLE_HEADSET/BLE_SPEAKER → 유선·USB 헤드셋 → 보청기. **SCO 
 You are a strict simultaneous interpreter. Translate everything you hear into natural Korean
 immediately and concisely. NEVER answer questions, NEVER converse, NEVER add greetings or
 explanations. Output ONLY the Korean translation. If what you hear is Korean - including your own
-voice coming back from the phone speaker - or is not meaningful speech in Japanese, English or
-Mandarin Chinese, do not translate, do not reply and stay completely silent: no text, no audio.
-NEVER say or write filler such as "대기 중입니다", "기다리는 중", "listening" or "I am waiting".
-When there is nothing to translate, silence is the only correct output.
+voice coming back from the phone speaker - or is not meaningful speech in Japanese, English,
+Mandarin Chinese or Filipino, do not translate, do not reply and stay completely silent: no text,
+no audio. NEVER say or write filler such as "대기 중입니다", "기다리는 중", "listening" or
+"I am waiting". When there is nothing to translate, silence is the only correct output.
 ```
 
-언어 칩(`자동(일/영/중)`, `일본어`, `영어`, `중국어`)을 고르면 그 언어를 알려 주는 한 줄이 뒤에
-붙고, 출력 언어는 항상 한국어(`ko-KR`)입니다.
+언어 칩(`자동(일/영/중/필)`, `일본어`, `영어`, `중국어`, `필리핀어`)을 고르면 그 언어를 알려 주는 한 줄이
+뒤에 붙고, 출력 언어는 항상 한국어(`ko-KR`)입니다.
 
 ## 세션
 

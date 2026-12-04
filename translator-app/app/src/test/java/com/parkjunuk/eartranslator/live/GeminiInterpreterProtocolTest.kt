@@ -108,6 +108,22 @@ class GeminiInterpreterProtocolTest {
     }
 
     @Test
+    fun theAssistantDeclaresGoogleSearchGrounding() {
+        val tools = setup(mode = AssistantMode.ASSISTANT).optJSONArray("tools")
+        assertNotNull(tools)
+        assertEquals(1, tools!!.length())
+        // Live API shape: {"googleSearch": {}} is what enables real-time grounding.
+        assertNotNull(tools.getJSONObject(0).optJSONObject("googleSearch"))
+    }
+
+    @Test
+    fun theInterpreterKeepsSearchOffEvenWithAFixedLanguage() {
+        ListenLanguage.entries.forEach { language ->
+            assertNull(setup(listen = language).optJSONArray("tools"))
+        }
+    }
+
+    @Test
     fun audioGoesAsSixteenKilohertzPcm() {
         val pcm = byteArrayOf(1, 2, 3, 4)
         val frame = JSONObject(GeminiInterpreterProtocol.buildAudio(pcm)).getJSONObject("realtimeInput")

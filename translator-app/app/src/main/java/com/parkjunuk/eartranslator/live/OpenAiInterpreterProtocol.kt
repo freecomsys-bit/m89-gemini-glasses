@@ -30,6 +30,16 @@ sealed interface OpenAiInterpreterEvent {
 
     data object ResponseDone : OpenAiInterpreterEvent
 
+    /**
+     * The model asked for a tool: in the assistant mode that is [WebSearchTool], and the app has
+     * to run it and send the result back before the answer can be spoken.
+     */
+    data class FunctionCall(
+        val name: String,
+        val callId: String,
+        val arguments: String,
+    ) : OpenAiInterpreterEvent
+
     data class ServerError(val message: String, val param: String?, val code: String?) :
         OpenAiInterpreterEvent
 }
@@ -137,8 +147,17 @@ object OpenAiInterpreterProtocol {
             .put("instructions", InterpreterPrompt.systemInstruction(mode, listen).take(8_000))
             .put("output_modalities", JSONArray().put("audio"))
             .put("audio", audio)
+        // The assistant may search the live web; the interpreter gets no tool, because a tool
+        // would let it act instead of translating.
+        if (mode == AssistantMode.ASSISTANT) {
+            session.put("tools", assistantTools())
+            session.put("tool_choice", "auto")
+        }
         return JSONObject().put("type", "session.update").put("session", session).toString()
     }
+
+    /** The `web_search` function the AI 비서 mode registers on the session. */
+    fun assistantTools(): JSONArray = JSONArray().put(WebSearchTool.toolDefinition())
 
     private fun pcmFormat(rate: Int): JSONObject = JSONObject()
         .put("type", "audio/pcm")
@@ -175,6 +194,24 @@ object OpenAiInterpreterProtocol {
         JSONObject().put("type", "response.create").toString(),
     )
 
+    /**
+     * Hands the model the result of a tool call and asks it to answer now: first the output item,
+     * then `response.create`, exactly like a typed question.
+     */
+    fun buildFunctionCallOutput(callId: String, output: String): List<String> = listOf(
+        JSONObject()
+            .put("type", "conversation.item.create")
+            .put(
+                "item",
+                JSONObject()
+                    .put("type", "function_call_output")
+                    .put("call_id", callId)
+                    .put("output", output),
+            )
+            .toString(),
+        JSONObject().put("type", "response.create").toString(),
+    )
+
     /** Decodes one server frame; `null` when it is not a JSON object. */
     fun parseServerMessage(raw: String): List<OpenAiInterpreterEvent>? {
         val message = runCatching { JSONObject(raw) }.getOrElse { return null }
@@ -205,6 +242,17 @@ object OpenAiInterpreterProtocol {
                 }
             }
             "response.done" -> events += OpenAiInterpreterEvent.ResponseDone
+            "response.function_call_arguments.done" -> {
+                val name = message.optString("name")
+                val callId = message.optString("call_id")
+                if (callId.isNotBlank()) {
+                    events += OpenAiInterpreterEvent.FunctionCall(
+                        name = name,
+                        callId = callId,
+                        arguments = message.optString("arguments"),
+                    )
+                }
+            }
             "error" -> {
                 val error = message.optJSONObject("error")
                 events += OpenAiInterpreterEvent.ServerError(

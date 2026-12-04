@@ -196,9 +196,34 @@ class OpenAiInterpreterSession(
                 }
                 is OpenAiInterpreterEvent.TranslationDelta -> listener.onTranslationDelta(event.text)
                 is OpenAiInterpreterEvent.Audio -> audio?.play(event.pcm)
+                is OpenAiInterpreterEvent.FunctionCall -> runToolCall(event)
                 OpenAiInterpreterEvent.ResponseDone -> listener.onTurnFinished()
                 is OpenAiInterpreterEvent.ServerError -> handleServerError(event)
             }
+        }
+    }
+
+    /**
+     * The AI 비서 asked for a tool. `web_search` is run here, on the IO scope, and its answer goes
+     * back into the conversation so the model can speak it; an unknown tool gets a short note
+     * instead of leaving the answer hanging.
+     */
+    private fun runToolCall(call: OpenAiInterpreterEvent.FunctionCall) {
+        Log.i(TAG, "tool call ${call.name} args=${call.arguments.take(200)}")
+        val query = if (call.name == WebSearchTool.FUNCTION_NAME) {
+            WebSearchTool.extractQuery(call.arguments)
+        } else {
+            ""
+        }
+        scope.launch {
+            val answer = if (query.isBlank()) {
+                "이 도구는 이 앱에서 실행할 수 없습니다."
+            } else {
+                WebSearchTool.search(prefs.openAiKey, query)
+            }
+            val current = socket ?: return@launch
+            OpenAiInterpreterProtocol.buildFunctionCallOutput(call.callId, answer)
+                .forEach { frame -> current.send(frame) }
         }
     }
 

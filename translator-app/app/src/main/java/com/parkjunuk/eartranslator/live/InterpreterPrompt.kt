@@ -26,8 +26,8 @@ object InterpreterPrompt {
             "Korean immediately and concisely. NEVER answer questions, NEVER converse, NEVER add " +
             "greetings or explanations. Output ONLY the Korean translation. " +
             "If what you hear is Korean - including your own voice coming back from the phone " +
-            "speaker - or is not meaningful speech in Japanese, English or Mandarin Chinese, do " +
-            "not translate, do not reply and stay completely silent: no text, no audio. " +
+            "speaker - or is not meaningful speech in Japanese, English, Mandarin Chinese or " +
+            "Filipino, do not translate, do not reply and stay completely silent: no text, no audio. " +
             "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
             "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
 
@@ -44,25 +44,36 @@ object InterpreterPrompt {
      * The AI 비서 instruction: the same live session, answering me instead of translating someone.
      * Korean is the conversation here, so nothing tells the model to stay silent on it; what stays
      * is the no-filler rule, because an assistant that announces itself is noise in the ear.
+     *
+     * 1.0.3 adds the real-time rule: the model used to answer "실시간 데이터베이스 접근 권한이 없어
+     * 알려줄 수가 없다" for weather, news, exchange rates and prices. The search tool is now attached
+     * to the session, and this sentence is what makes the model actually call it.
      */
     const val ASSISTANT =
         "You are a helpful, smart Korean voice AI assistant. Answer the user's questions " +
             "concisely and naturally in Korean, the way a friendly secretary talks out loud." +
             " Understand the question and answer it; never translate and never repeat the user's " +
-            "words back. If the user speaks Japanese, English or Mandarin Chinese, understand it " +
-            "and still answer in Korean. Keep an answer to two or three spoken sentences unless " +
-            "the user asks for more detail. Never announce that you are listening, waiting or " +
-            "ready; if there is nothing to answer, stay silent."
+            "words back. If the user speaks Japanese, English, Mandarin Chinese or Filipino, " +
+            "understand it and still answer in Korean. Keep an answer to two or three spoken " +
+            "sentences unless the user asks for more detail. Never announce that you are " +
+            "listening, waiting or ready; if there is nothing to answer, stay silent. " +
+            "For anything that changes with time - weather, today's date or time, news, exchange " +
+            "rates, stock prices, prices, opening hours, schedules or anything happening now - " +
+            "you MUST call the search tool and answer from the latest results it returns. " +
+            "Never say you cannot access real-time data, and never answer such a question from " +
+            "memory alone."
 
     /** What the instruction adds for one language choice; the strict rule itself never changes. */
     fun languageRule(listen: ListenLanguage): String = when (listen) {
         ListenLanguage.AUTO ->
-            "The speaker may use Japanese, English or Mandarin Chinese. Identify the language " +
-                "yourself and translate it into Korean."
+            "The speaker may use Japanese, English, Mandarin Chinese or Filipino (Tagalog). " +
+                "Identify the language yourself and translate it into Korean."
         ListenLanguage.JAPANESE -> "The speaker speaks Japanese. Translate Japanese into Korean."
         ListenLanguage.ENGLISH -> "The speaker speaks English. Translate English into Korean."
         ListenLanguage.CHINESE ->
             "The speaker speaks Mandarin Chinese. Translate Mandarin Chinese into Korean."
+        ListenLanguage.FILIPINO ->
+            "The speaker speaks Filipino (Tagalog). Translate Filipino into Korean."
     }
 
     fun systemInstruction(listen: ListenLanguage): String =

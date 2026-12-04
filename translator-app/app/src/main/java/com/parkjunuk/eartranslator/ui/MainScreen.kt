@@ -124,7 +124,7 @@ fun MainScreen(
         if (state.mode == AssistantMode.ASSISTANT) {
             AskCard(state, onAsk)
         } else {
-            PttCard(state, onPtt, onReplayPtt)
+            PttCard(state, onPtt, onReplayPtt, onMyTarget)
         }
 
         state.error?.let { message -> ErrorCard(message, onDismissError) }
@@ -431,12 +431,29 @@ private fun PttCard(
     state: InterpreterController.UiState,
     onPtt: () -> Unit,
     onReplayPtt: () -> Unit,
+    onMyTarget: (PartnerLanguage) -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // The four partner languages inside the button area: one tap changes what my Korean
+            // becomes, without opening the settings sheet.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PartnerLanguage.PTT_CHIPS.forEach { language ->
+                    FilterChip(
+                        selected = state.myTarget == language,
+                        onClick = { onMyTarget(language) },
+                        label = { Text("${language.flag} ${language.label}", fontSize = 12.sp) },
+                    )
+                }
+            }
             OutlinedButton(
                 onClick = onPtt,
                 modifier = Modifier.fillMaxWidth().height(56.dp),
@@ -454,6 +471,15 @@ private fun PttCard(
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+            Text(
+                text = if (state.pttRecording) {
+                    "🎙 ${state.pttMicLabel}로 녹음 중"
+                } else {
+                    "🎙 ${state.pttMicLabel} 사용 — 이어폰이 연결되면 이어폰 마이크로 녹음합니다"
+                },
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (state.pttRecording) {
                 LinearProgressIndicator(
                     progress = { (state.micLevel * 3f).coerceIn(0f, 1f) },

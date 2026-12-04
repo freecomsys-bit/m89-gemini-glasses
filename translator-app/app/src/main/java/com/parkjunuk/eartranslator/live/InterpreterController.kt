@@ -53,6 +53,8 @@ object InterpreterController : InterpreterSession.Listener {
         val pttOriginal: String? = null,
         val pttTranslation: String? = null,
         val micLevel: Float = 0f,
+        /** Which microphone "내 말 통역하기" will use: 이어폰 마이크 / 스마트폰 마이크. */
+        val pttMicLabel: String = "스마트폰 마이크",
         val outputLabel: String = "폰 스피커",
         val outputBluetooth: Boolean = false,
         /** False when only an earbud's call route is up: the sound really comes from the speaker. */
@@ -98,6 +100,9 @@ object InterpreterController : InterpreterSession.Listener {
                 )
             }
             refreshOutput()
+            // The speech engine starts here, not on the first translation: its start-up was part of
+            // the delay the user felt after pressing the button.
+            runCatching { TtsSpeaker.prepare(app) }
             deviceWatch = AudioRouting.watchDevices(app) { refreshOutput() }
         }
     }
@@ -106,11 +111,14 @@ object InterpreterController : InterpreterSession.Listener {
         val app = appContext ?: return
         runCatching {
             val output = AudioRouting.output(app)
+            val mic = AudioRouting.micInput(app)
             _state.update {
                 it.copy(
                     outputLabel = output.label + if (output.bluetooth) " (블루투스)" else "",
                     outputBluetooth = output.bluetooth,
                     outputHeadset = output.headset,
+                    // While recording the label belongs to the running capture, not to a new guess.
+                    pttMicLabel = if (it.pttRecording) it.pttMicLabel else mic.label,
                 )
             }
         }
@@ -319,15 +327,24 @@ object InterpreterController : InterpreterSession.Listener {
         }
         TtsSpeaker.stop()
         AudioRouting.restore(app)
+        // Warm the speech engine while the person is still speaking.
+        TtsSpeaker.prepare(app)
         // My own Korean must not be translated into my earbud by the live session at the same time.
         session?.setMuted(true)
-        if (!recorder.start()) {
+        if (!recorder.start(app)) {
             session?.setMuted(false)
             _state.update { it.copy(error = "마이크를 열지 못했습니다. 권한을 확인해 주세요.") }
             return
         }
         _state.update {
-            it.copy(pttRecording = true, pttOriginal = null, pttTranslation = null, error = null, micLevel = 0f)
+            it.copy(
+                pttRecording = true,
+                pttOriginal = null,
+                pttTranslation = null,
+                error = null,
+                micLevel = 0f,
+                pttMicLabel = recorder.mic?.label ?: _state.value.pttMicLabel,
+            )
         }
         levelJob?.cancel()
         levelJob = scope.launch {
@@ -350,6 +367,8 @@ object InterpreterController : InterpreterSession.Listener {
         autoStopJob?.cancel()
         val wav = recorder.stop()
         _state.update { it.copy(pttRecording = false, micLevel = 0f) }
+        // The capture route is closed now; the label goes back to what the next press would use.
+        refreshOutput()
         if (wav == null) {
             session?.setMuted(false)
             _state.update { it.copy(error = "녹음이 너무 짧습니다. 다시 말해 주세요.") }
@@ -384,7 +403,7 @@ object InterpreterController : InterpreterSession.Listener {
         TtsSpeaker.speak(
             context = context,
             text = text,
-            languageTag = target.ttsTag,
+            languageTags = target.ttsTags,
             stream = AudioManager.STREAM_VOICE_CALL,
         ) { warning ->
             AudioRouting.restore(context)

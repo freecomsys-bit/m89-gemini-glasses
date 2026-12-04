@@ -176,4 +176,47 @@ class OpenAiInterpreterProtocolTest {
         assertEquals("오늘 날씨 어때?", content.getString("text"))
         assertEquals("response.create", frames[1].getString("type"))
     }
+
+    // ── 1.0.3: the assistant searches the live web ────────────────────────────
+
+    @Test
+    fun theAssistantRegistersTheWebSearchFunction() {
+        val tools = session(mode = AssistantMode.ASSISTANT).getJSONArray("tools")
+        assertEquals(1, tools.length())
+        val tool = tools.getJSONObject(0)
+        assertEquals("function", tool.getString("type"))
+        assertEquals("web_search", tool.getString("name"))
+        assertEquals("query", tool.getJSONObject("parameters").getJSONArray("required").getString(0))
+    }
+
+    @Test
+    fun theInterpreterRegistersNoTool() {
+        // The strict interpreter must not be able to search instead of translating.
+        assertNull(session(mode = AssistantMode.INTERPRET).optJSONArray("tools"))
+        assertNull(session(mode = AssistantMode.INTERPRET).optString("tool_choice").takeIf { it.isNotBlank() })
+    }
+
+    @Test
+    fun aFinishedFunctionCallIsRecognisedWithItsArguments() {
+        val events = OpenAiInterpreterProtocol.parseServerMessage(
+            """{"type":"response.function_call_arguments.done","name":"web_search","call_id":"call_1","arguments":"{\"query\":\"서울 날씨\"}"}""",
+        )!!
+        val call = events[0] as OpenAiInterpreterEvent.FunctionCall
+        assertEquals("web_search", call.name)
+        assertEquals("call_1", call.callId)
+        assertEquals("서울 날씨", WebSearchTool.extractQuery(call.arguments))
+    }
+
+    @Test
+    fun aFunctionResultGoesBackAsAnOutputItemThenAResponse() {
+        val frames = OpenAiInterpreterProtocol.buildFunctionCallOutput("call_1", "맑음, 7도")
+            .map { JSONObject(it) }
+        assertEquals(2, frames.size)
+        assertEquals("conversation.item.create", frames[0].getString("type"))
+        val item = frames[0].getJSONObject("item")
+        assertEquals("function_call_output", item.getString("type"))
+        assertEquals("call_1", item.getString("call_id"))
+        assertEquals("맑음, 7도", item.getString("output"))
+        assertEquals("response.create", frames[1].getString("type"))
+    }
 }

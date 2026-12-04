@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -12,6 +13,12 @@ import java.io.ByteArrayOutputStream
  *
  * VOICE_RECOGNITION again — a call-mode source would put the earbuds into HFP and drop the media
  * route the translation is playing on.
+ *
+ * 1.0.3 records my own Korean through the earbud microphone when one is connected
+ * ([MicInputPolicy]): that is the microphone already at my mouth, and it leaves the phone's
+ * microphone to the continuous interpreter. With nothing in the ear the phone's own microphone is
+ * used. The route is closed again the moment the recording ends, so the earbuds return to A2DP and
+ * the live translation keeps playing there.
  */
 class SpeechRecorder {
     companion object {
@@ -28,12 +35,25 @@ class SpeechRecorder {
     @Volatile var startedAt: Long = 0L
         private set
 
+    /** The microphone this recording is using, for the label under the button. */
+    @Volatile var mic: AudioRouting.Mic? = null
+        private set
+
+    private var context: Context? = null
+
     val isRecording: Boolean get() = running
 
     @SuppressLint("MissingPermission")
-    fun start(): Boolean {
+    fun start(context: Context): Boolean {
         if (running) return true
+        val app = context.applicationContext
+        this.context = app
         pcm.reset()
+        val chosen = runCatching { AudioRouting.micInput(app) }.getOrNull()
+        mic = chosen
+        // The earbud route is opened first: the preferred device below only helps once it exists.
+        val earbud = chosen != null && chosen.earbud && chosen.device != null &&
+            runCatching { AudioRouting.openEarbudMic(app, chosen) }.getOrDefault(false)
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -51,10 +71,20 @@ class SpeechRecorder {
                 )
                 .setBufferSizeInBytes(minBuffer * 2)
                 .build()
-        }.getOrNull() ?: return false
-        if (created.state != AudioRecord.STATE_INITIALIZED) {
-            created.release()
+        }.getOrNull()
+        if (created == null || created.state != AudioRecord.STATE_INITIALIZED) {
+            created?.release()
+            if (earbud) closeRoute()
+            mic = null
             return false
+        }
+        if (earbud) {
+            val pinned = runCatching { created.setPreferredDevice(chosen?.device) }.getOrDefault(false)
+            if (!pinned) {
+                // The earbud route could not be pinned: record from the phone instead of nothing.
+                closeRoute()
+                mic = chosen?.copy(earbud = false)
+            }
         }
         record = created
         running = true
@@ -63,6 +93,8 @@ class SpeechRecorder {
             running = false
             created.release()
             record = null
+            if (earbud) closeRoute()
+            mic = null
             return false
         }
         thread = Thread({
@@ -90,29 +122,35 @@ class SpeechRecorder {
     /** Stops and returns a WAV file, or null when nothing usable was captured. */
     fun stop(): ByteArray? {
         if (!running && pcm.size() == 0) return null
-        running = false
-        thread?.join(500)
-        thread = null
-        record?.let {
-            runCatching { it.stop() }
-            runCatching { it.release() }
-        }
-        record = null
-        val data = synchronized(pcm) { pcm.toByteArray() }
-        if (data.size < SAMPLE_RATE) return null // under ~0.5 s is not speech
+        val data = stopCapture()
+        if (data == null || data.size < SAMPLE_RATE) return null // under ~0.5 s is not speech
         return wav(data)
     }
 
     fun cancel() {
+        stopCapture()
+    }
+
+    /** Releases the microphone and puts the audio route back before this call returns. */
+    private fun stopCapture(): ByteArray? {
         running = false
-        thread?.join(300)
+        thread?.join(500)
         thread = null
         record?.let {
+            runCatching { it.setPreferredDevice(null) }
             runCatching { it.stop() }
             runCatching { it.release() }
         }
         record = null
-        synchronized(pcm) { pcm.reset() }
+        // Immediately: a held SCO route is what would keep the live translation out of the earbuds.
+        closeRoute()
+        mic = null
+        return synchronized(pcm) { pcm.toByteArray() }
+    }
+
+    private fun closeRoute() {
+        context?.let { runCatching { AudioRouting.closeEarbudMic(it) } }
+        context = null
     }
 
     private fun wav(pcmBytes: ByteArray): ByteArray {
