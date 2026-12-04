@@ -373,8 +373,11 @@ object SmartPhoneCamera {
             .onFailure { Log.w(TAG, "still capture failed: ${it.message}") }
         if (!shot.latch.await(CAPTURE_TIMEOUT_S, TimeUnit.SECONDS)) {
             Log.w(TAG, "capture timed out")
+            shots.compareAndSet(shot, null)
             return null
         }
+        // A late frame from this shot must not be mistaken for the next one (the retake).
+        shots.compareAndSet(shot, null)
         return shot.jpeg
     }
 
