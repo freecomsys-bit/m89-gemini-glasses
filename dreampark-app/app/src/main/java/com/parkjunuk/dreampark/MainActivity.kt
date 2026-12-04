@@ -179,10 +179,6 @@ class MainActivity : ComponentActivity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     engine.onPageFinished()
                 }
-
-                override fun onPageCommitVisible(view: WebView?, url: String?) {
-                    engine.onPageFinished()
-                }
             }
             webChromeClient = object : WebChromeClient() {
                 // The site talks to the user with alert()/confirm(); a dialog would freeze the run,

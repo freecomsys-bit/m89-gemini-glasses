@@ -274,6 +274,13 @@ class AutoEngine(
         load(DreamSite.LOGIN, 30_000)
         delay(800)
         var state = probeRetry()
+        if (state != null && !state.optBoolean("login") && !state.optBoolean("loggedIn")) {
+            // The login page lost its form (a redirect or a layout change): the home page carries
+            // the same #ms_id / #ms_password form, so try it before giving up.
+            load(DreamSite.HOME, 30_000)
+            delay(800)
+            state = probeRetry()
+        }
         if (state == null) {
             fail("로그인 페이지를 읽지 못했습니다. 네트워크를 확인해 주세요.")
             return false
