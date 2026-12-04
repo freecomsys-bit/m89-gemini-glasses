@@ -1,0 +1,174 @@
+package com.parkjunuk.eartranslator.live
+
+import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import java.util.Base64
+import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * The Gemini Live setup and the frames the interpreter sends and must understand. No network: these
+ * read the JSON the app writes and the server frames it parses.
+ */
+class GeminiInterpreterProtocolTest {
+
+    private fun setup(
+        profile: GeminiInterpreterProtocol.SetupProfile = GeminiInterpreterProtocol.SetupProfile.FULL,
+        listen: ListenLanguage = ListenLanguage.AUTO,
+        resumeHandle: String? = null,
+    ): JSONObject = JSONObject(
+        GeminiInterpreterProtocol.buildSetup(
+            model = "gemini-4-live",
+            listen = listen,
+            voice = "Kore",
+            profile = profile,
+            resumeHandle = resumeHandle,
+        ),
+    ).getJSONObject("setup")
+
+    private fun systemText(setup: JSONObject): String =
+        setup.getJSONObject("systemInstruction").getJSONArray("parts").getJSONObject(0).getString("text")
+
+    @Test
+    fun setupAlwaysAsksForKoreanAudio() {
+        val generation = setup().getJSONObject("generationConfig")
+        assertEquals("AUDIO", generation.getJSONArray("responseModalities").getString(0))
+        val speech = generation.getJSONObject("speechConfig")
+        assertEquals("ko-KR", speech.getString("languageCode"))
+        assertEquals(
+            "Kore",
+            speech.getJSONObject("voiceConfig")
+                .getJSONObject("prebuiltVoiceConfig")
+                .getString("voiceName"),
+        )
+    }
+
+    @Test
+    fun setupCarriesTheStrictInterpreterInstruction() {
+        val text = systemText(setup())
+        assertTrue(text.startsWith(InterpreterPrompt.STRICT))
+        assertTrue(text.contains("Mandarin Chinese"))
+    }
+
+    @Test
+    fun aFixedLanguageIsNamedInTheInstruction() {
+        val text = systemText(setup(listen = ListenLanguage.JAPANESE))
+        assertTrue(text.contains("The speaker speaks Japanese"))
+        assertTrue(text.contains("Translate Japanese into Korean"))
+    }
+
+    @Test
+    fun theModelIsSentWithTheModelsPrefix() {
+        assertEquals("models/gemini-4-live", setup().getString("model"))
+    }
+
+    @Test
+    fun theFullSetupTunesTheVoiceDetectionForContinuousSpeech() {
+        val setup = setup()
+        val realtime = setup.getJSONObject("realtimeInputConfig")
+        val detection = realtime.getJSONObject("automaticActivityDetection")
+        assertEquals(false, detection.getBoolean("disabled"))
+        assertEquals("START_SENSITIVITY_HIGH", detection.getString("startOfSpeechSensitivity"))
+        assertEquals("END_SENSITIVITY_LOW", detection.getString("endOfSpeechSensitivity"))
+        assertEquals("START_OF_ACTIVITY_INTERRUPTS", realtime.getString("activityHandling"))
+        // Subtitles need both sides transcribed.
+        assertNotNull(setup.optJSONObject("inputAudioTranscription"))
+        assertNotNull(setup.optJSONObject("outputAudioTranscription"))
+        // An hour-long conversation must not run out of context.
+        assertNotNull(setup.optJSONObject("contextWindowCompression"))
+    }
+
+    @Test
+    fun theMinimalSetupKeepsTheSubtitlesAndDropsOnlyTheTuning() {
+        val setup = setup(GeminiInterpreterProtocol.SetupProfile.MINIMAL)
+        assertNull(setup.optJSONObject("realtimeInputConfig"))
+        assertNull(setup.optJSONObject("contextWindowCompression"))
+        assertNotNull(setup.optJSONObject("inputAudioTranscription"))
+        assertNotNull(setup.optJSONObject("outputAudioTranscription"))
+        assertTrue(systemText(setup).startsWith(InterpreterPrompt.STRICT))
+    }
+
+    @Test
+    fun aResumptionHandleIsPassedBackOnTheNextSocket() {
+        val resumption = setup(resumeHandle = "handle-123").getJSONObject("sessionResumption")
+        assertEquals("handle-123", resumption.getString("handle"))
+    }
+
+    @Test
+    fun noToolsAreDeclared() {
+        // A tool would let the model act instead of translate; the interpreter has none.
+        assertNull(setup().optJSONArray("tools"))
+    }
+
+    @Test
+    fun audioGoesAsSixteenKilohertzPcm() {
+        val pcm = byteArrayOf(1, 2, 3, 4)
+        val frame = JSONObject(GeminiInterpreterProtocol.buildAudio(pcm)).getJSONObject("realtimeInput")
+            .getJSONObject("audio")
+        assertEquals("audio/pcm;rate=16000", frame.getString("mimeType"))
+        assertArrayEquals(pcm, Base64.getDecoder().decode(frame.getString("data")))
+    }
+
+    @Test
+    fun theConnectRequestAsksForThePersonalKey() {
+        val request = GeminiInterpreterProtocol.buildConnectRequest("AIza-test")
+        assertEquals("generativelanguage.googleapis.com", request.url.host)
+        assertEquals("AIza-test", request.url.queryParameter("key"))
+        assertTrue(request.url.isHttps)
+    }
+
+    @Test
+    fun setupCompleteIsRecognised() {
+        val events = GeminiInterpreterProtocol.parseServerMessage("""{"setupComplete":{}}""")
+        assertEquals(listOf<InterpreterEvent>(InterpreterEvent.SetupComplete), events)
+    }
+
+    @Test
+    fun transcriptionFragmentsArriveAsOriginalAndTranslation() {
+        val raw = """
+            {"serverContent":{"inputTranscription":{"text":"こんにちは"},"outputTranscription":{"text":"안녕하세요"}}}
+        """.trimIndent()
+        val events = GeminiInterpreterProtocol.parseServerMessage(raw)!!
+        assertEquals(InterpreterEvent.OriginalDelta("こんにちは"), events[0])
+        assertEquals(InterpreterEvent.TranslationDelta("안녕하세요"), events[1])
+    }
+
+    @Test
+    fun modelAudioIsDecodedAndTurnCompleteIsANewLine() {
+        val pcm = byteArrayOf(9, 8, 7, 6)
+        val encoded = Base64.getEncoder().encodeToString(pcm)
+        val raw = """{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"data":"$encoded"}}]},"turnComplete":true}}"""
+        val events = GeminiInterpreterProtocol.parseServerMessage(raw)!!
+        assertArrayEquals(pcm, (events[0] as InterpreterEvent.Audio).pcm)
+        assertEquals(InterpreterEvent.TurnComplete, events[1])
+    }
+
+    @Test
+    fun aServerErrorIsTheOnlyEventOfItsFrame() {
+        val events = GeminiInterpreterProtocol.parseServerMessage(
+            """{"error":{"code":1007,"message":"invalid argument"}}""",
+        )!!
+        assertEquals(1, events.size)
+        val error = events[0] as InterpreterEvent.Error
+        assertEquals("invalid argument", error.message)
+    }
+
+    @Test
+    fun goAwayAndResumptionAreReadSoALongSessionSurvives() {
+        val goAway = GeminiInterpreterProtocol.parseServerMessage("""{"goAway":{"timeLeft":"30s"}}""")!!
+        assertEquals(InterpreterEvent.GoAway("30s"), goAway[0])
+        val resumption = GeminiInterpreterProtocol.parseServerMessage(
+            """{"sessionResumptionUpdate":{"newHandle":"abc","resumable":true}}""",
+        )!!
+        assertEquals(InterpreterEvent.Resumption("abc"), resumption[0])
+    }
+
+    @Test
+    fun aFrameThatIsNotJsonIsIgnoredInsteadOfThrowing() {
+        assertNull(GeminiInterpreterProtocol.parseServerMessage("not json"))
+    }
+}

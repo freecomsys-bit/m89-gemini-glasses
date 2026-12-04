@@ -1,0 +1,381 @@
+package com.parkjunuk.eartranslator.live
+
+import android.content.Context
+import android.media.AudioManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import com.parkjunuk.eartranslator.prefs.AiEngine
+import com.parkjunuk.eartranslator.prefs.EarPrefs
+import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+
+/**
+ * The single screen's whole state: the continuous interpreter, the subtitle history, and the
+ * push-to-talk translation of my own Korean.
+ *
+ * One live session exists at a time ([GeminiInterpreterSession] or [OpenAiInterpreterSession],
+ * chosen by the settings). Changing the language pair restarts it, because the language is part of
+ * the session's instruction; changing the voice does the same. Nothing here posts, speaks in the
+ * user's name, or spends money beyond the API calls the user started.
+ */
+object InterpreterController : InterpreterSession.Listener {
+    data class Caption(val original: String, val translation: String, val at: Long)
+
+    enum class Phase { IDLE, CONNECTING, LISTENING, ERROR }
+
+    data class UiState(
+        val phase: Phase = Phase.IDLE,
+        val status: String = "대기 중",
+        val running: Boolean = false,
+        val engine: AiEngine = AiEngine.GEMINI,
+        val listen: ListenLanguage = ListenLanguage.AUTO,
+        val myTarget: PartnerLanguage = PartnerLanguage.JAPANESE,
+        val original: String = "",
+        val translation: String = "",
+        val history: List<Caption> = emptyList(),
+        val error: String? = null,
+        val pttRecording: Boolean = false,
+        val pttBusy: Boolean = false,
+        val pttOriginal: String? = null,
+        val pttTranslation: String? = null,
+        val micLevel: Float = 0f,
+        val outputLabel: String = "폰 스피커",
+        val outputBluetooth: Boolean = false,
+    )
+
+    private const val MAX_HISTORY = 40
+    private const val PTT_MAX_MS = 20_000L
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    @Volatile
+    private var appContext: Context? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recorder = SpeechRecorder()
+    private var session: InterpreterSession? = null
+    private var levelJob: Job? = null
+    private var autoStopJob: Job? = null
+    private var deviceWatch: (() -> Unit)? = null
+
+    private val original = StringBuilder()
+    private val translation = StringBuilder()
+
+    fun init(context: Context) {
+        runCatching {
+            if (appContext != null) return
+            val app = context.applicationContext
+            appContext = app
+            val prefs = EarPrefs.get(app)
+            _state.update {
+                it.copy(engine = prefs.engine, listen = prefs.listen, myTarget = prefs.myTarget)
+            }
+            refreshOutput()
+            deviceWatch = AudioRouting.watchDevices(app) { refreshOutput() }
+        }
+    }
+
+    fun refreshOutput() {
+        val app = appContext ?: return
+        runCatching {
+            val output = AudioRouting.output(app)
+            _state.update {
+                it.copy(
+                    outputLabel = output.label + if (output.bluetooth) " (블루투스)" else "",
+                    outputBluetooth = output.bluetooth,
+                )
+            }
+        }
+    }
+
+    fun toggle() {
+        if (_state.value.running) stop() else start()
+    }
+
+    fun start() {
+        val app = appContext ?: return
+        if (_state.value.running) return
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            _state.update {
+                it.copy(
+                    error = if (prefs.engine == AiEngine.OPENAI) {
+                        "OpenAI API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+                    } else {
+                        "Gemini API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요."
+                    },
+                )
+            }
+            return
+        }
+        clearBuffers()
+        val created = when (prefs.engine) {
+            AiEngine.GEMINI -> GeminiInterpreterSession(app, prefs, this)
+            AiEngine.OPENAI -> OpenAiInterpreterSession(app, prefs, this)
+        }
+        session = created
+        _state.update {
+            it.copy(
+                running = true,
+                phase = Phase.CONNECTING,
+                status = "연결 중",
+                engine = prefs.engine,
+                listen = prefs.listen,
+                myTarget = prefs.myTarget,
+                error = null,
+                original = "",
+                translation = "",
+                history = emptyList(),
+            )
+        }
+        InterpreterService.start(app)
+        created.start()
+    }
+
+    fun stop(reason: String? = null) {
+        val app = appContext
+        val current = session
+        session = null
+        runCatching { current?.stop(reason) }
+        runCatching { recorder.cancel() }
+        levelJob?.cancel()
+        autoStopJob?.cancel()
+        TtsSpeaker.stop()
+        app?.let { AudioRouting.restore(it) }
+        app?.let { InterpreterService.stop(it) }
+        clearBuffers()
+        _state.update {
+            it.copy(
+                running = false,
+                phase = Phase.IDLE,
+                status = "대기 중",
+                original = "",
+                translation = "",
+                pttRecording = false,
+                pttBusy = false,
+                micLevel = 0f,
+            )
+        }
+    }
+
+    fun setListen(language: ListenLanguage) {
+        val app = appContext ?: return
+        EarPrefs.get(app).listen = language
+        _state.update { it.copy(listen = language) }
+        if (_state.value.running) restartSession()
+    }
+
+    fun setMyTarget(language: PartnerLanguage) {
+        val app = appContext ?: return
+        EarPrefs.get(app).myTarget = language
+        _state.update { it.copy(myTarget = language) }
+    }
+
+    /** Re-reads the settings after the sheet saved them (engine/model/voice changes). */
+    fun reloadSettings() {
+        val app = appContext ?: return
+        val prefs = EarPrefs.get(app)
+        val engineChanged = prefs.engine != _state.value.engine
+        _state.update {
+            it.copy(engine = prefs.engine, listen = prefs.listen, myTarget = prefs.myTarget)
+        }
+        if (_state.value.running && engineChanged) restartSession()
+    }
+
+    /** A language/engine change takes effect immediately: the old session is replaced. */
+    private fun restartSession() {
+        val app = appContext ?: return
+        val current = session
+        session = null
+        runCatching { current?.stop("언어 변경") }
+        clearBuffers()
+        _state.update {
+            it.copy(phase = Phase.CONNECTING, status = "언어 바꾸는 중", original = "", translation = "")
+        }
+        scope.launch {
+            delay(250)
+            if (!_state.value.running) return@launch
+            val prefs = EarPrefs.get(app)
+            val created = when (prefs.engine) {
+                AiEngine.GEMINI -> GeminiInterpreterSession(app, prefs, this@InterpreterController)
+                AiEngine.OPENAI -> OpenAiInterpreterSession(app, prefs, this@InterpreterController)
+            }
+            session = created
+            created.start()
+        }
+    }
+
+    // ── push to talk ─────────────────────────────────────────────────────────
+
+    /** First tap starts recording my Korean, the next tap translates it and speaks it out loud. */
+    fun togglePtt() {
+        val app = appContext ?: return
+        if (_state.value.pttBusy) return
+        if (_state.value.pttRecording) {
+            finishPtt()
+            return
+        }
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            _state.update { it.copy(error = "API 키가 없습니다. ⚙️ 설정에서 키를 입력해 주세요.") }
+            return
+        }
+        TtsSpeaker.stop()
+        AudioRouting.restore(app)
+        // My own Korean must not be translated into my earbud by the live session at the same time.
+        session?.setMuted(true)
+        if (!recorder.start()) {
+            session?.setMuted(false)
+            _state.update { it.copy(error = "마이크를 열지 못했습니다. 권한을 확인해 주세요.") }
+            return
+        }
+        _state.update {
+            it.copy(pttRecording = true, pttOriginal = null, pttTranslation = null, error = null, micLevel = 0f)
+        }
+        levelJob?.cancel()
+        levelJob = scope.launch {
+            while (_state.value.pttRecording) {
+                _state.update { it.copy(micLevel = recorder.level) }
+                delay(120)
+            }
+            _state.update { it.copy(micLevel = 0f) }
+        }
+        autoStopJob?.cancel()
+        autoStopJob = scope.launch {
+            delay(PTT_MAX_MS)
+            if (_state.value.pttRecording) finishPtt()
+        }
+    }
+
+    private fun finishPtt() {
+        val app = appContext ?: return
+        levelJob?.cancel()
+        autoStopJob?.cancel()
+        val wav = recorder.stop()
+        _state.update { it.copy(pttRecording = false, micLevel = 0f) }
+        if (wav == null) {
+            session?.setMuted(false)
+            _state.update { it.copy(error = "녹음이 너무 짧습니다. 다시 말해 주세요.") }
+            return
+        }
+        val target = _state.value.myTarget
+        val prefs = EarPrefs.get(app)
+        _state.update { it.copy(pttBusy = true) }
+        scope.launch {
+            val result = Translator.translateAudio(prefs, wav, target)
+            if (!result.ok) {
+                session?.setMuted(false)
+                _state.update {
+                    it.copy(pttBusy = false, error = result.error ?: "번역에 실패했습니다")
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    pttBusy = false,
+                    pttOriginal = result.transcript.ifBlank { null },
+                    pttTranslation = result.translation,
+                )
+            }
+            speakToPartner(app, result.translation, target)
+        }
+    }
+
+    /** The translated Korean-side sentence goes to the phone's loudspeaker, for the person in front. */
+    private fun speakToPartner(context: Context, text: String, target: PartnerLanguage) {
+        AudioRouting.toPhoneSpeaker(context)
+        TtsSpeaker.speak(
+            context = context,
+            text = text,
+            languageTag = target.ttsTag,
+            stream = AudioManager.STREAM_VOICE_CALL,
+        ) { warning ->
+            AudioRouting.restore(context)
+            session?.setMuted(false)
+            if (warning != null) _state.update { it.copy(error = warning) }
+        }
+    }
+
+    fun replayPtt() {
+        val app = appContext ?: return
+        val text = _state.value.pttTranslation ?: return
+        session?.setMuted(true)
+        speakToPartner(app, text, _state.value.myTarget)
+    }
+
+    fun clearError() {
+        _state.update { it.copy(error = null) }
+    }
+
+    // ── session callbacks ────────────────────────────────────────────────────
+
+    override fun onState(state: InterpreterSession.State, detail: String) {
+        val phase = when (state) {
+            InterpreterSession.State.IDLE -> Phase.IDLE
+            InterpreterSession.State.CONNECTING -> Phase.CONNECTING
+            InterpreterSession.State.LISTENING -> Phase.LISTENING
+            InterpreterSession.State.ERROR -> Phase.ERROR
+        }
+        _state.update {
+            it.copy(
+                phase = phase,
+                status = detail.ifBlank { it.status },
+                // A failed session is no longer running: the big button goes back to 시작.
+                running = phase == Phase.CONNECTING || phase == Phase.LISTENING,
+            )
+        }
+        if (phase == Phase.ERROR) {
+            session = null
+            appContext?.let { InterpreterService.stop(it) }
+        }
+    }
+
+    override fun onOriginalDelta(text: String) {
+        original.append(text)
+        _state.update { it.copy(original = original.toString().trimStart()) }
+    }
+
+    override fun onTranslationDelta(text: String) {
+        translation.append(text)
+        _state.update { it.copy(translation = translation.toString().trimStart()) }
+    }
+
+    override fun onTurnFinished() {
+        finishCurrent()
+    }
+
+    override fun onError(message: String) {
+        _state.update { it.copy(error = message) }
+    }
+
+    private fun finishCurrent() {
+        val spoken = original.toString().trim()
+        val korean = translation.toString().trim()
+        clearBuffers()
+        if (spoken.isBlank() && korean.isBlank()) {
+            _state.update { it.copy(original = "", translation = "") }
+            return
+        }
+        val caption = Caption(spoken, korean, System.currentTimeMillis())
+        _state.update {
+            it.copy(
+                original = "",
+                translation = "",
+                history = (it.history + caption).takeLast(MAX_HISTORY),
+            )
+        }
+    }
+
+    private fun clearBuffers() {
+        original.setLength(0)
+        translation.setLength(0)
+    }
+}

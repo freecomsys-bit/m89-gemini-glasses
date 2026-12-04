@@ -1,0 +1,210 @@
+package com.parkjunuk.eartranslator.prefs
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * The personal API keys, encrypted with an Android Keystore AES-GCM key before they are written to
+ * the app's preferences. The raw key never sits in a plain preference file or in a log.
+ */
+object SecretStore {
+    private const val KEY_ALIAS = "ear_translator_api_key"
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val IV_BYTES = 12
+    private const val TAG_BITS = 128
+
+    private fun secretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build(),
+        )
+        return generator.generateKey()
+    }
+
+    fun encrypt(plain: String): String? = runCatching {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val encrypted = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+    }.getOrNull()
+
+    fun decrypt(blob: String): String? = runCatching {
+        val bytes = Base64.decode(blob, Base64.NO_WRAP)
+        if (bytes.size <= IV_BYTES) {
+            null
+        } else {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(
+                Cipher.DECRYPT_MODE,
+                secretKey(),
+                GCMParameterSpec(TAG_BITS, bytes, 0, IV_BYTES),
+            )
+            String(cipher.doFinal(bytes, IV_BYTES, bytes.size - IV_BYTES), Charsets.UTF_8)
+        }
+    }.getOrNull()
+}
+
+/** The app's settings: engine, keys, models, the language pair and the volume of the earpiece. */
+class EarPrefs private constructor(context: Context) {
+    companion object {
+        const val DEFAULT_GEMINI_MODEL = "gemini-4-live"
+        const val DEFAULT_GEMINI_VOICE = "Kore"
+        const val DEFAULT_OPENAI_MODEL = "gpt-realtime"
+        const val DEFAULT_OPENAI_VOICE = "marin"
+        const val DEFAULT_OPENAI_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
+
+        val GEMINI_MODELS = listOf(
+            "gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+        )
+        val GEMINI_VOICES = listOf(
+            "Kore", "Puck", "Charon", "Sulafat", "Fenrir", "Aoede", "Leda", "Orus",
+        )
+        val OPENAI_MODELS = listOf(
+            "gpt-realtime",
+            "gpt-realtime-2.1",
+            "gpt-realtime-mini",
+            "gpt-realtime-2.1-mini",
+        )
+        val OPENAI_VOICES = listOf(
+            "marin", "cedar", "alloy", "ash", "coral", "sage", "verse", "shimmer",
+        )
+
+        @Volatile
+        private var instance: EarPrefs? = null
+
+        fun get(context: Context): EarPrefs =
+            instance ?: synchronized(this) {
+                instance ?: EarPrefs(context.applicationContext).also { instance = it }
+            }
+    }
+
+    private val prefs = context.getSharedPreferences("ear_translator", Context.MODE_PRIVATE)
+
+    // Every read is defensive: a preference file a partial write left odd must not throw while a
+    // Compose screen is reading it.
+    private fun str(key: String): String? = runCatching { prefs.getString(key, null) }.getOrNull()
+
+    private fun write(block: android.content.SharedPreferences.Editor.() -> Unit) {
+        runCatching { prefs.edit().apply(block).apply() }
+    }
+
+    private fun secret(key: String): String =
+        runCatching { str(key)?.let(SecretStore::decrypt) }.getOrNull().orEmpty()
+
+    private fun putSecret(key: String, value: String) = write {
+        val trimmed = value.trim()
+        if (trimmed.isBlank()) remove(key) else SecretStore.encrypt(trimmed)?.let { putString(key, it) }
+    }
+
+    /** Which provider the live interpreter and the push-to-talk translation use. */
+    var engine: AiEngine
+        get() = runCatching { AiEngine.valueOf(str("engine") ?: "") }.getOrDefault(AiEngine.GEMINI)
+        set(value) = write { putString("engine", value.name) }
+
+    var geminiKey: String
+        get() = secret("gemini_key_enc")
+        set(value) = putSecret("gemini_key_enc", value)
+
+    var openAiKey: String
+        get() = secret("openai_key_enc")
+        set(value) = putSecret("openai_key_enc", value)
+
+    fun activeKey(): String = if (engine == AiEngine.OPENAI) openAiKey else geminiKey
+
+    fun hasActiveKey(): Boolean = activeKey().isNotBlank()
+
+    var geminiModel: String
+        get() = str("gemini_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_MODEL
+        set(value) = write {
+            putString("gemini_model", value.trim().removePrefix("models/").ifBlank { DEFAULT_GEMINI_MODEL })
+        }
+
+    var geminiVoice: String
+        get() = str("gemini_voice")?.takeIf { it.isNotBlank() } ?: DEFAULT_GEMINI_VOICE
+        set(value) = write { putString("gemini_voice", value.trim().ifBlank { DEFAULT_GEMINI_VOICE }) }
+
+    var openAiModel: String
+        get() {
+            val stored = str("openai_model")?.trim().orEmpty()
+            // A retired Beta-era name cannot be opened on the GA interface.
+            if (stored.startsWith("gpt-4o-realtime", true) ||
+                stored.startsWith("gpt-4o-mini-realtime", true)
+            ) {
+                return DEFAULT_OPENAI_MODEL
+            }
+            return stored.ifBlank { DEFAULT_OPENAI_MODEL }
+        }
+        set(value) = write { putString("openai_model", value.trim().ifBlank { DEFAULT_OPENAI_MODEL }) }
+
+    var openAiVoice: String
+        get() = str("openai_voice")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_VOICE
+        set(value) = write { putString("openai_voice", value.trim().ifBlank { DEFAULT_OPENAI_VOICE }) }
+
+    var openAiTranscribeModel: String
+        get() = str("openai_transcribe_model")?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_TRANSCRIBE_MODEL
+        set(value) = write {
+            putString("openai_transcribe_model", value.trim().ifBlank { DEFAULT_OPENAI_TRANSCRIBE_MODEL })
+        }
+
+    /** What the other person speaks; AUTO lets the model work it out. */
+    var listen: ListenLanguage
+        get() = runCatching { ListenLanguage.valueOf(str("listen_lang") ?: "") }
+            .getOrDefault(ListenLanguage.AUTO)
+        set(value) = write { putString("listen_lang", value.name) }
+
+    /** What my own Korean is translated into for the person in front of me. */
+    var myTarget: PartnerLanguage
+        get() = runCatching { PartnerLanguage.valueOf(str("my_target") ?: "") }
+            .getOrDefault(PartnerLanguage.JAPANESE)
+        set(value) = write { putString("my_target", value.name) }
+}
+
+/** The AI provider the app talks to. Gemini works on its free tier; OpenAI needs a paid key. */
+enum class AiEngine(val label: String) {
+    GEMINI("Gemini"),
+    OPENAI("OpenAI (ChatGPT)"),
+}
+
+/** The languages the app translates into Korean, plus the automatic choice. */
+enum class ListenLanguage(
+    val chip: String,
+    val partner: PartnerLanguage?,
+    val spoken: String,
+) {
+    AUTO("자동(일/영/중)", null, "Japanese, English or Chinese"),
+    JAPANESE("일본어", PartnerLanguage.JAPANESE, "Japanese"),
+    ENGLISH("영어", PartnerLanguage.ENGLISH, "English"),
+    CHINESE("중국어", PartnerLanguage.CHINESE, "Mandarin Chinese"),
+}
+
+/** The foreign languages my own Korean can be spoken back in. */
+enum class PartnerLanguage(
+    val label: String,
+    val flag: String,
+    val spoken: String,
+    val ttsTag: String,
+    val apiCode: String,
+) {
+    JAPANESE("일본어", "🇯🇵", "Japanese", "ja-JP", "ja"),
+    ENGLISH("영어", "🇺🇸", "English", "en-US", "en"),
+    CHINESE("중국어", "🇨🇳", "Mandarin Chinese", "zh-CN", "zh"),
+}

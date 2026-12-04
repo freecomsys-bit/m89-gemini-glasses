@@ -1,0 +1,196 @@
+package com.parkjunuk.eartranslator
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.parkjunuk.eartranslator.live.InterpreterController
+import com.parkjunuk.eartranslator.prefs.EarPrefs
+import com.parkjunuk.eartranslator.ui.EarTheme
+import com.parkjunuk.eartranslator.ui.MainScreen
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // An interpreter is watched continuously: the screen must not sleep in the middle of a
+        // conversation, and the foreground service keeps the audio and socket alive.
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        enableEdgeToEdge()
+        setContent {
+            EarTheme {
+                AppRoot()
+            }
+        }
+    }
+}
+
+private fun requiredPermissions(): List<String> = buildList {
+    add(Manifest.permission.RECORD_AUDIO)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        add(Manifest.permission.BLUETOOTH_CONNECT)
+    } else {
+        add(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+}
+
+private fun hasAllPermissions(context: Context): Boolean = requiredPermissions().all {
+    ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+}
+
+@Composable
+private fun AppRoot() {
+    val context = LocalContext.current
+    val prefs = remember { EarPrefs.get(context) }
+    var permissionsOk by remember { mutableStateOf(hasAllPermissions(context)) }
+    var crashReport by remember { mutableStateOf<String?>(null) }
+
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permissionsOk = hasAllPermissions(context)
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { InterpreterController.init(context) }
+            .onFailure { Log.w("MainActivity", "controller init failed: ${it.message}") }
+        crashReport = runCatching { CrashLog.last(context) }.getOrNull()
+        if (!hasAllPermissions(context)) launcher.launch(requiredPermissions().toTypedArray())
+    }
+
+    val state by InterpreterController.state.collectAsState()
+
+    Scaffold { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!permissionsOk) {
+                PermissionBanner { launcher.launch(requiredPermissions().toTypedArray()) }
+            }
+            Box(Modifier.fillMaxSize()) {
+                MainScreen(
+                    state = state,
+                    prefs = prefs,
+                    onToggle = {
+                        if (permissionsOk) {
+                            runCatching { InterpreterController.toggle() }
+                        } else {
+                            launcher.launch(requiredPermissions().toTypedArray())
+                        }
+                    },
+                    onListen = { runCatching { InterpreterController.setListen(it) } },
+                    onPtt = {
+                        if (permissionsOk) {
+                            runCatching { InterpreterController.togglePtt() }
+                        } else {
+                            launcher.launch(requiredPermissions().toTypedArray())
+                        }
+                    },
+                    onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
+                    onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
+                    onDismissError = { runCatching { InterpreterController.clearError() } },
+                    onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
+                )
+            }
+        }
+        crashReport?.let { report ->
+            CrashDialog(
+                report = report,
+                onClose = {
+                    runCatching { CrashLog.clear(context) }
+                    crashReport = null
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun CrashDialog(report: String, onClose: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("앱이 한 번 종료되었습니다") },
+        text = {
+            Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    "아래 기록을 '복사'로 복사해 보내 주시면 원인을 바로 찾을 수 있습니다.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    report,
+                    modifier = Modifier.padding(top = 8.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    CrashLog.copy(context, report)
+                    Toast.makeText(context, "오류 기록을 복사했습니다", Toast.LENGTH_SHORT).show()
+                },
+            ) { Text("복사") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("닫기") } },
+    )
+}
+
+@Composable
+private fun PermissionBanner(onRequest: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text("권한이 필요합니다", fontWeight = FontWeight.SemiBold)
+            Text(
+                "마이크(상대 말 듣기), 블루투스 이어폰 상태, 알림 권한을 허용해 주세요. " +
+                    "마이크는 통역 버튼을 누른 동안에만 켜집니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                fontSize = 12.sp,
+            )
+            TextButton(onClick = onRequest) { Text("권한 허용") }
+        }
+    }
+}

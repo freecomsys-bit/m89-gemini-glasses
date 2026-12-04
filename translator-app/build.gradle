@@ -1,0 +1,8 @@
+// 실시간 통역 (EarTranslator) — a single-module, lightweight Android app.
+// It lives beside android/CyanBridge in this repository but is a build of its own; nothing here
+// is included by the M89 비서 build and nothing there is included by this one.
+plugins {
+    alias(libs.plugins.android.application) apply false
+    alias(libs.plugins.kotlin.android) apply false
+    alias(libs.plugins.kotlin.compose.compiler) apply false
+}

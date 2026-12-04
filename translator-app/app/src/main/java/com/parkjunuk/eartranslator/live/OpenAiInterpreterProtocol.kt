@@ -1,0 +1,192 @@
+package com.parkjunuk.eartranslator.live
+
+import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import java.util.Base64
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** One decoded OpenAI Realtime server event the interpreter reacts to. */
+sealed interface OpenAiInterpreterEvent {
+    data object SessionCreated : OpenAiInterpreterEvent
+
+    data object SessionUpdated : OpenAiInterpreterEvent
+
+    data object SpeechStarted : OpenAiInterpreterEvent
+
+    /** A fragment of what the speaker said. */
+    data class OriginalDelta(val text: String) : OpenAiInterpreterEvent
+
+    /** The finished transcript of one utterance, for a server that sent no deltas. */
+    data class OriginalDone(val text: String) : OpenAiInterpreterEvent
+
+    /** A fragment of the Korean translation. */
+    data class TranslationDelta(val text: String) : OpenAiInterpreterEvent
+
+    /** 24 kHz mono PCM16 Korean speech from `response.output_audio.delta`. */
+    class Audio(val pcm: ByteArray) : OpenAiInterpreterEvent
+
+    data object ResponseDone : OpenAiInterpreterEvent
+
+    data class ServerError(val message: String, val param: String?, val code: String?) :
+        OpenAiInterpreterEvent
+}
+
+/**
+ * The OpenAI Realtime wire format of the interpreter, on the GA interface (`/v1/realtime`, no
+ * retired `OpenAI-Beta` header).
+ *
+ * It is the shape `M89 비서` verified: `session.type = "realtime"`, `audio.input`/`audio.output`,
+ * `output_modalities`. What it changes is the instruction (the strict interpreter rule) and the
+ * turn detection: the server answers 350 ms after the speaker stops, so the Korean follows the
+ * other person closely, and the input transcription is pinned to the chosen language where the
+ * app knows it.
+ */
+object OpenAiInterpreterProtocol {
+    const val ENDPOINT = "https://api.openai.com/v1/realtime"
+    const val DEFAULT_MODEL = "gpt-realtime"
+    const val INPUT_SAMPLE_RATE_HZ = 24_000
+    const val OUTPUT_SAMPLE_RATE_HZ = 24_000
+    const val DEFAULT_TRANSCRIBE_MODEL = "gpt-4o-mini-transcribe"
+
+    val MODELS = listOf("gpt-realtime", "gpt-realtime-2.1", "gpt-realtime-mini", "gpt-realtime-2.1-mini")
+
+    /** Tried in order when the account cannot open the model it asked for. */
+    val MODEL_FALLBACKS = listOf("gpt-realtime", "gpt-realtime-mini")
+
+    val VOICES = listOf("marin", "cedar", "alloy", "ash", "coral", "sage", "verse", "shimmer")
+
+    fun normalizeModel(model: String): String {
+        val trimmed = model.trim()
+        if (trimmed.isBlank()) return DEFAULT_MODEL
+        val lower = trimmed.lowercase()
+        if (lower.startsWith("gpt-4o-realtime") || lower.startsWith("gpt-4o-mini-realtime")) {
+            return DEFAULT_MODEL
+        }
+        return trimmed
+    }
+
+    fun modelChain(model: String): List<String> =
+        (listOf(normalizeModel(model)) + MODEL_FALLBACKS).distinct()
+
+    fun normalizeVoice(voice: String): String {
+        val trimmed = voice.trim().lowercase()
+        return if (trimmed in VOICES) trimmed else "marin"
+    }
+
+    fun buildConnectRequest(apiKey: String, model: String): Request = Request.Builder()
+        .url(
+            ENDPOINT.toHttpUrl().newBuilder()
+                .addQueryParameter("model", normalizeModel(model))
+                .build(),
+        )
+        .header("Authorization", "Bearer ${apiKey.trim()}")
+        // No `OpenAI-Beta: realtime=v1`: that header selects the retired Beta API.
+        .build()
+
+    enum class SessionShape { FULL, MINIMAL }
+
+    /**
+     * The GA `session.update`: Korean output audio, the input transcription that feeds the original
+     * subtitle, and server VAD that answers as soon as the speaker stops.
+     */
+    fun buildSessionUpdate(
+        listen: ListenLanguage,
+        voice: String,
+        transcribeModel: String,
+        shape: SessionShape = SessionShape.FULL,
+    ): String {
+        val transcription = JSONObject()
+            .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
+        // Telling the transcriber the language stops an English word inside Japanese from being
+        // heard as English. AUTO leaves it to the model.
+        listen.partner?.let { transcription.put("language", it.apiCode) }
+        val audioInput = JSONObject().put("format", pcmFormat(INPUT_SAMPLE_RATE_HZ))
+        if (shape == SessionShape.FULL) {
+            audioInput.put("transcription", transcription)
+            audioInput.put(
+                "turn_detection",
+                JSONObject()
+                    .put("type", "server_vad")
+                    .put("threshold", 0.5)
+                    .put("prefix_padding_ms", 250)
+                    .put("silence_duration_ms", 350)
+                    .put("create_response", true)
+                    .put("interrupt_response", true),
+            )
+        } else {
+            // A refused field is dropped, but the turn detection the interpreter depends on stays.
+            audioInput.put(
+                "turn_detection",
+                JSONObject().put("type", "server_vad").put("create_response", true),
+            )
+        }
+        val audio = JSONObject()
+            .put("input", audioInput)
+            .put(
+                "output",
+                JSONObject()
+                    .put("format", pcmFormat(OUTPUT_SAMPLE_RATE_HZ))
+                    .put("voice", normalizeVoice(voice)),
+            )
+        val session = JSONObject()
+            .put("type", "realtime")
+            .put("instructions", InterpreterPrompt.systemInstruction(listen).take(8_000))
+            .put("output_modalities", JSONArray().put("audio"))
+            .put("audio", audio)
+        return JSONObject().put("type", "session.update").put("session", session).toString()
+    }
+
+    private fun pcmFormat(rate: Int): JSONObject = JSONObject()
+        .put("type", "audio/pcm")
+        .put("rate", rate)
+
+    /** `input_audio_buffer.append` at the session's 24 kHz PCM16 input format. */
+    fun buildAudioAppend(pcm24k: ByteArray): String = JSONObject()
+        .put("type", "input_audio_buffer.append")
+        .put("audio", Base64.getEncoder().encodeToString(pcm24k))
+        .toString()
+
+    /** Decodes one server frame; `null` when it is not a JSON object. */
+    fun parseServerMessage(raw: String): List<OpenAiInterpreterEvent>? {
+        val message = runCatching { JSONObject(raw) }.getOrElse { return null }
+        val events = mutableListOf<OpenAiInterpreterEvent>()
+        when (message.optString("type")) {
+            "session.created" -> events += OpenAiInterpreterEvent.SessionCreated
+            "session.updated" -> events += OpenAiInterpreterEvent.SessionUpdated
+            "input_audio_buffer.speech_started" -> events += OpenAiInterpreterEvent.SpeechStarted
+            "conversation.item.input_audio_transcription.delta" ->
+                message.optString("delta").takeIf { it.isNotBlank() }
+                    ?.let { events += OpenAiInterpreterEvent.OriginalDelta(it) }
+            "conversation.item.input_audio_transcription.completed" ->
+                message.optString("transcript").takeIf { it.isNotBlank() }
+                    ?.let { events += OpenAiInterpreterEvent.OriginalDone(it) }
+            "response.output_audio_transcript.delta",
+            "response.audio_transcript.delta",
+            "response.output_text.delta",
+            "response.text.delta",
+            -> message.optString("delta").takeIf { it.isNotBlank() }
+                ?.let { events += OpenAiInterpreterEvent.TranslationDelta(it) }
+            "response.output_audio.delta", "response.audio.delta" -> {
+                val encoded = message.optString("delta")
+                if (encoded.isNotBlank()) {
+                    runCatching { Base64.getMimeDecoder().decode(encoded) }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { events += OpenAiInterpreterEvent.Audio(it) }
+                }
+            }
+            "response.done" -> events += OpenAiInterpreterEvent.ResponseDone
+            "error" -> {
+                val error = message.optJSONObject("error")
+                events += OpenAiInterpreterEvent.ServerError(
+                    message = error?.optString("message").orEmpty().ifBlank { raw.take(300) },
+                    param = error?.optString("param")?.takeIf { it.isNotBlank() },
+                    code = error?.optString("code")?.takeIf { it.isNotBlank() },
+                )
+            }
+        }
+        return events
+    }
+}

@@ -63,12 +63,25 @@ chmod +x gradlew
 echo "== apk =="
 ls -l app/build/outputs/apk/debug/
 
+# ── 실시간 통역 (translator-app) ───────────────────────────────────────────────
+# A separate Gradle build in this repository (its own settings.gradle), so nothing here shares a
+# module or a task with M89 비서. It is built with the same wrapper and the same fixed debug key,
+# and its APK is published beside the assistant APK under its own file name.
+echo "== 실시간 통역 app =="
+cd "$ROOT/translator-app"
+echo "sdk.dir=$SDK" > local.properties
+"$ROOT/android/CyanBridge/gradlew" -p "$ROOT/translator-app" --no-daemon --stacktrace \
+  --max-workers=4 -PtestAbi=arm64-v8a :app:testDebugUnitTest :app:assembleDebug
+ls -l app/build/outputs/apk/debug/
+
 if [ -n "${GH_TOKEN:-}" ]; then
   cd "$ROOT"
   apk="$(ls android/CyanBridge/app/build/outputs/apk/debug/*.apk | head -n 1)"
   cp "$apk" m89-1.0.7-m89-debug.apk
+  translator_apk="$(ls translator-app/app/build/outputs/apk/debug/*.apk | head -n 1)"
+  cp "$translator_apk" earbud-translator-debug.apk
   gh release delete apk-latest --yes --cleanup-tag || true
-  gh release create apk-latest m89-1.0.7-m89-debug.apk \
-    --title "M89 비서 APK (latest)" \
-    --notes "Debug APK, arm64-v8a, applicationId com.parkjunuk.m89assistant (M89 비서 1.0.7-m89, Gemini + OpenAI Realtime GA, AI take_photo tool so the glasses only shoot when the answer needs eyes, fresh-photo-first rule so \"이거 뭐야\" always captures a new picture instead of reusing an older one, session-start photo priming removed). Built from ${GITHUB_SHA:-local}."
+  gh release create apk-latest m89-1.0.7-m89-debug.apk earbud-translator-debug.apk \
+    --title "M89 비서 · 실시간 통역 APK (latest)" \
+    --notes "Debug APKs, arm64-v8a. m89-1.0.7-m89-debug.apk: applicationId com.parkjunuk.m89assistant (M89 비서 1.0.7-m89, Gemini + OpenAI Realtime GA, AI take_photo tool so the glasses only shoot when the answer needs eyes, fresh-photo-first rule so \"이거 뭐야\" always captures a new picture instead of reusing an older one, session-start photo priming removed). earbud-translator-debug.apk: applicationId com.parkjunuk.eartranslator (실시간 통역 1.0.0, Bluetooth-earbud simultaneous interpreter, continuous Gemini Live / OpenAI Realtime GA streaming with input+output subtitles, strict interpreter instruction, push-to-talk Korean to Japanese/English/Chinese on the phone speaker). Both signed with the same fixed debug key. Built from ${GITHUB_SHA:-local}."
 fi
