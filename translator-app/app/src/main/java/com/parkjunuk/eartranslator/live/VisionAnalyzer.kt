@@ -172,6 +172,8 @@ object VisionAnalyzer {
         data class Rejected(val message: String) : Attempt
         data class Busy(val message: String) : Attempt
         data class Failed(val message: String) : Attempt
+        /** The allowance is spent: no other model in the chain will answer either. */
+        data class Quota(val message: String) : Attempt
     }
 
     private fun analyzeGemini(apiKey: String, jpeg: ByteArray, prompt: String): Result {
@@ -215,6 +217,7 @@ object VisionAnalyzer {
                         break
                     }
                     is Attempt.Failed -> return Result(false, "", model, attempt.message)
+                    is Attempt.Quota -> return Result(false, "", model, attempt.message)
                 }
             }
         }
@@ -245,13 +248,20 @@ object VisionAnalyzer {
                 val serverMessage = runCatching {
                     JSONObject(raw).optJSONObject("error")?.optString("message")
                 }.getOrNull()
+                // One wording for capacity, shared with the translator and the live socket. A spent
+                // allowance ends the whole chain here instead of asking every model in it.
+                when (GeminiErrorFormatter.kindOf(result.code, raw)) {
+                    GeminiErrorFormatter.Kind.PER_MINUTE -> return Attempt.Busy(GeminiErrorFormatter.RATE_LIMITED)
+                    GeminiErrorFormatter.Kind.EXHAUSTED -> return Attempt.Quota(GeminiErrorFormatter.QUOTA_EXHAUSTED)
+                    GeminiErrorFormatter.Kind.NONE -> Unit
+                }
                 return when (result.code) {
                     404 -> Attempt.ModelMissing("모델 $model 을(를) 찾을 수 없습니다")
                     400 -> Attempt.Rejected(
                         "요청이 거부되었습니다 (HTTP 400): ${serverMessage ?: "이미지나 프롬프트를 확인하세요"}",
                     )
                     401, 403 -> Attempt.Failed("이 키로는 분석을 쓸 수 없습니다 (HTTP ${result.code})")
-                    429 -> Attempt.Busy("요청 한도를 넘었습니다 (HTTP 429). 잠시 뒤 다시 시도하세요.")
+                    429 -> Attempt.Quota(GeminiErrorFormatter.QUOTA_EXHAUSTED)
                     500, 502, 503, 504 ->
                         Attempt.Busy("모델 $model 이(가) 잠시 과부하입니다 (HTTP ${result.code}).")
                     else -> Attempt.Failed("분석 실패 (HTTP ${result.code}): ${serverMessage ?: "알 수 없는 오류"}")

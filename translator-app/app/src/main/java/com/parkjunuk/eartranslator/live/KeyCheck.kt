@@ -38,7 +38,8 @@ object KeyCheck {
 
     private sealed interface Signal {
         data class Ready(val model: String) : Signal
-        data class Refused(val message: String) : Signal
+        /** [quota] when the refusal is a spent allowance, so the second setup shape can be skipped. */
+        data class Refused(val message: String, val quota: Boolean = false) : Signal
     }
 
     fun gemini(apiKey: String, model: String, voice: String, listen: ListenLanguage): Result {
@@ -71,7 +72,11 @@ object KeyCheck {
                             "(${signal.model})"
                     },
                 )
-                is Signal.Refused -> lastError = signal.message
+                is Signal.Refused -> {
+                    lastError = signal.message
+                    // A spent allowance refuses every setup shape the same way.
+                    if (signal.quota) return Result(false, lastError)
+                }
                 null -> Unit
             }
         }
@@ -132,9 +137,15 @@ object KeyCheck {
             for (event in events) {
                 when (event) {
                     InterpreterEvent.SetupComplete -> queue.offer(Signal.Ready(modelOf(setup)))
-                    is InterpreterEvent.Error -> queue.offer(
-                        Signal.Refused(event.message.ifBlank { event.raw.take(200) }),
-                    )
+                    is InterpreterEvent.Error -> {
+                        val quota = GeminiErrorFormatter.quotaMessage(event.code, event.raw)
+                        queue.offer(
+                            Signal.Refused(
+                                quota ?: event.message.ifBlank { event.raw.take(200) },
+                                quota = quota != null,
+                            ),
+                        )
+                    }
                     else -> Unit
                 }
             }
@@ -143,19 +154,20 @@ object KeyCheck {
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
             val httpCode = response?.code
             val body = response?.body?.let { runCatching { it.string() }.getOrNull() }
-            queue.offer(
-                Signal.Refused(
-                    buildString {
-                        append(t.message ?: "연결 오류")
-                        if (httpCode != null) append(" (HTTP ").append(httpCode).append(')')
-                        if (!body.isNullOrBlank()) append(": ").append(body.take(200))
-                    },
-                ),
-            )
+            val detail = buildString {
+                append(t.message ?: "연결 오류")
+                if (httpCode != null) append(" (HTTP ").append(httpCode).append(')')
+                if (!body.isNullOrBlank()) append(": ").append(body.take(200))
+            }
+            val quota = GeminiErrorFormatter.quotaMessage(httpCode ?: 0, detail)
+            queue.offer(Signal.Refused(quota ?: detail, quota = quota != null))
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-            queue.offer(Signal.Refused("연결이 닫혔습니다 (code=$code)"))
+            val quota = GeminiErrorFormatter.quotaMessage(code, reason)
+            queue.offer(
+                Signal.Refused(quota ?: "연결이 닫혔습니다 (code=$code)", quota = quota != null),
+            )
             webSocket.close(1000, null)
         }
 

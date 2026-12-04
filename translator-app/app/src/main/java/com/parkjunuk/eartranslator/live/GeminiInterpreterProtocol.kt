@@ -12,8 +12,11 @@ import org.json.JSONObject
 
 /** One thing a Live server frame asks the app to do, in the order it must be handled. */
 sealed interface InterpreterEvent {
-    /** A top-level `error`; when present it is the only event of the message. */
-    data class Error(val message: String, val raw: String) : InterpreterEvent
+    /**
+     * A top-level `error`; when present it is the only event of the message. [code] is the `code`
+     * Google sent (429 for a spent quota), 0 when the frame carried none.
+     */
+    data class Error(val message: String, val raw: String, val code: Int = 0) : InterpreterEvent
 
     data object SetupComplete : InterpreterEvent
 
@@ -312,7 +315,13 @@ object GeminiInterpreterProtocol {
     fun parseServerMessage(raw: String): List<InterpreterEvent>? {
         val message = runCatching { JSONObject(raw) }.getOrElse { return null }
         message.optJSONObject("error")?.let { error ->
-            return listOf(InterpreterEvent.Error(error.optString("message"), error.toString()))
+            return listOf(
+                InterpreterEvent.Error(
+                    error.optString("message"),
+                    error.toString(),
+                    error.optInt("code"),
+                ),
+            )
         }
         val events = mutableListOf<InterpreterEvent>()
         if (message.has("setupComplete")) events += InterpreterEvent.SetupComplete

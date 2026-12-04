@@ -180,6 +180,9 @@ object Translator {
                         if (attempt.fatal) return Result(false, error = attempt.message)
                         break
                     }
+                    is Attempt.Quota ->
+                        // Out of capacity: every model in the chain would answer 429 too.
+                        return Result(false, error = attempt.message)
                 }
             }
         }
@@ -199,6 +202,7 @@ object Translator {
                     lastError = attempt.message
                     if (attempt.fatal) return Result(false, error = attempt.message)
                 }
+                is Attempt.Quota -> return Result(false, error = attempt.message)
             }
         }
         return Result(false, error = lastError)
@@ -217,6 +221,9 @@ object Translator {
             val fatal: Boolean = false,
             val code: Int = 0,
         ) : Attempt
+
+        /** The allowance is spent (or the minute is full): the message is already user-ready. */
+        data class Quota(val message: String) : Attempt
     }
 
     private fun requestGemini(
@@ -256,6 +263,13 @@ object Translator {
                 val serverMessage = runCatching {
                     JSONObject(raw).optJSONObject("error")?.optString("message")
                 }.getOrNull()
+                // A spent allowance or a full minute is not a per-model problem: say it in the
+                // one wording, and for an exhausted allowance stop the whole chain here.
+                when (GeminiErrorFormatter.kindOf(result.code, raw)) {
+                    GeminiErrorFormatter.Kind.PER_MINUTE -> return Attempt.Busy(GeminiErrorFormatter.RATE_LIMITED)
+                    GeminiErrorFormatter.Kind.EXHAUSTED -> return Attempt.Quota(GeminiErrorFormatter.QUOTA_EXHAUSTED)
+                    GeminiErrorFormatter.Kind.NONE -> Unit
+                }
                 return when (result.code) {
                     404 -> Attempt.Missing("모델 $model 을(를) 찾을 수 없습니다")
                     400 -> Attempt.Failed(
@@ -264,7 +278,7 @@ object Translator {
                         code = 400,
                     )
                     401, 403 -> Attempt.Failed("이 키로는 번역을 쓸 수 없습니다 (HTTP ${result.code})", fatal = true)
-                    429 -> Attempt.Busy("요청 한도를 넘었습니다. 잠시 뒤 다시 시도하세요.")
+                    429 -> Attempt.Quota(GeminiErrorFormatter.QUOTA_EXHAUSTED)
                     500, 502, 503, 504 -> Attempt.Busy("모델 $model 이(가) 잠시 과부하입니다 (HTTP ${result.code}).")
                     else -> Attempt.Failed("번역 실패 (HTTP ${result.code}): ${serverMessage ?: "알 수 없는 오류"}")
                 }

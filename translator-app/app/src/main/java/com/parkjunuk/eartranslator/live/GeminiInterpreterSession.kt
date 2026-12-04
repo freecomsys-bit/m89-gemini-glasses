@@ -295,7 +295,10 @@ class GeminiInterpreterSession(
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (socket !== webSocket) return
             socket = null
-            if (active) reconnectOrFail("소켓이 닫혔습니다 (code=$code${if (reason.isBlank()) "" else ", $reason"})")
+            if (!active) return
+            // A close that says quota is final: six reconnects would each be refused the same way.
+            if (failIfQuota(code, reason)) return
+            reconnectOrFail("소켓이 닫혔습니다 (code=$code${if (reason.isBlank()) "" else ", $reason"})")
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -309,12 +312,15 @@ class GeminiInterpreterSession(
                 if (httpCode != null) append(" (HTTP ").append(httpCode).append(')')
                 if (!body.isNullOrBlank()) append(": ").append(body.take(200))
             }
+            if (!active) return
+            // A handshake refused for capacity (HTTP 429) or the same words in its body: say it
+            // once, in the one wording, instead of walking the setup ladder.
+            if (failIfQuota(httpCode ?: 0, detail)) return
             if (!ready && httpCode == null) {
                 // The handshake itself failed: one retry lower in the setup ladder.
                 advanceAttempt("연결 실패: $detail")
                 return
             }
-            if (!active) return
             if (!ready && httpCode != null) fail(detail) else reconnectOrFail(detail)
         }
     }
@@ -361,6 +367,8 @@ class GeminiInterpreterSession(
 
     private fun onServerError(event: InterpreterEvent.Error) {
         val detail = event.message.ifBlank { event.raw.take(300) }
+        // Out of quota is not a setup shape to retry: it is the answer the user needs, once.
+        if (failIfQuota(event.code, detail)) return
         if (!ready) {
             // The setup was refused: try the next shape (both tools, camera alone, search alone,
             // neither) instead of losing the assistant.
@@ -496,6 +504,18 @@ class GeminiInterpreterSession(
         audio = null
         setState(InterpreterSession.State.ERROR, message)
         listener.onError(message)
+    }
+
+    /**
+     * Ends the session with the shared capacity sentence when [code]/[detail] is a quota refusal,
+     * and reports whether it did. Every socket-level failure goes through here first, so an
+     * exhausted allowance is shown once instead of after six reconnect attempts.
+     */
+    private fun failIfQuota(code: Int, detail: String?): Boolean {
+        val message = GeminiErrorFormatter.quotaMessage(code, detail) ?: return false
+        Log.w(TAG, "quota refusal code=$code: ${detail?.take(200)}")
+        fail(message)
+        return true
     }
 
     private fun setState(next: InterpreterSession.State, detail: String) {

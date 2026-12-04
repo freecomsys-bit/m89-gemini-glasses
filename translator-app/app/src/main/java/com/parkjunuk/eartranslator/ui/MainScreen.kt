@@ -1296,18 +1296,28 @@ private fun ErrorCard(message: String, onDismiss: () -> Unit) {
         borderColor = EarPalette.Danger.copy(alpha = 0.2f),
         radius = 14.dp,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        // 1.0.11: the quota sentence is two lines long, so the message gets the full card width
+        // (the 닫기 button no longer squeezes it) and scrolls inside the card if a very long error
+        // ever comes in, instead of running off the bottom of a screen that cannot scroll.
+        Column(modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 2.dp)) {
             Text(
                 text = message,
                 fontSize = 12.sp,
-                lineHeight = 17.sp,
+                lineHeight = 18.sp,
                 color = Color(0xFF7F1D1D),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .verticalScroll(rememberScrollState()),
             )
-            TextButton(onClick = onDismiss) { Text("닫기", fontSize = 12.sp) }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                ) {
+                    Text("닫기", fontSize = 12.sp)
+                }
+            }
         }
     }
 }
