@@ -434,6 +434,7 @@ class GeminiInterpreterSession(
                 toolProfile = toolProfile,
                 left = left,
                 right = right,
+                situation = prefs.situation,
             ),
         )
     }

@@ -42,6 +42,12 @@ import java.util.concurrent.atomic.AtomicInteger
  * the same length is sent instead of nothing, so the server keeps seeing a live stream at real-time
  * pace and its voice-activity detector never mistakes the gap for the end of the conversation.
  *
+ * 1.0.12 adds the second, level-based reason to replace a microphone chunk with silence: the
+ * room itself. [noiseGate] is asked after the echo gate, on the way out, and hands back digital
+ * silence for anything that is not speech, plus a 500 ms hangover so a sentence's quiet ending is
+ * not cut off. Room noise forwarded as audio is a sentence a speech model can be talked into
+ * inventing; silence cannot be.
+ *
  * 1.0.4 adds the 👥 동시대화통역 output: with a [dualEar] router the track is opened as 24 kHz
  * **stereo**, and every translated line is written with the sample on one side and silence on the
  * other ([StereoPcm]), so the person wearing L hears one language and the person wearing R hears
@@ -90,6 +96,13 @@ class InterpreterAudioIo(
     @Volatile
     var muted: Boolean = false
 
+    /**
+     * 1.0.12: room noise never leaves the phone. It is applied to the microphone chunk that has
+     * already passed the echo gate, so the app's own translation is never mistaken for speech and
+     * never re-opened the gate.
+     */
+    private val noiseGate = AudioNoiseGate()
+
     private val captureRunning = AtomicBoolean(false)
     @Volatile
     private var record: AudioRecord? = null
@@ -128,6 +141,10 @@ class InterpreterAudioIo(
 
     @Volatile
     private var gateLogged = false
+
+    /** True while the noise gate's closed stretch has already been logged. */
+    @Volatile
+    private var noiseLogged = false
 
     @SuppressLint("MissingPermission")
     fun startCapture() {
@@ -169,6 +186,7 @@ class InterpreterAudioIo(
             onError("마이크 녹음을 시작하지 못했습니다: ${started.exceptionOrNull()?.message}")
             return
         }
+        noiseGate.reset()
         refreshRouting(SystemClock.elapsedRealtime(), force = true)
         deviceWatch = AudioRouting.watchDevices(context) {
             refreshRouting(SystemClock.elapsedRealtime(), force = true)
@@ -212,7 +230,16 @@ class InterpreterAudioIo(
                 bytes[index * 2] = (value and 0xFF).toByte()
                 bytes[index * 2 + 1] = ((value shr 8) and 0xFF).toByte()
             }
-            onChunk(bytes.copyOf(read * 2))
+            // 1.0.12: the last step before the server. A frame below the speech level, and outside
+            // the hangover, goes out as digital silence instead of room noise.
+            val forwarded = noiseGate.filter(bytes.copyOf(read * 2), now)
+            if (noiseGate.isOpen) {
+                noiseLogged = false
+            } else if (!noiseLogged) {
+                noiseLogged = true
+                Log.i(TAG, "noise gate closed (rms ${noiseGate.lastRms.toInt()})")
+            }
+            onChunk(forwarded)
         }
     }
 
@@ -345,6 +372,8 @@ class InterpreterAudioIo(
         pendingPlayback.set(0)
         lastPlaybackEndAtMillis = 0L
         gateLogged = false
+        noiseLogged = false
+        noiseGate.reset()
         dualPlayback?.reset()
         clearRoutingText()
         playback.shutdownNow()

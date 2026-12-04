@@ -4,6 +4,7 @@ import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -25,6 +26,7 @@ class InterpreterPromptTest {
             "If what you hear is Korean - including your own voice coming back from the phone " +
             "speaker - or is not meaningful speech in Japanese, English, Mandarin Chinese or " +
             "Filipino, do not translate, do not reply and stay completely silent: no text, no audio. " +
+            InterpreterPrompt.NOISE_RULE + " " +
             "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
             "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
 
@@ -345,5 +347,153 @@ class InterpreterPromptTest {
         )
         assertTrue(text.contains("Both people in this conversation speak English"))
         assertTrue(text.contains("NEVER answer questions"))
+    }
+
+    // ── 1.0.12: noise is not a word, and the situation is a word choice ───────
+
+    @Test
+    fun theNoiseRuleIsTheSentenceTheBriefPinsDown() {
+        val rule = InterpreterPrompt.NOISE_RULE
+        assertTrue(rule.startsWith("If the audio is background noise, breathing, coughing, short filler sounds"))
+        assertTrue(rule.contains("DO NOT guess or invent words"))
+        assertTrue(rule.contains("stay completely silent (no text, no audio)"))
+        assertTrue(rule.contains("Never hallucinate phrases."))
+        // The exact wording the brief gave, so a rewording is caught here.
+        assertEquals(
+            "If the audio is background noise, breathing, coughing, short filler sounds, or " +
+                "unclear/unintelligible fragments, DO NOT guess or invent words — stay completely " +
+                "silent (no text, no audio). Never hallucinate phrases.",
+            rule,
+        )
+    }
+
+    @Test
+    fun everyInterpreterInstructionCarriesTheNoiseRule() {
+        // The invented sentence came from audio that was never words, so the rule must reach the
+        // live session in all three interpreter shapes: one-way, dual-ear, and the short form.
+        ListenLanguage.entries.forEach { language ->
+            assertTrue(InterpreterPrompt.systemInstruction(language).contains(InterpreterPrompt.NOISE_RULE))
+            assertTrue(InterpreterPrompt.shortInstruction(language).contains(InterpreterPrompt.NOISE_RULE))
+        }
+        assertTrue(
+            InterpreterPrompt.dualEarInstruction(
+                ConversationLanguage.KOREAN,
+                ConversationLanguage.JAPANESE,
+            ).contains(InterpreterPrompt.NOISE_RULE),
+        )
+    }
+
+    @Test
+    fun theAssistantModeKeepsItsOwnInstructionWithoutTheInterpreterNoiseRule() {
+        // The assistant answers me; a rule about translating silence does not belong there.
+        assertFalse(InterpreterPrompt.ASSISTANT.contains(InterpreterPrompt.NOISE_RULE))
+    }
+
+    @Test
+    fun theGeneralSituationAddsNothingAtAll() {
+        // An upgraded app must behave exactly as 1.0.11 did until a chip is tapped.
+        ListenLanguage.entries.forEach { language ->
+            assertEquals("", InterpreterPrompt.contextHint(SituationPreset.GENERAL))
+            assertEquals(
+                InterpreterPrompt.systemInstruction(language),
+                InterpreterPrompt.systemInstruction(language, SituationPreset.GENERAL),
+            )
+        }
+    }
+
+    @Test
+    fun eachSituationAddsItsOwnSentenceWithoutBreakingTheClosingRule() {
+        listOf(
+            SituationPreset.TRAVEL,
+            SituationPreset.RESTAURANT,
+            SituationPreset.SHOPPING,
+        ).forEach { situation ->
+            val instruction = InterpreterPrompt.systemInstruction(ListenLanguage.JAPANESE, situation)
+            assertTrue("${situation.name} must add its context", instruction.contains(situation.hint))
+            // The model reads the silence rule last, whatever the context is.
+            assertTrue("${situation.name} must keep the closing rule", instruction.endsWith(InterpreterPrompt.SILENCE_RULE))
+            // And it must still be the strict interpreter, not a chat about the venue.
+            assertTrue(instruction.startsWith(InterpreterPrompt.STRICT))
+            // The context never licenses guessing.
+            assertTrue(instruction.contains("never"))
+        }
+        assertTrue(InterpreterPrompt.contextHint(SituationPreset.RESTAURANT).contains("restaurant or cafe"))
+        assertTrue(InterpreterPrompt.contextHint(SituationPreset.TRAVEL).contains("airport"))
+        assertTrue(InterpreterPrompt.contextHint(SituationPreset.SHOPPING).contains("duty free"))
+    }
+
+    @Test
+    fun theDualEarModeAlsoTakesTheSituation() {
+        val withContext = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.ENGLISH,
+            SituationPreset.RESTAURANT,
+        )
+        assertTrue(withContext.contains(SituationPreset.RESTAURANT.hint))
+        assertTrue(withContext.endsWith("silence is the only correct output."))
+        val sameLanguage = InterpreterPrompt.dualEarInstruction(
+            ConversationLanguage.ENGLISH,
+            ConversationLanguage.ENGLISH,
+            SituationPreset.SHOPPING,
+        )
+        assertTrue(sameLanguage.contains(SituationPreset.SHOPPING.hint))
+    }
+
+    @Test
+    fun theModeOverloadPassesTheSituationToTheModeThatUsesIt() {
+        assertEquals(
+            InterpreterPrompt.dualEarInstruction(
+                ConversationLanguage.KOREAN,
+                ConversationLanguage.ENGLISH,
+                SituationPreset.TRAVEL,
+            ),
+            InterpreterPrompt.systemInstruction(
+                mode = AssistantMode.DUAL_EAR,
+                listen = ListenLanguage.AUTO,
+                left = ConversationLanguage.KOREAN,
+                right = ConversationLanguage.ENGLISH,
+                situation = SituationPreset.TRAVEL,
+            ),
+        )
+        assertEquals(
+            InterpreterPrompt.systemInstruction(ListenLanguage.AUTO, SituationPreset.SHOPPING),
+            InterpreterPrompt.systemInstruction(
+                mode = AssistantMode.INTERPRET,
+                listen = ListenLanguage.AUTO,
+                situation = SituationPreset.SHOPPING,
+            ),
+        )
+    }
+
+    @Test
+    fun theSituationChipsAreTheFourTheBriefAsksFor() {
+        assertEquals(
+            listOf("일반", "여행·공항", "식당·카페", "쇼핑·면세"),
+            SituationPreset.entries.map { it.label },
+        )
+        assertEquals(
+            listOf("💬 일반", "✈️ 여행", "🍽️ 식당", "🛍️ 쇼핑"),
+            SituationPreset.entries.map { it.chip },
+        )
+        assertEquals("일반", SituationPreset.GENERAL.short)
+        assertEquals(SituationPreset.GENERAL, SituationPreset.entries.first())
+        // The short names keep four chips on one row.
+        assertTrue(SituationPreset.entries.all { it.short.length <= 3 })
+    }
+
+    @Test
+    fun everySituationButGeneralExplainsItselfInBothLanguages() {
+        SituationPreset.entries.forEach { situation ->
+            if (situation == SituationPreset.GENERAL) {
+                assertEquals("", situation.hint)
+                assertEquals("", situation.koHint)
+            } else {
+                assertTrue("${situation.name} needs an English hint", situation.hint.startsWith("Context: "))
+                assertTrue("${situation.name} needs a Korean hint", situation.koHint.startsWith("상황: "))
+                // Both warn against inventing what was not heard: the whole point of the upgrade.
+                assertTrue(situation.hint.contains("never"))
+                assertTrue(situation.koHint.contains("들리지 않은"))
+            }
+        }
     }
 }

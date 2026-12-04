@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import java.util.Base64
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -20,6 +21,7 @@ class OpenAiInterpreterProtocolTest {
         shape: OpenAiInterpreterProtocol.SessionShape = OpenAiInterpreterProtocol.SessionShape.FULL,
         mode: AssistantMode = AssistantMode.INTERPRET,
         toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
+        situation: SituationPreset = SituationPreset.GENERAL,
     ): JSONObject = JSONObject(
         OpenAiInterpreterProtocol.buildSessionUpdate(
             listen = listen,
@@ -28,6 +30,7 @@ class OpenAiInterpreterProtocolTest {
             shape = shape,
             mode = mode,
             toolProfile = toolProfile,
+            situation = situation,
         ),
     ).getJSONObject("session")
 
@@ -100,6 +103,33 @@ class OpenAiInterpreterProtocolTest {
         assertEquals("server_vad", detection.getString("type"))
         assertTrue(detection.getBoolean("create_response"))
         assertEquals(350, detection.getInt("silence_duration_ms"))
+    }
+
+    @Test
+    fun serverVadIsTunedSoRoomNoiseIsNotATurn() {
+        // 1.0.12: 0.5 let a clink or a breath count as speech, and a turn is a request to translate.
+        val detection = session()
+            .getJSONObject("audio")
+            .getJSONObject("input")
+            .getJSONObject("turn_detection")
+        assertEquals(0.6, detection.getDouble("threshold"), 0.0001)
+        assertEquals(0.6, OpenAiInterpreterProtocol.VAD_THRESHOLD, 0.0001)
+        // The first syllable that arrives a moment before the detector fires is still kept.
+        assertEquals(250, detection.getInt("prefix_padding_ms"))
+        // And the reply still follows the speaker as quickly as before.
+        assertEquals(350, detection.getInt("silence_duration_ms"))
+    }
+
+    @Test
+    fun theChosenSituationReachesTheSessionInstruction() {
+        val instructions = session(situation = SituationPreset.RESTAURANT).getString("instructions")
+        assertTrue(instructions.contains(SituationPreset.RESTAURANT.hint))
+        assertTrue(instructions.startsWith(InterpreterPrompt.STRICT))
+        // The general choice adds nothing, so the session of an untouched app is unchanged.
+        assertEquals(
+            InterpreterPrompt.systemInstruction(ListenLanguage.AUTO),
+            session().getString("instructions"),
+        )
     }
 
     @Test

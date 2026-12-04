@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import java.util.Base64
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -24,6 +25,7 @@ class GeminiInterpreterProtocolTest {
         resumeHandle: String? = null,
         mode: AssistantMode = AssistantMode.INTERPRET,
         toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
+        situation: SituationPreset = SituationPreset.GENERAL,
     ): JSONObject = JSONObject(
         GeminiInterpreterProtocol.buildSetup(
             model = "gemini-4-live",
@@ -33,6 +35,7 @@ class GeminiInterpreterProtocolTest {
             resumeHandle = resumeHandle,
             mode = mode,
             toolProfile = toolProfile,
+            situation = situation,
         ),
     ).getJSONObject("setup")
 
@@ -51,6 +54,27 @@ class GeminiInterpreterProtocolTest {
                 .getJSONObject("prebuiltVoiceConfig")
                 .getString("voiceName"),
         )
+    }
+
+    @Test
+    fun theChosenSituationReachesTheGeminiInstruction() {
+        val text = systemText(setup(situation = SituationPreset.TRAVEL))
+        assertTrue(text.contains(SituationPreset.TRAVEL.hint))
+        assertTrue(text.contains(InterpreterPrompt.NOISE_RULE))
+        // Untouched app: the instruction the 1.0.11 session sent, character for character.
+        assertEquals(InterpreterPrompt.systemInstruction(ListenLanguage.AUTO), systemText(setup()))
+    }
+
+    @Test
+    fun theSituationAlsoReachesTheDualEarInstruction() {
+        val text = systemText(
+            setup(
+                mode = AssistantMode.DUAL_EAR,
+                situation = SituationPreset.SHOPPING,
+            ),
+        )
+        assertTrue(text.contains(SituationPreset.SHOPPING.hint))
+        assertTrue(text.contains("LEFT earbud (L) speaks Korean"))
     }
 
     @Test

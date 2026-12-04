@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import java.util.Base64
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
@@ -69,6 +70,19 @@ object OpenAiInterpreterProtocol {
 
     val VOICES = listOf("marin", "cedar", "alloy", "ash", "coral", "sage", "verse", "shimmer")
 
+    /**
+     * 1.0.12: how easily server VAD calls something speech.
+     *
+     * 0.5 was low enough that a room's noise, a clink or a breath counted as a turn, and a turn is
+     * a request for a translation — which the model then had to produce out of nothing. 0.6 is
+     * where the words are still heard and those sounds are not. [SILENCE_DURATION_MS] keeps the
+     * reply as quick as it was, and [PREFIX_PADDING_MS] keeps the first syllable that arrives just
+     * before the detector fires.
+     */
+    const val VAD_THRESHOLD = 0.6
+    const val VAD_PREFIX_PADDING_MS = 250
+    const val VAD_SILENCE_DURATION_MS = 350
+
     fun normalizeModel(model: String): String {
         val trimmed = model.trim()
         if (trimmed.isBlank()) return DEFAULT_MODEL
@@ -116,6 +130,7 @@ object OpenAiInterpreterProtocol {
         toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
+        situation: SituationPreset = SituationPreset.GENERAL,
     ): String {
         val transcription = JSONObject()
             .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
@@ -130,9 +145,9 @@ object OpenAiInterpreterProtocol {
                 "turn_detection",
                 JSONObject()
                     .put("type", "server_vad")
-                    .put("threshold", 0.5)
-                    .put("prefix_padding_ms", 250)
-                    .put("silence_duration_ms", 350)
+                    .put("threshold", VAD_THRESHOLD)
+                    .put("prefix_padding_ms", VAD_PREFIX_PADDING_MS)
+                    .put("silence_duration_ms", VAD_SILENCE_DURATION_MS)
                     .put("create_response", true)
                     .put("interrupt_response", true),
             )
@@ -161,6 +176,7 @@ object OpenAiInterpreterProtocol {
                     left = left,
                     right = right,
                     cameraTool = mode == AssistantMode.ASSISTANT && toolProfile.camera,
+                    situation = situation,
                 ).take(8_000),
             )
             .put("output_modalities", JSONArray().put("audio"))

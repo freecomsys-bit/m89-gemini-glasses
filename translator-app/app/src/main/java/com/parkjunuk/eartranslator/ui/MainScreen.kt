@@ -81,6 +81,7 @@ import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,6 +108,7 @@ fun MainScreen(
     onMyTarget: (PartnerLanguage) -> Unit,
     onLeftLanguage: (ConversationLanguage) -> Unit,
     onRightLanguage: (ConversationLanguage) -> Unit,
+    onSituation: (SituationPreset) -> Unit = {},
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
     onAskPhoto: () -> Unit = {},
@@ -151,6 +153,12 @@ fun MainScreen(
                 onRight = onRightLanguage,
             )
             AssistantMode.ASSISTANT -> Unit
+        }
+
+        // 1.0.12: one line of situation chips. The AI 비서 tab keeps its own three cards and its
+        // scrolling layout, so the row belongs only to the two interpreter tabs.
+        if (state.mode != AssistantMode.ASSISTANT) {
+            SituationChips(selected = state.situation, onSelect = onSituation)
         }
 
         StartButton(
@@ -213,6 +221,8 @@ fun MainScreen(
                 myTarget = state.myTarget,
                 onListen = onListen,
                 onMyTarget = onMyTarget,
+                situation = state.situation,
+                onSituation = onSituation,
                 onClose = {
                     settingsOpen = false
                     onSettingsSaved()
@@ -438,6 +448,33 @@ private fun OutputBadgeCard(label: String, bluetooth: Boolean, headset: Boolean)
 }
 
 // ── language pickers ──────────────────────────────────────────────────────────────────────────
+
+/**
+ * 1.0.12: the situation, as one row of four equal chips under the language picker.
+ *
+ * One tap changes it for every sentence after it, and EarPrefs saves it, so the restaurant chosen
+ * at lunch is still the restaurant at dinner. The chips use the short name (여행, not 여행·공항) so
+ * four of them fit one 30 dp row on a 320 dp phone without a second line; the settings sheet
+ * spells the whole name out.
+ */
+@Composable
+private fun SituationChips(selected: SituationPreset, onSelect: (SituationPreset) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        SituationPreset.entries.forEach { preset ->
+            ChoiceChip(
+                text = preset.chip,
+                selected = selected == preset,
+                onClick = { onSelect(preset) },
+                modifier = Modifier.weight(1f),
+                height = 30.dp,
+                fontSize = 10.5.sp,
+                accent = EarPalette.Teal,
+                accentSoft = EarPalette.TealSoft,
+                horizontalPadding = 2.dp,
+            )
+        }
+    }
+}
 
 /**
  * 실시간 통역: what the other person speaks.
@@ -1333,6 +1370,8 @@ private fun SettingsSheet(
     myTarget: PartnerLanguage,
     onListen: (ListenLanguage) -> Unit,
     onMyTarget: (PartnerLanguage) -> Unit,
+    situation: SituationPreset,
+    onSituation: (SituationPreset) -> Unit,
     onClose: () -> Unit,
 ) {
     var engine by remember { mutableStateOf(prefs.engine) }
@@ -1547,6 +1586,25 @@ private fun SettingsSheet(
                 )
             }
         }
+
+        FlowRowLabel("상황 힌트")
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            SituationPreset.entries.forEach { candidate ->
+                ChoiceChip(
+                    text = candidate.fullChip,
+                    selected = situation == candidate,
+                    onClick = { onSituation(candidate) },
+                    height = 34.dp,
+                    fontSize = 11.5.sp,
+                    horizontalPadding = 12.dp,
+                )
+            }
+        }
+        Text(
+            "고른 상황에 맞는 단어로 통역합니다. 들리지 않은 말은 지어내지 않습니다.",
+            fontSize = 10.5.sp,
+            color = EarPalette.TextTertiary,
+        )
 
         Button(
             onClick = onClose,

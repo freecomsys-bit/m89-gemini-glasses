@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 
 /**
  * The instruction both engines get. It is one place on purpose: the Gemini setup and the OpenAI
@@ -16,8 +17,25 @@ import com.parkjunuk.eartranslator.prefs.ListenLanguage
  * 1.0.2 adds [ASSISTANT], the AI 비서 mode: there the model is not an interpreter at all, so the
  * Korean-silence rule is the one thing that must *not* apply. The two instructions are kept in
  * this one object so the Gemini and OpenAI setups still cannot drift apart.
+ *
+ * 1.0.12 adds [NOISE_RULE]: the user heard the model invent a sentence now and then, and the
+ * likely source is audio that was never words — a fan, a cough, a half-heard fragment. The rule
+ * names each of those and demands silence for them, and [contextHint] adds the situation the user
+ * tapped (여행·공항 / 식당·카페 / 쇼핑·면세) so ordinary words are translated with the vocabulary the
+ * place actually uses.
  */
 object InterpreterPrompt {
+    /**
+     * 1.0.12: the sentence for audio that is not a word. The interpreter's job is translation, so
+     * a model that has nothing to translate will still try to say something unless it is told, in
+     * so many words, that these sounds are silence and that a guessed phrase is the one thing it
+     * must never produce.
+     */
+    const val NOISE_RULE =
+        "If the audio is background noise, breathing, coughing, short filler sounds, or " +
+            "unclear/unintelligible fragments, DO NOT guess or invent words — stay completely " +
+            "silent (no text, no audio). Never hallucinate phrases."
+
     /**
      * The rule the brief pins down word for word. It goes first in the system instruction, before
      * anything about language, so the model reads it as its role rather than as advice.
@@ -29,6 +47,7 @@ object InterpreterPrompt {
             "If what you hear is Korean - including your own voice coming back from the phone " +
             "speaker - or is not meaningful speech in Japanese, English, Mandarin Chinese or " +
             "Filipino, do not translate, do not reply and stay completely silent: no text, no audio. " +
+            NOISE_RULE + " " +
             "NEVER say or write filler such as \"대기 중입니다\", \"기다리는 중\", \"listening\" or " +
             "\"I am waiting\". When there is nothing to translate, silence is the only correct output."
 
@@ -113,16 +132,31 @@ object InterpreterPrompt {
             "The speaker speaks Filipino (Tagalog). Translate Filipino into Korean."
     }
 
-    fun systemInstruction(listen: ListenLanguage): String =
-        "$STRICT ${languageRule(listen)} " +
-            "Speak only after a complete utterance in the partner's language. " +
-            "Keep the speaker's meaning and tone; never soften, summarize away or add content. " +
+    fun systemInstruction(listen: ListenLanguage, situation: SituationPreset = SituationPreset.GENERAL): String =
+        join(
+            STRICT,
+            languageRule(listen),
+            contextHint(situation),
+            "Speak only after a complete utterance in the partner's language.",
+            "Keep the speaker's meaning and tone; never soften, summarize away or add content.",
             "If a fragment is unclear, translate only what you can hear; if nothing is " +
-            "intelligible, say nothing. $SILENCE_RULE"
+                "intelligible, say nothing.",
+            SILENCE_RULE,
+        )
 
     /** A short version for a provider whose instruction budget is smaller. */
-    fun shortInstruction(listen: ListenLanguage): String =
-        "$STRICT ${languageRule(listen)} $SILENCE_RULE"
+    fun shortInstruction(listen: ListenLanguage, situation: SituationPreset = SituationPreset.GENERAL): String =
+        join(STRICT, languageRule(listen), contextHint(situation), SILENCE_RULE)
+
+    /**
+     * 1.0.12: the one sentence the chosen situation adds, or nothing for [SituationPreset.GENERAL].
+     * It sits before the closing silence rule so that rule stays the model's last instruction.
+     */
+    fun contextHint(situation: SituationPreset): String = situation.hint
+
+    /** Joins the parts of an instruction with single spaces, dropping the empty ones. */
+    private fun join(vararg parts: String): String =
+        parts.filter { it.isNotBlank() }.joinToString(" ")
 
     /**
      * The 👥 동시대화통역 instruction: two people, one earbud each, taking turns.
@@ -135,30 +169,45 @@ object InterpreterPrompt {
      * loud, and the app does not need one: it reads the script of the translation itself
      * ([DualEarRouter]) to decide the ear, which works on the first fragment and cannot be spoken.
      */
-    fun dualEarInstruction(left: ConversationLanguage, right: ConversationLanguage): String {
+    fun dualEarInstruction(
+        left: ConversationLanguage,
+        right: ConversationLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): String {
         if (left == right) {
-            return "You are a strict two-way interpreter. Both people in this conversation speak " +
-                "${left.spoken}, and each is wearing one earbud of the same pair. Repeat each " +
-                "complete utterance once, word for word in ${left.spoken}, and nothing else. " +
-                "NEVER answer questions, NEVER converse, NEVER comment and NEVER add anything of " +
-                "your own. Never translate your own voice coming back from the earbuds. $NO_FILLER"
+            return join(
+                "You are a strict two-way interpreter. Both people in this conversation speak " +
+                    "${left.spoken}, and each is wearing one earbud of the same pair. Repeat each " +
+                    "complete utterance once, word for word in ${left.spoken}, and nothing else. " +
+                    "NEVER answer questions, NEVER converse, NEVER comment and NEVER add anything " +
+                    "of your own. Never translate your own voice coming back from the earbuds.",
+                NOISE_RULE,
+                contextHint(situation),
+                NO_FILLER,
+            )
         }
-        return "You are a strict two-way simultaneous interpreter for two people who take turns " +
-            "talking, each wearing one earbud of the same pair. The person on the LEFT earbud (L) " +
-            "speaks ${left.spoken}. The person on the RIGHT earbud (R) speaks ${right.spoken}. " +
-            "While ${left.spoken} is spoken, translate it immediately and ONLY into " +
-            "${right.spoken}: that translation is played into the RIGHT ear. While ${right.spoken} " +
-            "is spoken, translate it immediately and ONLY into ${left.spoken}: that translation is " +
-            "played into the LEFT ear. Never translate into any other language and never into the " +
-            "language that was just spoken. " +
-            "NEVER answer questions, NEVER converse, NEVER comment, NEVER greet, NEVER explain and " +
-            "NEVER add anything of your own: output ONLY the translation of the last complete " +
-            "utterance, in the language of the person who did not say it. " +
-            "Never say which language you heard, never announce or name the direction, and never " +
-            "speak or write a tag such as [TO_L] or [TO_R] out loud: the app decides the ear from " +
-            "the language of your text, so write nothing but the translated sentence. " +
-            "Never translate your own voice coming back from the earbuds: if the only thing you can " +
-            "hear is the translation you just spoke, stay completely silent. $NO_FILLER"
+        return join(
+            "You are a strict two-way simultaneous interpreter for two people who take turns " +
+                "talking, each wearing one earbud of the same pair. The person on the LEFT earbud " +
+                "(L) speaks ${left.spoken}. The person on the RIGHT earbud (R) speaks " +
+                "${right.spoken}. While ${left.spoken} is spoken, translate it immediately and " +
+                "ONLY into ${right.spoken}: that translation is played into the RIGHT ear. While " +
+                "${right.spoken} is spoken, translate it immediately and ONLY into " +
+                "${left.spoken}: that translation is played into the LEFT ear. Never translate " +
+                "into any other language and never into the language that was just spoken. " +
+                "NEVER answer questions, NEVER converse, NEVER comment, NEVER greet, NEVER " +
+                "explain and NEVER add anything of your own: output ONLY the translation of the " +
+                "last complete utterance, in the language of the person who did not say it. " +
+                "Never say which language you heard, never announce or name the direction, and " +
+                "never speak or write a tag such as [TO_L] or [TO_R] out loud: the app decides the " +
+                "ear from the language of your text, so write nothing but the translated " +
+                "sentence. Never translate your own voice coming back from the earbuds: if the " +
+                "only thing you can hear is the translation you just spoke, stay completely " +
+                "silent.",
+            NOISE_RULE,
+            contextHint(situation),
+            NO_FILLER,
+        )
     }
 
     /** The last line of every interpreter instruction: silence instead of "I am listening". */
@@ -182,9 +231,11 @@ object InterpreterPrompt {
          * assistant instruction) neither — the live session always states which one it is.
          */
         cameraTool: Boolean? = null,
+        /** 1.0.12: where the conversation is taking place; [SituationPreset.GENERAL] adds nothing. */
+        situation: SituationPreset = SituationPreset.GENERAL,
     ): String = when (mode) {
         AssistantMode.ASSISTANT -> if (cameraTool == null) ASSISTANT else assistant(cameraTool)
-        AssistantMode.DUAL_EAR -> dualEarInstruction(left, right)
-        AssistantMode.INTERPRET -> systemInstruction(listen)
+        AssistantMode.DUAL_EAR -> dualEarInstruction(left, right, situation)
+        AssistantMode.INTERPRET -> systemInstruction(listen, situation)
     }
 }

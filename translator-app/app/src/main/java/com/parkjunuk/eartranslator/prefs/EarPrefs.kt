@@ -207,6 +207,16 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { OneTouchMode.valueOf(str("one_touch_mode") ?: "") }
             .getOrDefault(OneTouchMode.GENERAL)
         set(value) = write { putString("one_touch_mode", value.name) }
+
+    /**
+     * 1.0.12: where the conversation is taking place, which is half of what the model is told
+     * about it. It survives a restart like every other setting, because the restaurant chosen at
+     * lunch is still the restaurant at dinner — the user changes it when the place changes.
+     */
+    var situation: SituationPreset
+        get() = runCatching { SituationPreset.valueOf(str("situation_preset") ?: "") }
+            .getOrDefault(SituationPreset.GENERAL)
+        set(value) = write { putString("situation_preset", value.name) }
 }
 
 /**

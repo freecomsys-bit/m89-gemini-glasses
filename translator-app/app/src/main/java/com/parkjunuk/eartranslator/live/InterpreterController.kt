@@ -19,6 +19,7 @@ import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 
 /**
  * The single screen's whole state: the continuous interpreter, the subtitle history, and the
@@ -54,6 +55,8 @@ object InterpreterController : InterpreterSession.Listener {
         val leftLanguage: ConversationLanguage = ConversationLanguage.KOREAN,
         /** 👥 동시대화통역: the language of the person wearing the RIGHT earbud. */
         val rightLanguage: ConversationLanguage = ConversationLanguage.ENGLISH,
+        /** 1.0.12: where the conversation is happening — 여행·공항 / 식당·카페 / 쇼핑·면세. */
+        val situation: SituationPreset = SituationPreset.GENERAL,
         val original: String = "",
         val translation: String = "",
         val history: List<Caption> = emptyList(),
@@ -130,6 +133,7 @@ object InterpreterController : InterpreterSession.Listener {
                     leftLanguage = prefs.leftLanguage,
                     rightLanguage = prefs.rightLanguage,
                     oneTouch = prefs.oneTouchMode,
+                    situation = prefs.situation,
                 )
             }
             refreshOutput()
@@ -194,6 +198,7 @@ object InterpreterController : InterpreterSession.Listener {
                 myTarget = prefs.myTarget,
                 leftLanguage = prefs.leftLanguage,
                 rightLanguage = prefs.rightLanguage,
+                situation = prefs.situation,
                 error = null,
                 original = "",
                 translation = "",
@@ -326,6 +331,18 @@ object InterpreterController : InterpreterSession.Listener {
         val app = appContext ?: return
         EarPrefs.get(app).myTarget = language
         _state.update { it.copy(myTarget = language) }
+    }
+
+    /**
+     * 1.0.12: the situation chips above the transcript. The sentence it adds is part of the
+     * session's instruction, so a running session is replaced — the same as a language change.
+     */
+    fun setSituation(preset: SituationPreset) {
+        val app = appContext ?: return
+        if (_state.value.situation == preset) return
+        EarPrefs.get(app).situation = preset
+        _state.update { it.copy(situation = preset) }
+        if (_state.value.running) restartSession("상황 바꾸는 중")
     }
 
     // ── 1.0.5: 🤖 AI 비서 phone camera, precise analysis, one-touch modes ─────
@@ -558,20 +575,21 @@ object InterpreterController : InterpreterSession.Listener {
                 leftLanguage = prefs.leftLanguage,
                 rightLanguage = prefs.rightLanguage,
                 oneTouch = prefs.oneTouchMode,
+                situation = prefs.situation,
             )
         }
         if (_state.value.running && sessionChanged) restartSession()
     }
 
     /** A language/engine change takes effect immediately: the old session is replaced. */
-    private fun restartSession() {
+    private fun restartSession(statusLabel: String = "언어 바꾸는 중") {
         val app = appContext ?: return
         val current = session
         session = null
         runCatching { current?.stop("언어 변경") }
         clearBuffers()
         _state.update {
-            it.copy(phase = Phase.CONNECTING, status = "언어 바꾸는 중", original = "", translation = "")
+            it.copy(phase = Phase.CONNECTING, status = statusLabel, original = "", translation = "")
         }
         scope.launch {
             delay(250)

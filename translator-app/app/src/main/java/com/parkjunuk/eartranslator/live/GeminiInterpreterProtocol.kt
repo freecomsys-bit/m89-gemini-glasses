@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.ListenLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import java.util.Base64
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -78,8 +79,8 @@ object GeminiInterpreterProtocol {
 
     fun languageRule(listen: ListenLanguage): String = InterpreterPrompt.languageRule(listen)
 
-    fun systemInstruction(listen: ListenLanguage): String =
-        InterpreterPrompt.systemInstruction(listen)
+    fun systemInstruction(listen: ListenLanguage, situation: SituationPreset = SituationPreset.GENERAL): String =
+        InterpreterPrompt.systemInstruction(listen, situation)
 
     /** How much of the documented setup a session sends. */
     enum class SetupProfile {
@@ -99,6 +100,9 @@ object GeminiInterpreterProtocol {
      * languages, so no single `languageCode` is pinned and the model speaks each translation in the
      * language it was written in. Pinning `ko-KR` there would read a Japanese translation with a
      * Korean voice instead of giving the R ear Japanese.
+     *
+     * 1.0.12 adds [situation]: the one sentence about where the conversation is happening (여행·공항,
+     * 식당·카페, 쇼핑·면세), which the interpreter instruction would otherwise have no way to know.
      */
     fun buildSetup(
         model: String,
@@ -110,6 +114,7 @@ object GeminiInterpreterProtocol {
         toolProfile: ToolProfile = ToolProfile.SEARCH_AND_CAMERA,
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
+        situation: SituationPreset = SituationPreset.GENERAL,
     ): String {
         val speechConfig = JSONObject()
         if (mode != AssistantMode.DUAL_EAR) {
@@ -136,6 +141,7 @@ object GeminiInterpreterProtocol {
                         left = left,
                         right = right,
                         cameraTool = mode == AssistantMode.ASSISTANT && toolProfile.camera,
+                        situation = situation,
                     ),
                 ),
             ),

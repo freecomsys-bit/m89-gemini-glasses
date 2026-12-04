@@ -152,6 +152,7 @@ private fun AppRoot() {
                     onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
                     onLeftLanguage = { runCatching { InterpreterController.setLeftLanguage(it) } },
                     onRightLanguage = { runCatching { InterpreterController.setRightLanguage(it) } },
+                    onSituation = { runCatching { InterpreterController.setSituation(it) } },
                     onDismissError = { runCatching { InterpreterController.clearError() } },
                     onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
                     onAskPhoto = {

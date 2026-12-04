@@ -1,5 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
+import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -97,6 +99,37 @@ class TranslatorFastPathTest {
             typed.getJSONObject("generationConfig")
                 .getJSONObject("thinkingConfig")
                 .getString("thinkingLevel"),
+        )
+    }
+
+    // ── 1.0.12: "내 말 통역하기" takes the situation too ─────────────────────
+
+    @Test
+    fun theOneShotTranslationCarriesTheChosenSituation() {
+        val restaurant = Translator.prompt(PartnerLanguage.JAPANESE, SituationPreset.RESTAURANT)
+        assertTrue(restaurant.contains(SituationPreset.RESTAURANT.koHint))
+        // The JSON contract the answer has to keep is unchanged.
+        assertTrue(restaurant.contains("{\"transcript\""))
+        assertTrue(restaurant.contains("Japanese"))
+    }
+
+    @Test
+    fun theGeneralSituationLeavesTheOneShotPromptAsItWas() {
+        val plain = Translator.prompt(PartnerLanguage.ENGLISH)
+        assertEquals(plain, Translator.prompt(PartnerLanguage.ENGLISH, SituationPreset.GENERAL))
+        assertFalse(plain.contains("상황:"))
+    }
+
+    @Test
+    fun theTypedFallbackAlsoCarriesTheSituation() {
+        val prompt = Translator.textPrompt("계산해 주세요", PartnerLanguage.ENGLISH, SituationPreset.SHOPPING)
+        assertTrue(prompt.contains(SituationPreset.SHOPPING.koHint))
+        assertTrue(prompt.contains("계산해 주세요"))
+        assertTrue(prompt.contains("번역문만 출력한다"))
+        // Without a situation it is exactly the 1.0.11 request.
+        assertEquals(
+            "다음 한국어를 English로 자연스럽고 공손한 구어체로 번역해라. 번역문만 출력한다:\n계산해 주세요",
+            Translator.textPrompt("계산해 주세요", PartnerLanguage.ENGLISH),
         )
     }
 }

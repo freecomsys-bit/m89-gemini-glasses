@@ -4,6 +4,7 @@ import android.util.Base64
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
+import com.parkjunuk.eartranslator.prefs.SituationPreset
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -65,30 +66,48 @@ object Translator {
 
     fun translateAudio(prefs: EarPrefs, wav: ByteArray, target: PartnerLanguage): Result =
         when (prefs.engine) {
-            AiEngine.GEMINI -> translateAudioGemini(prefs.geminiKey, wav, target)
-            AiEngine.OPENAI -> translateAudioOpenAi(prefs, wav, target)
+            AiEngine.GEMINI -> translateAudioGemini(prefs.geminiKey, wav, target, prefs.situation)
+            AiEngine.OPENAI -> translateAudioOpenAi(prefs, wav, target, prefs.situation)
         }
 
     /** Typed fallback, and the retry when a recorded request is rejected. */
     fun translateText(prefs: EarPrefs, text: String, target: PartnerLanguage): Result {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return Result(false, error = "번역할 내용이 없습니다.")
+        val situation = prefs.situation
         return when (prefs.engine) {
-            AiEngine.GEMINI -> translateTextGemini(prefs.geminiKey, trimmed, target)
-            AiEngine.OPENAI -> translateTextOpenAi(prefs.openAiKey, trimmed, target)
+            AiEngine.GEMINI -> translateTextGemini(prefs.geminiKey, trimmed, target, situation)
+            AiEngine.OPENAI -> translateTextOpenAi(prefs.openAiKey, trimmed, target, situation)
         }
     }
 
-    private fun prompt(target: PartnerLanguage): String = buildString {
+    /**
+     * The one-sentence request. 1.0.12 adds the situation the user tapped (여행·공항 / 식당·카페 /
+     * 쇼핑·면세) as one short Korean line, with the same rule the live interpreter carries: choose
+     * the words the place uses, never add what was not said.
+     */
+    internal fun prompt(
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): String = buildString {
         append("다음은 여행 중 한국어 발화다. ")
         append(target.spoken).append("로 자연스럽고 공손한 구어체로 번역해라. ")
         append("의미를 더하거나 빼지 말고 짧게 옮긴다. ")
+        if (situation.koHint.isNotBlank()) append(situation.koHint).append(' ')
         append("아래 JSON 형식으로만 답한다: ")
         append("""{"transcript":"들은 그대로의 한국어","translation":"번역문"}""")
     }
 
-    private fun textPrompt(text: String, target: PartnerLanguage): String =
-        "다음 한국어를 ${target.spoken}로 자연스럽고 공손한 구어체로 번역해라. 번역문만 출력한다:\n$text"
+    internal fun textPrompt(
+        text: String,
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): String = buildString {
+        append("다음 한국어를 ${target.spoken}로 자연스럽고 공손한 구어체로 번역해라. ")
+        if (situation.koHint.isNotBlank()) append(situation.koHint).append(' ')
+        append("번역문만 출력한다:\n")
+        append(text)
+    }
 
     /** The model chain is the speed contract: the fastest first, no guessed names. Tested. */
     fun geminiModelChain(): List<String> = geminiModels
@@ -148,14 +167,19 @@ object Translator {
 
     // ── Gemini ───────────────────────────────────────────────────────────────
 
-    private fun translateAudioGemini(apiKey: String, wav: ByteArray, target: PartnerLanguage): Result {
+    private fun translateAudioGemini(
+        apiKey: String,
+        wav: ByteArray,
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): Result {
         val key = apiKey.trim()
         if (key.isBlank()) return Result(false, error = "Gemini API 키가 없습니다. 설정에서 키를 입력해 주세요.")
         var lastError = "번역에 실패했습니다"
         for (model in geminiModels) {
             var busyRetries = 0
             while (true) {
-                when (val attempt = requestGemini(key, model, prompt(target), wav)) {
+                when (val attempt = requestGemini(key, model, prompt(target, situation), wav)) {
                     is Attempt.Ok -> {
                         val parsed = parseJson(attempt.text)
                         return Result(true, parsed.first, parsed.second, attempt.model)
@@ -189,12 +213,17 @@ object Translator {
         return Result(false, error = lastError)
     }
 
-    private fun translateTextGemini(apiKey: String, text: String, target: PartnerLanguage): Result {
+    private fun translateTextGemini(
+        apiKey: String,
+        text: String,
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): Result {
         val key = apiKey.trim()
         if (key.isBlank()) return Result(false, error = "Gemini API 키가 없습니다. 설정에서 키를 입력해 주세요.")
         var lastError = "번역에 실패했습니다"
         for (model in geminiModels) {
-            when (val attempt = requestGemini(key, model, textPrompt(text, target), audio = null)) {
+            when (val attempt = requestGemini(key, model, textPrompt(text, target, situation), audio = null)) {
                 is Attempt.Ok -> return Result(true, text, attempt.text.trim(), attempt.model)
                 is Attempt.Missing -> lastError = attempt.message
                 is Attempt.Busy -> lastError = attempt.message
@@ -291,7 +320,12 @@ object Translator {
 
     // ── OpenAI ───────────────────────────────────────────────────────────────
 
-    private fun translateAudioOpenAi(prefs: EarPrefs, wav: ByteArray, target: PartnerLanguage): Result {
+    private fun translateAudioOpenAi(
+        prefs: EarPrefs,
+        wav: ByteArray,
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): Result {
         val key = prefs.openAiKey.trim()
         if (key.isBlank()) return Result(false, error = "OpenAI API 키가 없습니다. 설정에서 키를 입력해 주세요.")
         var transcript = ""
@@ -305,7 +339,7 @@ object Translator {
             lastError = outcome.error ?: lastError
         }
         if (transcript.isBlank()) return Result(false, error = lastError)
-        val chat = chat(key, prompt(target) + "\n\n[원문]\n" + transcript)
+        val chat = chat(key, prompt(target, situation) + "\n\n[원문]\n" + transcript)
         if (!chat.ok) return Result(false, error = chat.error)
         val parsed = parseJson(chat.text)
         return Result(
@@ -316,10 +350,15 @@ object Translator {
         )
     }
 
-    private fun translateTextOpenAi(apiKey: String, text: String, target: PartnerLanguage): Result {
+    private fun translateTextOpenAi(
+        apiKey: String,
+        text: String,
+        target: PartnerLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): Result {
         val key = apiKey.trim()
         if (key.isBlank()) return Result(false, error = "OpenAI API 키가 없습니다. 설정에서 키를 입력해 주세요.")
-        val chat = chat(key, textPrompt(text, target))
+        val chat = chat(key, textPrompt(text, target, situation))
         return if (chat.ok) {
             Result(true, text, chat.text.trim(), chat.model)
         } else {
