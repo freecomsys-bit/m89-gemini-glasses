@@ -309,19 +309,20 @@ object SmartPhoneCamera {
                 Log.w(TAG, "capture produced no JPEG")
                 return null
             }
-            val firstLuminance = lumaOfJpeg(raw)
-            if (PhotoBrightness.needsRetake(firstLuminance)) {
-                Log.w(TAG, "first frame is nearly black (luma=$firstLuminance); retaking once")
-                // Let AE raise the gain again through the preview before the one retake.
+            var luma = lumaOfJpeg(raw)
+            var retries = 0
+            while (PhotoBrightness.needsRetake(luma) && retries < MAX_DARK_RETRIES) {
+                Log.w(TAG, "frame is nearly black (luma=$luma); retaking (${retries + 1}/$MAX_DARK_RETRIES)")
+                // Let AE raise the gain again through the preview before the retake.
                 startWarmUp()
                 runCatching { Thread.sleep(DARK_RETRY_DELAY_MS) }
                 runCatching { active.stopRepeating() }
+                retries++
                 val steps = if (compensationUpper >= DARK_RETRY_EXPOSURE_STEPS) DARK_RETRY_EXPOSURE_STEPS else 0
-                val retake = shoot(camera, active, surface, handler, shots, hasFlash, steps)
-                if (retake != null) {
-                    Log.i(TAG, "retake luma=${lumaOfJpeg(retake)} (first $firstLuminance)")
-                    raw = retake
-                }
+                val retake = shoot(camera, active, surface, handler, shots, hasFlash, steps) ?: break
+                raw = retake
+                luma = lumaOfJpeg(raw)
+                Log.i(TAG, "retake luma=$luma")
             }
             return reduce(raw, sensorOrientation, maxDimension)
         } finally {
