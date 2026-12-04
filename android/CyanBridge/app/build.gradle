@@ -14,8 +14,8 @@ android {
         applicationId = "com.parkjunuk.m89assistant"
         minSdk = 29
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.0.4-m89"
+        versionCode = 6
+        versionName = "1.0.5-m89"
         vectorDrawables {
             useSupportLibrary = true
         }

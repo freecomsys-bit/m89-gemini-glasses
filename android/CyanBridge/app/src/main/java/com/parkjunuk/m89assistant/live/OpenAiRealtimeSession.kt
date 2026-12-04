@@ -38,6 +38,14 @@ class OpenAiRealtimeSession(
         private const val SETUP_TIMEOUT_MS = 20_000L
         private const val MAX_RECONNECTS = 1
         private const val IMAGE_INGEST_WAIT_MS = 600L
+
+        /** How long a turn may wait for the glasses photo before it is answered without one. */
+        private const val PHOTO_TURN_TIMEOUT_MS = 9_000L
+
+        /** Said to itself when the photo never arrived, so the answer never claims one was sent. */
+        private const val PHOTO_MISSING_NOTE =
+            "[안내] 안경 사진이 9초 안에 도착하지 않았다. 이번 답변에는 사진이 없다. " +
+                "사용자가 사진에 대해 물었다면 사진을 못 받았다고 짧게 말하고, 📸 버튼으로 다시 찍어 달라고 안내한다."
     }
 
     override var state: LiveSession.State = LiveSession.State.IDLE
@@ -65,6 +73,12 @@ class OpenAiRealtimeSession(
     private var socket: WebSocket? = null
     private var audio: LiveAudioIo? = null
     private var setupWatchdog: Job? = null
+    private var photoTimeout: Job? = null
+    /** Decides whether a turn may be answered before its glasses photo is in. */
+    private val turnGate = OpenAiTurnGate()
+    /** A photo that arrived while the user was still talking; it goes in when their turn ends. */
+    private var heldPhoto: Pair<ByteArray, String>? = null
+    private var responseActive = false
     private var pendingPhoto: Pair<ByteArray, String>? = null
     private var pendingText: String? = null
     private var photoInFlight: Pair<ByteArray, String>? = null
@@ -86,6 +100,8 @@ class OpenAiRealtimeSession(
             append("Answer in Korean by default, unless the user speaks another language or asks to switch. ")
             append("Keep spoken answers short (usually one to three sentences) and put the most useful point first. ")
             append("When a photo arrives, look at it first and describe what is most relevant to the question. ")
+            append("A photo from the glasses can arrive a few seconds after the user starts speaking, and it is usually on its way. ")
+            append("Never say that no photo was sent, and never answer as if the picture were missing; if there is no photo yet, ask them to press 📸. ")
             append("Do not guess when unsure; say it is unclear.")
         }
 
@@ -105,9 +121,14 @@ class OpenAiRealtimeSession(
         ready = false
         setupWatchdog?.cancel()
         setupWatchdog = null
+        photoTimeout?.cancel()
+        photoTimeout = null
         pendingPhoto = null
         pendingText = null
         photoInFlight = null
+        heldPhoto = null
+        responseActive = false
+        turnGate.reset()
         inputTranscript.setLength(0)
         outputTranscript.setLength(0)
         resampler.reset()
@@ -131,18 +152,25 @@ class OpenAiRealtimeSession(
             pendingPhoto = jpeg to text
             return
         }
-        if (!imageSupported) {
-            fallbackToRestVision(jpeg, text)
-            return
+        if (turnGate.onPhotoReady()) {
+            sendPhotoTurn(jpeg, text)
+        } else {
+            // The user is still talking: their turn is not committed yet, so the photo waits for
+            // `speech_stopped` instead of starting a reply in the middle of their sentence.
+            heldPhoto = jpeg to text
         }
-        photoInFlight = jpeg to text
-        val sent = socket?.send(OpenAiRealtimeProtocol.buildImageTurn(jpeg, text)) == true
-        if (!sent) {
-            photoInFlight = null
-            fallbackToRestVision(jpeg, text)
-            return
-        }
-        socket?.send(OpenAiRealtimeProtocol.buildResponseCreate())
+    }
+
+    /**
+     * Adds a photo the user just took as context, without asking for an answer.
+     *
+     * This is what makes a session that opens right after 📸 (“AI 대화”) able to answer about that
+     * picture straight away, instead of starting a second four-second capture.
+     */
+    override fun primePhoto(jpeg: ByteArray, note: String) {
+        if (!ready || !imageSupported) return
+        // No `response.create` after it: a context photo must not make the assistant speak.
+        socket?.send(OpenAiRealtimeProtocol.buildImageTurn(jpeg, note))
     }
 
     override fun sendText(text: String) {
@@ -259,8 +287,25 @@ class OpenAiRealtimeSession(
                 OpenAiEvent.SessionUpdated -> onSetupComplete()
                 OpenAiEvent.SpeechStarted -> {
                     outputTranscript.setLength(0)
+                    turnGate.onSpeechStarted()
+                    photoTimeout?.cancel()
+                    photoTimeout = null
                     listener.onSpeechStart()
                     audio?.interrupt()
+                }
+                OpenAiEvent.SpeechStopped -> onUserTurnEnded()
+                OpenAiEvent.ResponseCreated -> {
+                    responseActive = true
+                    if (turnGate.shouldCancelServerResponse()) {
+                        // The server answered before the glasses photo was in — this is what made
+                        // the model say the photo was never sent. Drop that answer and give one
+                        // with the photo once it arrives.
+                        Log.i(TAG, "a response started before the photo arrived; cancelling it")
+                        socket?.send(OpenAiRealtimeProtocol.buildResponseCancel())
+                        audio?.interrupt()
+                        responseActive = false
+                        outputTranscript.setLength(0)
+                    }
                 }
                 is OpenAiEvent.Audio -> audio?.play(event.pcm)
                 is OpenAiEvent.InputDelta -> inputTranscript.append(event.text)
@@ -276,6 +321,7 @@ class OpenAiRealtimeSession(
                     if (text.isNotBlank()) listener.onTranscript(input = false, text = text.trim())
                 }
                 OpenAiEvent.ResponseDone -> {
+                    responseActive = false
                     if (outputTranscript.isNotBlank()) {
                         listener.onTranscript(input = false, text = outputTranscript.toString().trim())
                         outputTranscript.setLength(0)
@@ -296,6 +342,15 @@ class OpenAiRealtimeSession(
         val param = event.param.orEmpty()
         val text = "$param ${event.code.orEmpty()} $message".lowercase()
         Log.w(TAG, "realtime error code=${event.code} param=$param message=$message")
+        // A cancel that found nothing to cancel (the answer already finished) is not an error the
+        // user needs to see.
+        if (text.contains("cancellation failed") ||
+            text.contains("no active response") ||
+            text.contains("response_cancel_not_active")
+        ) {
+            responseActive = false
+            return
+        }
         if (!ready) {
             // The model itself may not be open to this key; the next GA model is worth one try.
             if (isModelProblem(text) && retryWithNextModel(message)) return
@@ -377,12 +432,80 @@ class OpenAiRealtimeSession(
         return when {
             lower.contains("beta api is no longer supported") ->
                 "OpenAI가 베타 실시간 API를 종료했습니다. 이 버전은 GA 방식으로 연결합니다. " +
-                    "계속 뜨면 앱을 최신 버전(1.0.4-m89)으로 다시 설치해 주세요."
+                    "계속 뜨면 앱을 최신 버전(1.0.5-m89)으로 다시 설치해 주세요."
             isModelProblem(lower) ->
                 "$message\n(설정에서 실시간 모델을 gpt-realtime 으로 바꿔 보세요. " +
                     "이 키로 쓸 수 있는 모델이 아닐 수 있습니다.)"
             else -> message
         }
+    }
+
+    /**
+     * `input_audio_buffer.speech_stopped`: the user's audio is committed, so the turn can be
+     * answered — but only once the photo that was taken while they spoke is in.
+     */
+    private fun onUserTurnEnded() {
+        val held = heldPhoto
+        if (held != null) {
+            heldPhoto = null
+            sendPhotoTurn(held.first, held.second)
+            return
+        }
+        when (turnGate.onSpeechStopped(listener.isPhotoPending())) {
+            OpenAiTurnGate.Answer.NOW -> createResponse()
+            OpenAiTurnGate.Answer.AFTER_PHOTO -> {
+                Log.i(TAG, "turn ended while the glasses photo is being taken; waiting for it")
+                waitForPhoto()
+            }
+        }
+    }
+
+    /** The photo wait ran out: answer anyway, telling the model why the picture is missing. */
+    private fun waitForPhoto() {
+        photoTimeout?.cancel()
+        photoTimeout = scope.launch {
+            delay(PHOTO_TURN_TIMEOUT_MS)
+            if (!ready || !turnGate.onPhotoTimeout()) return@launch
+            Log.w(TAG, "no glasses photo after $PHOTO_TURN_TIMEOUT_MS ms; answering without it")
+            socket?.send(OpenAiRealtimeProtocol.buildTextTurn(PHOTO_MISSING_NOTE))
+            createResponse()
+        }
+    }
+
+    /** Puts the photo and the question into the conversation, then asks for the answer. */
+    private fun sendPhotoTurn(jpeg: ByteArray, text: String) {
+        if (!imageSupported) {
+            fallbackToRestVision(jpeg, text)
+            return
+        }
+        // An answer that is already streaming cannot include this photo: cancel it first.
+        if (responseActive) {
+            socket?.send(OpenAiRealtimeProtocol.buildResponseCancel())
+            audio?.interrupt()
+            responseActive = false
+            outputTranscript.setLength(0)
+        }
+        photoInFlight = jpeg to text
+        val sent = socket?.send(OpenAiRealtimeProtocol.buildImageTurn(jpeg, text)) == true
+        if (!sent) {
+            photoInFlight = null
+            fallbackToRestVision(jpeg, text)
+            return
+        }
+        createResponse()
+    }
+
+    private fun createResponse() {
+        photoTimeout?.cancel()
+        photoTimeout = null
+        turnGate.onTurnAnswered()
+        // A previous answer may still be streaming when the user has already asked again; the
+        // server would refuse a second response while one is active.
+        if (responseActive) {
+            socket?.send(OpenAiRealtimeProtocol.buildResponseCancel())
+            responseActive = false
+        }
+        socket?.send(OpenAiRealtimeProtocol.buildResponseCreate())
     }
 
     /** The realtime model refused the photo: analyse it with the full vision model, send as text. */

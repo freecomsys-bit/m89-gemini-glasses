@@ -15,6 +15,14 @@ interface LiveSession {
         fun onSpeechStart()
         fun onError(message: String)
         fun onSetupComplete()
+
+        /**
+         * True while the glasses are taking a photo for the current turn.
+         *
+         * A session that would otherwise answer as soon as the user stops talking asks this before
+         * it answers, so the answer can wait for the picture instead of saying none was sent.
+         */
+        fun isPhotoPending(): Boolean = false
     }
 
     val state: State
@@ -25,6 +33,12 @@ interface LiveSession {
 
     /** One glasses photo plus the question it answers. Starts the session when it is not running. */
     fun askAboutPhoto(jpeg: ByteArray, question: String)
+
+    /**
+     * Adds a photo the user just took to the conversation as context, without asking for an answer.
+     * A session that opens right after a photo can then answer about it without taking another.
+     */
+    fun primePhoto(jpeg: ByteArray, note: String) {}
 
     /** A typed text turn, also used for mode changes. */
     fun sendText(text: String)

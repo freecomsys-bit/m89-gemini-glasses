@@ -45,3 +45,24 @@ APK: `android/CyanBridge/app/build/outputs/apk/debug/app-debug.apk`
   대화상자로 보여 줍니다(‘연결·설정’ 맨 아래 ‘마지막 오류 기록 보기’).
 - TTS·오디오 라우팅·블루투스·Keystore·환경설정 호출을 `runCatching`으로 감쌌습니다.
 - `원터치 모드`/`상대 언어` 칩 라벨을 짧게(일반·일본어·메뉴·가격) 바꾸고 한 줄로 고정했습니다.
+
+### 1.0.5-m89 변경 — 사진과 음성의 타이밍
+
+OpenAI 실시간 대화에서 **“전송되는 사진이 없다”**고 답하던 문제를 고쳤습니다.
+
+- 원인: 말을 시작할 때 안경에 사진을 요청하면 약 4.2초 걸리는데, 서버 VAD는 말이 끝나고
+  0.5초 만에(`silence_duration_ms=500`, `create_response=true`) 먼저 답을 만들어 버렸습니다.
+  사진이 오기 전에 답한 것이라 모델은 사진을 본 적이 없습니다.
+- 이제 서버 VAD는 말의 끝만 찾고(`create_response=false`, `silence_duration_ms=700`),
+  답은 앱이 `input_audio_buffer.speech_stopped`에서 만듭니다. 그 턴에 안경 사진이 촬영 중이면
+  사진이 도착한 뒤 사진과 질문을 함께 넣고 답합니다(`OpenAiTurnGate`).
+  사용자가 말하는 중에 사진이 먼저 도착하면 말이 끝난 뒤에 넣고, 9초 안에 사진이 오지 않으면
+  사진 없이 답하되 모델에게 사진을 못 받았다고 말하도록 알립니다.
+- 혹시 서버가 먼저 답을 만들면(`response.created`) 그 응답을 `response.cancel`로 취소하고
+  사진과 함께 다시 답합니다. 최소 세션 설정(MINIMAL)에서도 `create_response=false`를 유지합니다.
+- `AI 대화`를 시작할 때 2분 안에 찍은 안경 사진이 있으면 답을 요구하지 않는 컨텍스트로 먼저
+  넣습니다(`primePhoto`). 📸로 찍은 사진을 이어서 바로 물어볼 수 있습니다.
+- 안내 문구: 사진이 아직 없으면 “사진이 없다”고 단정하지 말고 📸를 눌러 달라고 말합니다.
+- 확인: GA 스펙(`input_image` + `data:image/jpeg;base64,…` + `detail: auto|low|high`)을 공식
+  문서로 재확인했고, `gpt-realtime`·`gpt-realtime-2`·`gpt-realtime-mini` 모두 이미지 입력을
+  지원합니다. JVM 유닛 테스트 17건(타이밍 규칙 6건 포함) 통과.

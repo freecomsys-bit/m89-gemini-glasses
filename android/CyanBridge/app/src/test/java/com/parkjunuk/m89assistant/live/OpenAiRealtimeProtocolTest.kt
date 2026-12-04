@@ -51,7 +51,13 @@ class OpenAiRealtimeProtocolTest {
         assertEquals("audio/pcm", input.getJSONObject("format").getString("type"))
         assertEquals(24000, input.getJSONObject("format").getInt("rate"))
         assertEquals("gpt-4o-mini-transcribe", input.getJSONObject("transcription").getString("model"))
-        assertEquals("server_vad", input.getJSONObject("turn_detection").getString("type"))
+        val turnDetection = input.getJSONObject("turn_detection")
+        assertEquals("server_vad", turnDetection.getString("type"))
+        // The app answers at speech_stopped, after the glasses photo is in: the server must not
+        // answer 500 ms after the user stops talking, which is what said "전송되는 사진이 없다".
+        assertFalse(turnDetection.getBoolean("create_response"))
+        assertTrue(turnDetection.getBoolean("interrupt_response"))
+        assertEquals(700, turnDetection.getInt("silence_duration_ms"))
 
         val output = audio.getJSONObject("output")
         assertEquals("audio/pcm", output.getJSONObject("format").getString("type"))
@@ -81,6 +87,8 @@ class OpenAiRealtimeProtocolTest {
         val input = session.getJSONObject("audio").getJSONObject("input")
         assertFalse(input.has("transcription"))
         assertEquals("server_vad", input.getJSONObject("turn_detection").getString("type"))
+        // Even the fallback must leave the answering to the app.
+        assertFalse(input.getJSONObject("turn_detection").getBoolean("create_response"))
         // An unknown voice is replaced rather than sent and rejected.
         assertEquals("alloy", session.getJSONObject("audio").getJSONObject("output").getString("voice"))
     }
@@ -141,6 +149,39 @@ class OpenAiRealtimeProtocolTest {
             OpenAiRealtimeProtocol.parseServerMessage(
                 """{"type":"response.audio_transcript.delta","delta":"옛"}""",
             ),
+        )
+    }
+
+    @Test
+    fun imageTurnCarriesTheGaImageContentPart() {
+        val item = JSONObject(OpenAiRealtimeProtocol.buildImageTurn(byteArrayOf(1, 2, 3, 4), "이거 뭐야"))
+            .getJSONObject("item")
+        assertEquals("message", item.getString("type"))
+        assertEquals("user", item.getString("role"))
+        val content = item.getJSONArray("content")
+        val image = content.getJSONObject(0)
+        // The GA reference: a user message part is `input_image` with a data URI in `image_url` and
+        // an optional `detail` of auto/low/high (auto = high).
+        assertEquals("input_image", image.getString("type"))
+        assertTrue(image.getString("image_url").startsWith("data:image/jpeg;base64,"))
+        assertEquals("high", image.getString("detail"))
+        assertEquals("input_text", content.getJSONObject(1).getString("type"))
+        assertEquals("이거 뭐야", content.getJSONObject(1).getString("text"))
+    }
+
+    @Test
+    fun parsesTheTurnEndAndResponseStartEvents() {
+        assertEquals(
+            listOf(OpenAiEvent.SpeechStarted),
+            OpenAiRealtimeProtocol.parseServerMessage("""{"type":"input_audio_buffer.speech_started"}"""),
+        )
+        assertEquals(
+            listOf(OpenAiEvent.SpeechStopped),
+            OpenAiRealtimeProtocol.parseServerMessage("""{"type":"input_audio_buffer.speech_stopped"}"""),
+        )
+        assertEquals(
+            listOf(OpenAiEvent.ResponseCreated),
+            OpenAiRealtimeProtocol.parseServerMessage("""{"type":"response.created"}"""),
         )
     }
 

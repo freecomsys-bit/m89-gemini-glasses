@@ -14,6 +14,12 @@ sealed interface OpenAiEvent {
 
     data object SpeechStarted : OpenAiEvent
 
+    /** The user's turn ended and the server committed their audio (`speech_stopped`). */
+    data object SpeechStopped : OpenAiEvent
+
+    /** The server started a response (`response.created`). */
+    data object ResponseCreated : OpenAiEvent
+
     /** 24 kHz mono PCM16 model audio from `response.output_audio.delta`. */
     class Audio(val pcm: ByteArray) : OpenAiEvent
 
@@ -132,9 +138,11 @@ object OpenAiRealtimeProtocol {
                 )
                 audioInput.put("turn_detection", serverVad())
             }
+            // The minimal shape still keeps `create_response = false`: answering is the app's job
+            // (see [serverVad]), so a fallback session must not start answering on its own.
             SessionShape.MINIMAL -> audioInput.put(
                 "turn_detection",
-                JSONObject().put("type", "server_vad"),
+                JSONObject().put("type", "server_vad").put("create_response", false),
             )
         }
         val audio = JSONObject()
@@ -157,12 +165,22 @@ object OpenAiRealtimeProtocol {
         .put("type", "audio/pcm")
         .put("rate", rate)
 
+    /**
+     * Server VAD finds where the user's turn ends, but it does not answer on its own.
+     *
+     * `create_response = true` made the server answer 500 ms after the user stopped talking — long
+     * before the glasses photo (about 4.2 s from the moment they started) was in the conversation.
+     * The model then answered a question about what the user was looking at without ever seeing
+     * it and said no photo was sent. The session now creates the response itself when
+     * `input_audio_buffer.speech_stopped` arrives, after the photo is in.
+     */
     private fun serverVad(): JSONObject = JSONObject()
         .put("type", "server_vad")
         .put("threshold", 0.5)
         .put("prefix_padding_ms", 300)
-        .put("silence_duration_ms", 500)
-        .put("create_response", true)
+        // A little more than 500 ms: a Korean sentence that trails off keeps its last syllable.
+        .put("silence_duration_ms", 700)
+        .put("create_response", false)
         .put("interrupt_response", true)
 
     /** `input_audio_buffer.append` at the session's 24 kHz PCM16 input format. */
@@ -171,7 +189,15 @@ object OpenAiRealtimeProtocol {
         .put("audio", Base64.encodeToString(pcm24k, Base64.NO_WRAP))
         .toString()
 
-    /** One user turn with the glasses photo, mirrored as `input_image` + `input_text`. */
+    /**
+     * One user turn with the glasses photo, mirrored as `input_image` + `input_text`.
+     *
+     * Confirmed against the GA reference: a user message content part is `input_image` with
+     * `image_url` as a `data:` URI (PNG or JPEG) and an optional `detail` of `auto`/`low`/`high`,
+     * which defaults to `auto` (= high). `gpt-realtime`, `gpt-realtime-2` and `gpt-realtime-mini`
+     * all list images as an input modality on `/v1/realtime`, so this shape is what the server
+     * expects.
+     */
     fun buildImageTurn(image: ByteArray, text: String): String {
         val content = JSONArray()
             .put(
@@ -218,6 +244,8 @@ object OpenAiRealtimeProtocol {
             "session.created" -> events += OpenAiEvent.SessionCreated
             "session.updated" -> events += OpenAiEvent.SessionUpdated
             "input_audio_buffer.speech_started" -> events += OpenAiEvent.SpeechStarted
+            "input_audio_buffer.speech_stopped" -> events += OpenAiEvent.SpeechStopped
+            "response.created" -> events += OpenAiEvent.ResponseCreated
             "conversation.item.input_audio_transcription.delta" ->
                 message.optString("delta").takeIf { it.isNotBlank() }?.let { events += OpenAiEvent.InputDelta(it) }
             "conversation.item.input_audio_transcription.completed" ->
