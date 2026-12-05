@@ -1,10 +1,11 @@
 package com.parkjunuk.eartranslator.ui
 
-import android.graphics.SurfaceTexture
-import android.view.TextureView
+import androidx.camera.view.PreviewView
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -15,8 +16,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
@@ -28,39 +29,53 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.parkjunuk.eartranslator.live.InterpreterController
-import com.parkjunuk.eartranslator.live.PreviewGeometry
 import com.parkjunuk.eartranslator.prefs.OneTouchMode
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 /**
- * The 1.0.13 viewfinder: the phone camera's live picture, full screen, with a shutter.
+ * The 1.0.14 viewfinder: the phone camera's live picture, full screen, with a shutter.
  *
  * This is the whole fix for "확인되지 않은 상태에서 사진 찍으니까": 📸 and 🔍 used to shoot the moment
  * they were pressed, so half the time the picture showed a bottle's edge or a blurry corner. Here
- * the user sees exactly what the camera sees, aims, and only then presses **촬영해서 설명 듣기** —
- * the still is taken from the same open camera and the answer follows in the same second.
+ * the user sees what the camera sees, aims, and only then presses **촬영해서 설명 듣기** — the still
+ * is taken from the same open camera and the answer follows in the same second.
  *
- * The picture is a [TextureView] laid out at the camera stream's own aspect ratio and turned by
- * [rotation] ([PreviewGeometry] works out both sizes), so nothing is stretched, and the top bar and
- * the shutter sit over it in the app's own light card style. [onAttach] hands the surface to the
- * camera; everything else is state from [InterpreterController].
+ * 1.0.14 draws the picture with a CameraX [PreviewView] instead of a bare `TextureView` turned by
+ * `Modifier.rotate`. 1.0.13's picture came out lying on its side on the user's Galaxy: a
+ * `TextureView` fed a camera buffer knows nothing of the sensor's quarter turn. `PreviewView`
+ * applies the sensor orientation and the display rotation to its own surface, so the view needs no
+ * rotation, no required size and no aspect arithmetic — it simply fills the screen and crops
+ * (`FILL_CENTER`). What is left to this file is the aiming experience: a tap on the picture focuses
+ * that spot (a ring marks it), a torch button lights a dark label, and the shutter keeps the three
+ * states it had — waiting for the camera, shooting, and the error card with 다시 시도 · 닫기.
  */
 @Composable
 internal fun PhotoPreviewDialog(
@@ -69,16 +84,20 @@ internal fun PhotoPreviewDialog(
     ready: Boolean,
     shooting: Boolean,
     error: String?,
-    streamWidth: Int,
-    streamHeight: Int,
-    rotation: Int,
+    hasFlash: Boolean,
+    torchOn: Boolean,
     token: Long,
-    onAttach: (SurfaceTexture, Int, Int) -> Unit,
+    onAttach: (PreviewView) -> Unit,
+    onFocus: (Float, Float) -> Unit,
+    onTorch: () -> Unit,
     onShoot: () -> Unit,
     onClose: () -> Unit,
     onRetry: () -> Unit,
 ) {
     val attach by rememberUpdatedState(onAttach)
+    val focus by rememberUpdatedState(onFocus)
+    val density = LocalDensity.current
+
     Dialog(
         onDismissRequest = { if (!shooting) onClose() },
         properties = DialogProperties(
@@ -92,57 +111,68 @@ internal fun PhotoPreviewDialog(
                 .background(Color.Black)
                 .clipToBounds(),
         ) {
-            val viewWidth = constraints.maxWidth
-            val viewHeight = constraints.maxHeight
-            val density = LocalDensity.current
-
-            // The live picture. It is built before the stream size is known (the camera needs the
-            // surface to pick one), then resized and turned once the camera reports its size.
-            val pictureModifier = if (streamWidth > 0 && streamHeight > 0) {
-                val (preWidth, preHeight) = PreviewGeometry.layout(
-                    viewWidth = viewWidth,
-                    viewHeight = viewHeight,
-                    bufferWidth = streamWidth,
-                    bufferHeight = streamHeight,
-                    rotationDegrees = rotation,
-                )
-                Modifier
-                    .requiredSize(
-                        with(density) { preWidth.toDp() },
-                        with(density) { preHeight.toDp() },
-                    )
-                    .rotate(rotation.toFloat())
-                    .align(Alignment.Center)
-            } else {
-                Modifier.fillMaxSize()
-            }
-
+            // The live picture. CameraX turns the camera's buffer upright for the screen, so the
+            // view is simply the whole window; nothing here depends on the stream's size.
             key(token) {
                 AndroidView(
-                    factory = { context ->
-                        TextureView(context).apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    surface: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) {
-                                    if (width > 0 && height > 0) attach(surface, width, height)
-                                }
+                    factory = { viewContext ->
+                        PreviewView(viewContext).apply {
+                            scaleType = PreviewView.ScaleType.FILL_CENTER
+                            // A TextureView inside the dialog: the app's own controls are drawn
+                            // over the picture in the same window, which a SurfaceView may fight.
+                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            // The camera is bound once the view is really in the window, so the
+                            // surface request CameraX makes is not dropped by a detached view.
+                            awaitAttach { attach(this) }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
-                                override fun onSurfaceTextureSizeChanged(
-                                    surface: SurfaceTexture,
-                                    width: Int,
-                                    height: Int,
-                                ) = Unit
+            // Where the user last tapped to focus. A short white ring, gone in a second, the way a
+            // camera app says "focusing here".
+            var focusPoint by remember { mutableStateOf<Offset?>(null) }
+            var focusTick by remember { mutableIntStateOf(0) }
+            LaunchedEffect(focusTick) {
+                if (focusPoint != null) {
+                    delay(1_100)
+                    focusPoint = null
+                }
+            }
 
-                                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-
-                                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            // The aiming surface: every tap that is not on a control focuses that spot of the
+            // picture. The fractions are of the picture's own box, which is the whole window.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(ready, token) {
+                        detectTapGestures { point ->
+                            if (ready && size.width > 0 && size.height > 0) {
+                                focusPoint = point
+                                focusTick++
+                                focus(
+                                    point.x / size.width,
+                                    point.y / size.height,
+                                )
                             }
                         }
                     },
-                    modifier = pictureModifier,
+            )
+
+            focusPoint?.let { point ->
+                val ring = 34.dp
+                val ringPx = with(density) { ring.toPx() }
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (point.x - ringPx / 2f).roundToInt(),
+                                (point.y - ringPx / 2f).roundToInt(),
+                            )
+                        }
+                        .size(ring)
+                        .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape),
                 )
             }
 
@@ -188,6 +218,28 @@ internal fun PhotoPreviewDialog(
                             fontSize = 11.5.sp,
                             modifier = Modifier.padding(top = 3.dp),
                         )
+                    }
+                    if (hasFlash) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (torchOn) Color(0xFFFBBF24) else Color.White.copy(alpha = 0.14f),
+                                )
+                                .clickable { onTorch() }
+                                .semantics {
+                                    contentDescription = if (torchOn) "조명 끄기" else "조명 켜기"
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "🔦",
+                                fontSize = 16.sp,
+                                color = if (torchOn) Color(0xFF111827) else Color.White,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
                     }
                     Box(
                         modifier = Modifier
@@ -250,7 +302,7 @@ internal fun PhotoPreviewDialog(
 
                 Text(
                     text = if (ready) {
-                        "화면에 보이는 그대로 찍힙니다. 초점이 맞을 때까지 잠깐 멈춰 주세요."
+                        "화면을 탭하면 그곳에 초점을 맞춥니다 · 가운데 맞춘 것을 중심으로 조금 넓게 찍힙니다"
                     } else {
                         "카메라를 준비하고 있습니다."
                     },
@@ -305,8 +357,23 @@ internal fun PhotoPreviewDialog(
     }
 }
 
-/** A translucent, white-outlined button for the dark viewfinder (다시 시도 · 닫기). */
-@Composable
+/** Runs [onAttached] once the view is in the window (now, if it already is). */
+private fun View.awaitAttach(onAttached: () -> Unit) {
+    if (isAttachedToWindow) {
+        onAttached()
+        return
+    }
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) {
+            view.removeOnAttachStateChangeListener(this)
+            onAttached()
+        }
+
+        override fun onViewDetachedFromWindow(view: View) = Unit
+    })
+}
+
+/** A translucent, white-outlined button for the dark viewfinder (다시 시도 · 닫기). */@Composable
 private fun OutlinedLightButton(text: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier

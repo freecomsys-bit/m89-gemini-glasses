@@ -13,7 +13,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 | 항목 | 값 |
 | --- | --- |
 | 앱 이름 | `실시간 통역` |
-| 버전 | `1.0.13` (versionCode 14) — 1.0.0~1.0.12 위에 그대로 덮어쓰기 설치 |
+| 버전 | `1.0.14` (versionCode 15) — 1.0.0~1.0.13 위에 그대로 덮어쓰기 설치 |
 | applicationId | `com.parkjunuk.eartranslator` |
 | 빌드 | `translator-app/` (독립 Gradle 빌드, AGP 9.3.3 / Kotlin 2.4.21) |
 | 서명 | `translator-app/debug.keystore` — `M89 비서`와 **같은 고정 debug 키** |
@@ -22,6 +22,48 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 
 `M89 비서`(`android/CyanBridge`, `com.parkjunuk.m89assistant`)와 applicationId 가 달라 한 폰에
 나란히 설치되고, 서로의 업데이트에 영향을 주지 않습니다.
+
+## 1.0.14 변경 (프리뷰 회전 · 화질 · 초점 · 조명)
+
+실기기(삼성 갤럭시)에서 1.0.13 뷰파인더를 써 보고 주신 두 가지 — **"카메라가 세로로 옆으로 해서
+세로로 보인다"**, **"화질이 별로 좋지 않다"** — 를 고쳤습니다.
+
+**1) 프리뷰를 CameraX `PreviewView` 로 (새 `live/PhotoPreviewSession.kt`)**
+- 1.0.13 은 Camera2 가 준 버퍼를 `TextureView` 에 직접 그리고 `Modifier.rotate` 로 돌렸습니다. 센서의
+  90° 를 뷰가 모르는 채로 돌린 것이라, 기기에 따라 화면이 **옆으로 누워** 나왔습니다.
+- 이제 Jetpack **CameraX**(`camera-core` · `camera-camera2` · `camera-lifecycle` · `camera-view` 1.6.2)
+  의 **`PreviewView`**(`ScaleType.FILL_CENTER`)가 그립니다. 센서 방향과 화면 회전을 CameraX 가 자기
+  서피스에 직접 적용하므로, 세로로 들든 옆으로 눕히든 **어떤 기기에서도 돌아가거나 늘어나지 않습니다**.
+  앱 쪽 회전 계산(`PreviewGeometry`)은 통째로 사라졌습니다.
+- 프리뷰 스트림은 **4:3 · 1440×1080** 을 요청합니다(1.0.13 은 화면 비율에 맞춘 720p). 사진도 같은 4:3
+  이라 화면에서 구도 잡은 그대로가 사진에 담깁니다.
+- 카메라 독점은 그대로입니다. 프리뷰가 열려 있는 동안 `SmartPhoneCamera.viewfinderActive` 와 카메라
+  뮤텍스가 잠겨 AI 의 `take_photo` 는 기다리지 않고 "못 찍었다"로 답하며, 닫힐 때는
+  `ProcessCameraProvider.unbindAll()` 로 **확실히** 반납합니다(취소·촬영·오류 어느 쪽이든 한 번만).
+
+**2) 화질: 1920 px · 품질 92, 4 MP 센서 프레임**
+- 뷰파인더 촬영은 CameraX **`ImageCapture`**(`CAPTURE_MODE_MAXIMIZE_QUALITY`)로 **센서 전체 해상도**를
+  받아, 세워서 긴 쪽 **1920 px / JPEG 품질 92** 로 저장합니다(1.0.13 은 1024 px / 88). 약병 라벨,
+  메뉴판 가격, 간판의 작은 글씨가 이제 획으로 남습니다. 숫자는 새 `live/PhotoQuality.kt` 에 모았고
+  `PhotoQualityTest` 가 고정합니다.
+- AI 가 스스로 찍는 `take_photo`(화면 없는 촬영)도 센서 프레임을 2 MP → **4 MP** 까지 받고 같은
+  1920 px / 92 로 줄입니다.
+- `📸` 로 라이브 세션에 보낼 때 사진이 **900 KB 를 넘으면** 그때만 1280 px / 85 사본을 만들어 보냅니다
+  (느린 회선에서 답이 늦어지지 않게). `최근 사진` 과 `🔍 정밀 사진 분석` 은 늘 1920 px 원본을 씁니다.
+
+**3) 초점과 조명**
+- **탭 초점**: 뷰파인더 화면을 탭하면 그 지점에 초점을 맞추고(흰 원 표시, 1.1초 뒤 사라짐),
+  `PreviewView` 의 미터링 팩토리가 화면 좌표를 센서 좌표로 바꿔 주므로 잘린 화면에서도 정확합니다.
+- **AF 잠금**: 화면 없는 촬영은 셔터 전에 `AF_TRIGGER_START` 로 한 번 초점을 잡고
+  `FOCUSED_LOCKED`(최대 700 ms)를 기다린 뒤 찍습니다. 연속 AF 가 헤매는 순간의 흐린 사진을 줄입니다.
+- **🔦 조명 토글**: 상단에 조명 버튼(플래시가 있는 기기에서만 보임). 어두운 방에서 약병을 가까이
+  들고 찍을 때 켜면 라벨이 읽힙니다. 뷰파인더를 닫으면 자동으로 꺼집니다.
+- 메인 액티비티에 `configChanges="orientation|screenSize|..."` 를 넣어, 조준 중 폰을 돌려도 화면이
+  재생성되며 프리뷰가 끊기지 않습니다.
+
+- 유닛테스트 **258개** 통과 (1.0.13 의 258개에서 `PreviewGeometryTest` 10개를 걷어내고,
+  `PhotoQualityTest` 7개 · `PhotoFocusTest` 3개를 더했습니다).
+- `versionCode 15` / `versionName 1.0.14`, 같은 debug 키로 서명해 1.0.13 위에 덮어쓰기 설치됩니다.
 
 ## 1.0.13 변경 (카메라 프리뷰 — 보면서 찍기)
 

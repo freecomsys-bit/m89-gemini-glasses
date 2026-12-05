@@ -16,8 +16,8 @@ android {
         applicationId = "com.parkjunuk.eartranslator"
         minSdk = 29
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.0.13"
+        versionCode = 15
+        versionName = "1.0.14"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -84,6 +84,14 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.okhttp)
+    // 1.0.14: CameraX draws the viewfinder and takes the still. PreviewView turns the camera's
+    // landscape buffer upright for a portrait screen by itself on every device (1.0.13's
+    // TextureView + Modifier.rotate combination came out sideways on the user's Galaxy), and
+    // ImageCapture gives a full-sensor still with a real autofocus precapture.
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
 }

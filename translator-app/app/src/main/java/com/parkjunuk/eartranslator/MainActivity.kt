@@ -191,11 +191,13 @@ private fun AppRoot() {
                     onOneTouch = { runCatching { InterpreterController.setOneTouch(it) } },
                     cameraGranted = cameraOk,
                     onRequestCamera = { launcher.launch(arrayOf(Manifest.permission.CAMERA)) },
-                    onPreviewAttach = { texture, width, height ->
+                    onPreviewAttach = { view ->
                         if (cameraOk) {
-                            runCatching { InterpreterController.attachPhotoPreview(texture, width, height) }
+                            runCatching { InterpreterController.attachPhotoPreview(view) }
                         }
                     },
+                    onPreviewFocus = { x, y -> runCatching { InterpreterController.focusPhotoPreview(x, y) } },
+                    onPreviewTorch = { runCatching { InterpreterController.togglePhotoTorch() } },
                     onPreviewShoot = { runCatching { InterpreterController.shootPhotoPreview() } },
                     onPreviewClose = { runCatching { InterpreterController.cancelPhotoPreview() } },
                     onPreviewRetry = { runCatching { InterpreterController.retryPhotoPreview() } },

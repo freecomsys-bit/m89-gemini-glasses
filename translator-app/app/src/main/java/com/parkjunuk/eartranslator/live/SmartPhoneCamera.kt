@@ -36,11 +36,17 @@ import kotlinx.coroutines.withContext
 /**
  * 📸 One photo from the phone's own back camera, with no screen switch and no preview screen.
  *
- * 1.0.5 replaces the glasses camera with the phone the user already has: 1024 px of sharp JPEG
- * instead of a 320×180 frame, which is what makes a menu, a price tag or a sign readable. A
- * Camera2 still capture is opened for the single shot, aimed with a continuous autofocus request,
- * decoded, turned upright with the sensor orientation, scaled to [MAX_DIMENSION] and compressed
- * back to JPEG. Nothing is shown on screen and no file is written to the gallery.
+ * 1.0.5 replaces the glasses camera with the phone the user already has: a still instead of a
+ * 320×180 frame, which is what makes a menu, a price tag or a sign readable. A Camera2 still
+ * capture is opened for the single shot, focused with an explicit AF precapture, decoded, turned
+ * upright with the sensor orientation, scaled to [MAX_DIMENSION] and compressed back to JPEG.
+ * Nothing is shown on screen and no file is written to the gallery.
+ *
+ * 1.0.14 raises what "readable" means. 1.0.5–1.0.13 handed the model 1024 px at quality 88, which
+ * the user found too soft for a medicine bottle's small print: the picture is now 1920 px at
+ * quality 92 ([PhotoQuality]), shot from a sensor frame of up to [MAX_SENSOR_PIXELS] rather than
+ * 2 MP, and the lens is locked on the scene with `AF_TRIGGER_START` before the shutter instead of
+ * trusting whatever continuous autofocus had reached.
  *
  * 1.0.8 fixes the black picture: 1.0.5–1.0.7 warmed an off-screen `SurfaceTexture` for a fixed
  * 350 ms and then shot, which on a Galaxy and many other phones is before auto-exposure has raised
@@ -66,12 +72,15 @@ import kotlinx.coroutines.withContext
 object SmartPhoneCamera {
     private const val TAG = "SmartPhoneCamera"
 
-    /** The long side of the picture handed to the model. Enough for small print, small for upload. */
-    const val MAX_DIMENSION = 1024
-    private const val JPEG_QUALITY = 88
+    /** The long side of the picture handed to the model: enough for a label's small print. */
+    const val MAX_DIMENSION = PhotoQuality.MAX_DIMENSION
+    private const val JPEG_QUALITY = PhotoQuality.JPEG_QUALITY
     private const val OPEN_TIMEOUT_S = 4L
     private const val SESSION_TIMEOUT_S = 4L
     private const val CAPTURE_TIMEOUT_S = 6L
+
+    /** How long the one AF precapture may take before the still is taken anyway. */
+    const val FOCUS_TIMEOUT_MS = 700L
 
     /** Preview frames that must reach the surface before the still: fewer is the black frame. */
     const val MIN_PREVIEW_FRAMES = 4
@@ -88,7 +97,12 @@ object SmartPhoneCamera {
     /** +2 EV on the retake: 4× the light of a frame that was black, still the same scene. */
     private const val DARK_RETRY_EXPOSURE_STEPS = 2
 
-    private const val MAX_SENSOR_PIXELS = 2_000_000
+    /**
+     * The largest sensor JPEG worth decoding: around 4 MP, which is still sharper than the 1920 px
+     * picture that comes out of it. A 50 MP sensor frame costs seconds and hundreds of MB to decode
+     * and adds nothing to a 1920 px picture.
+     */
+    private const val MAX_SENSOR_PIXELS = 4_000_000
 
     /** One captured picture and the size it ended up as, for the "최근 사진" card. */
     class Photo(val jpeg: ByteArray, val width: Int, val height: Int)
@@ -124,6 +138,18 @@ object SmartPhoneCamera {
     fun warmUpDone(previewFrames: Int, aeSettled: Boolean, elapsedMs: Long): Boolean =
         elapsedMs >= MIN_WARM_UP_MS &&
             ((previewFrames >= MIN_PREVIEW_FRAMES && aeSettled) || elapsedMs >= MAX_WARM_UP_MS)
+
+    /**
+     * Whether the lens has finished focusing on the scene, as plain arithmetic for a unit test.
+     *
+     * After `AF_TRIGGER_START` the camera walks `ACTIVE_SCAN → FOCUSED_LOCKED`, or gives up at
+     * `NOT_FOCUSED_LOCKED`. Passive focus (continuous AF) reports `PASSIVE_FOCUSED` when the scene
+     * happens to be sharp. Only the two "focused" states are worth waiting further for; the shot is
+     * taken with whatever focus was reached when [FOCUS_TIMEOUT_MS] runs out.
+     */
+    fun focusLocked(afState: Int): Boolean =
+        afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+            afState == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
 
     /**
      * Takes one photo. Serialized by a mutex because a phone has one camera: 📸, 🔍 and the AI's
@@ -324,6 +350,13 @@ object SmartPhoneCamera {
             )
             runCatching { active.stopRepeating() }
 
+            // ── focus: lock the lens on what is in front of it before the shutter ─────────────
+            // Continuous autofocus only promises that the lens is somewhere near the scene, and a
+            // still taken mid-hunt is the other half of why 1.0.13's photos were soft. One
+            // AF precapture trigger, waited on for at most FOCUS_TIMEOUT_MS (and skipped on a
+            // device with no preview stream to trigger on), gives the still a lens at rest.
+            previewSurface?.let { target -> lockFocus(camera, active, target, handler) }
+
             var raw = shoot(camera, active, surface, handler, shots, hasFlash, 0)
             if (raw == null) {
                 Log.w(TAG, "capture produced no JPEG")
@@ -355,9 +388,53 @@ object SmartPhoneCamera {
     }
 
     /**
+     * One AF precapture on the preview stream, waited on until the lens reports focused or
+     * [FOCUS_TIMEOUT_MS] passes. Failures are only logged: a phone whose AF refuses still has to
+     * take the picture.
+     */
+    internal fun lockFocus(
+        camera: CameraDevice,
+        session: CameraCaptureSession,
+        previewSurface: Surface,
+        handler: Handler,
+    ) {
+        val afState = AtomicInteger(CaptureResult.CONTROL_AF_STATE_INACTIVE)
+        val startedAt = SystemClock.elapsedRealtime()
+        runCatching {
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(previewSurface)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }.build()
+            session.capture(
+                request,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        result.get(CaptureResult.CONTROL_AF_STATE)?.let { afState.set(it) }
+                    }
+                },
+                handler,
+            )
+        }.onFailure { Log.w(TAG, "AF precapture failed: ${it.message}") }
+        while (!focusLocked(afState.get()) &&
+            SystemClock.elapsedRealtime() - startedAt < FOCUS_TIMEOUT_MS
+        ) {
+            Thread.sleep(WARM_UP_POLL_MS)
+        }
+        Log.i(TAG, "focus: afState=${afState.get()} (${SystemClock.elapsedRealtime() - startedAt}ms)")
+    }
+
+    /**
      * One still capture on an already configured session. AE and AF are named explicitly so the
      * shot itself is metered for a still (and the flash fires by itself in a dark room when the
-     * phone has one), and [exposureSteps] only moves on the retake of a black frame.
+     * phone has one), and [exposureSteps] only moves on the retake of a black frame. AF stays in
+     * AUTO: [lockFocus] has already moved the lens to its focus position, and AUTO does not hunt
+     * again the way CONTINUOUS_PICTURE would at the moment of capture.
      */
     internal fun shoot(
         camera: CameraDevice,
@@ -372,7 +449,7 @@ object SmartPhoneCamera {
         val request = runCatching {
             camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(surface)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 set(
                     CaptureRequest.CONTROL_AE_MODE,
                     if (hasFlash) {
@@ -435,28 +512,6 @@ object SmartPhoneCamera {
             ?: sizes.minByOrNull { it.width.toLong() * it.height }
     }
 
-    /**
-     * The preview stream of the 1.0.13 viewfinder: the one closest to the shape of the screen, as
-     * [PreviewGeometry.pickPreviewIndex] decides. Bigger than the warm-up stream above, because this
-     * one is actually looked at.
-     */
-    internal fun pickViewfinderSize(
-        sizes: Array<Size>?,
-        viewWidth: Int,
-        viewHeight: Int,
-        rotationDegrees: Int,
-    ): Size? {
-        if (sizes.isNullOrEmpty()) return null
-        val index = PreviewGeometry.pickPreviewIndex(
-            widths = sizes.map { it.width },
-            heights = sizes.map { it.height },
-            viewWidth = viewWidth,
-            viewHeight = viewHeight,
-            rotationDegrees = rotationDegrees,
-        )
-        return if (index >= 0) sizes[index] else null
-    }
-
     internal fun pickBackCamera(manager: CameraManager): String? = runCatching {
         val ids = manager.cameraIdList
         ids.firstOrNull { id ->
@@ -474,10 +529,33 @@ object SmartPhoneCamera {
     }
 
     /**
-     * Decodes the sensor JPEG without ever holding the full bitmap, turns it upright with
-     * [sensorOrientation], scales the long side to [maxDimension] and re-compresses it.
+     * 📸 on the live socket: the picture itself when it is small enough, otherwise a 1280 px / 85
+     * copy of it, so a slow connection is not asked to carry a megabyte before the AI answers.
+     * The sharp original is what stays in 최근 사진 and what 🔍 reads.
      */
-    fun reduce(raw: ByteArray, sensorOrientation: Int, maxDimension: Int = MAX_DIMENSION): Photo? {
+    fun shrinkForLive(jpeg: ByteArray): ByteArray {
+        if (!PhotoQuality.needsLiveCopy(jpeg.size)) return jpeg
+        val reduced = reduce(
+            raw = jpeg,
+            rotationDegrees = 0,
+            maxDimension = PhotoQuality.LIVE_MAX_DIMENSION,
+            quality = PhotoQuality.LIVE_JPEG_QUALITY,
+        ) ?: return jpeg
+        Log.i(TAG, "live copy ${jpeg.size}B -> ${reduced.jpeg.size}B (${reduced.width}x${reduced.height})")
+        return reduced.jpeg
+    }
+
+    /**
+     * Decodes the sensor JPEG without ever holding the full bitmap, turns it upright by
+     * [rotationDegrees] (the sensor orientation of a blind capture, or the `ImageInfo` rotation of
+     * an `ImageCapture` still), scales the long side to [maxDimension] and re-compresses it.
+     */
+    fun reduce(
+        raw: ByteArray,
+        rotationDegrees: Int,
+        maxDimension: Int = MAX_DIMENSION,
+        quality: Int = JPEG_QUALITY,
+    ): Photo? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -485,30 +563,28 @@ object SmartPhoneCamera {
             inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
         }
         val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, decodeOptions) ?: return null
-        val upright = if (sensorOrientation % 360 == 0) {
+        val turned = ((rotationDegrees % 360) + 360) % 360
+        val upright = if (turned == 0) {
             decoded
         } else {
-            val matrix = Matrix().apply { postRotate(sensorOrientation.toFloat()) }
+            val matrix = Matrix().apply { postRotate(turned.toFloat()) }
             Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
                 .also { if (it !== decoded) decoded.recycle() }
         }
-        val longSide = maxOf(upright.width, upright.height)
-        val scaled = if (longSide > maxDimension) {
-            val ratio = maxDimension.toFloat() / longSide
-            val width = (upright.width * ratio).toInt().coerceAtLeast(1)
-            val height = (upright.height * ratio).toInt().coerceAtLeast(1)
+        val (width, height) = PhotoQuality.fit(upright.width, upright.height, maxDimension)
+        val scaled = if (width != upright.width || height != upright.height) {
             Bitmap.createScaledBitmap(upright, width, height, true)
                 .also { if (it !== upright) upright.recycle() }
         } else {
             upright
         }
         val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-        val width = scaled.width
-        val height = scaled.height
+        scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        val outWidth = scaled.width
+        val outHeight = scaled.height
         scaled.recycle()
         val bytes = out.toByteArray()
-        return if (bytes.isEmpty()) null else Photo(bytes, width, height)
+        return if (bytes.isEmpty()) null else Photo(bytes, outWidth, outHeight)
     }
 
     /** The power of two that keeps the decoded bitmap just above [maxDimension]. */

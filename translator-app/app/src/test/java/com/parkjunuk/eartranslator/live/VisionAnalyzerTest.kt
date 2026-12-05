@@ -199,11 +199,12 @@ class VisionAnalyzerTest {
     }
 
     @Test
-    fun thePhotoIsScaledTo1024PixelsAndNeverUpscaled() {
-        assertEquals(2, SmartPhoneCamera.sampleSize(4000, 3000, 1024))
-        assertEquals(1, SmartPhoneCamera.sampleSize(1024, 768, 1024))
-        assertEquals(1, SmartPhoneCamera.sampleSize(0, 0, 1024))
-        assertEquals(1024, SmartPhoneCamera.MAX_DIMENSION)
+    fun thePhotoIsScaledTo1920PixelsAndNeverUpscaled() {
+        assertEquals(2, SmartPhoneCamera.sampleSize(4000, 3000, 1920))
+        assertEquals(1, SmartPhoneCamera.sampleSize(1920, 1440, 1920))
+        assertEquals(1, SmartPhoneCamera.sampleSize(0, 0, 1920))
+        // 1.0.14: 1024 px made a 약병's small print a grey smear.
+        assertEquals(1920, SmartPhoneCamera.MAX_DIMENSION)
     }
 
     @Test

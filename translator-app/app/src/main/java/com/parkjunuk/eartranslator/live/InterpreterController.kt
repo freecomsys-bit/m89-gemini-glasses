@@ -1,8 +1,8 @@
 package com.parkjunuk.eartranslator.live
 
 import android.content.Context
-import android.graphics.SurfaceTexture
 import android.media.AudioManager
+import androidx.camera.view.PreviewView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,11 +99,10 @@ object InterpreterController : InterpreterSession.Listener {
         val photoPreviewShooting: Boolean = false,
         /** Why the viewfinder could not be opened, shown inside it. */
         val photoPreviewError: String? = null,
-        /** The live stream's size, which the screen lays its picture out around. */
-        val photoPreviewWidth: Int = 0,
-        val photoPreviewHeight: Int = 0,
-        /** Clockwise turn of that stream: 90 on a phone held upright. */
-        val photoPreviewRotation: Int = 0,
+        /** True when the phone has a torch the viewfinder can switch on for a dark label. */
+        val photoPreviewHasFlash: Boolean = false,
+        /** True while that torch is on. */
+        val photoPreviewTorch: Boolean = false,
         /** Changes whenever a fresh viewfinder opens, so the screen builds a new camera surface. */
         val photoPreviewToken: Long = 0L,
     )
@@ -433,9 +432,8 @@ object InterpreterController : InterpreterSession.Listener {
                 photoPreviewReady = false,
                 photoPreviewShooting = false,
                 photoPreviewError = null,
-                photoPreviewWidth = 0,
-                photoPreviewHeight = 0,
-                photoPreviewRotation = 0,
+                photoPreviewHasFlash = false,
+                photoPreviewTorch = false,
                 photoPreviewToken = it.photoPreviewToken + 1,
                 error = null,
             )
@@ -444,24 +442,39 @@ object InterpreterController : InterpreterSession.Listener {
 
     private fun newPreviewSession(app: Context): PhotoPreviewSession = PhotoPreviewSession(
         context = app,
-        onOpened = { width, height, rotation ->
+        onStarted = { hasFlash ->
             _state.update {
-                it.copy(
-                    photoPreviewReady = true,
-                    photoPreviewWidth = width,
-                    photoPreviewHeight = height,
-                    photoPreviewRotation = rotation,
-                )
+                it.copy(photoPreviewReady = true, photoPreviewHasFlash = hasFlash)
             }
         },
         onFailed = { message ->
-            _state.update { it.copy(photoPreviewError = message, photoPreviewReady = false) }
+            _state.update {
+                it.copy(
+                    photoPreviewError = message,
+                    photoPreviewReady = false,
+                    photoPreviewTorch = false,
+                )
+            }
         },
     )
 
-    /** Hands the viewfinder's surface to the camera, from the moment the screen has one. */
-    fun attachPhotoPreview(texture: SurfaceTexture, viewWidth: Int, viewHeight: Int) {
-        previewSession?.open(texture, viewWidth, viewHeight)
+    /** Hands the viewfinder's [PreviewView] to CameraX, from the moment the screen has made one. */
+    fun attachPhotoPreview(view: PreviewView) {
+        previewSession?.open(view)
+    }
+
+    /** A tap on the live picture: focus that spot, given as fractions of the viewfinder's size. */
+    fun focusPhotoPreview(xFraction: Float, yFraction: Float) {
+        previewSession?.focusAt(xFraction, yFraction)
+    }
+
+    /** The viewfinder's 🔦 button: the phone's LED on or off for as long as it is open. */
+    fun togglePhotoTorch() {
+        val session = previewSession ?: return
+        if (!_state.value.photoPreviewReady) return
+        val on = !_state.value.photoPreviewTorch
+        session.setTorch(on)
+        _state.update { it.copy(photoPreviewTorch = on) }
     }
 
     /**
@@ -480,7 +493,12 @@ object InterpreterController : InterpreterSession.Listener {
             shooting.close()
             if (previewSession === shooting) previewSession = null
             _state.update {
-                it.copy(photoPreview = null, photoPreviewReady = false, photoPreviewShooting = false)
+                it.copy(
+                    photoPreview = null,
+                    photoPreviewReady = false,
+                    photoPreviewShooting = false,
+                    photoPreviewTorch = false,
+                )
             }
             if (photo == null) {
                 if (action == PhotoAction.ANALYZE) {
@@ -516,6 +534,7 @@ object InterpreterController : InterpreterSession.Listener {
                 photoPreviewReady = false,
                 photoPreviewShooting = false,
                 photoPreviewError = null,
+                photoPreviewTorch = false,
             )
         }
     }
@@ -538,9 +557,8 @@ object InterpreterController : InterpreterSession.Listener {
                 photoPreviewReady = false,
                 photoPreviewShooting = false,
                 photoPreviewError = null,
-                photoPreviewWidth = 0,
-                photoPreviewHeight = 0,
-                photoPreviewRotation = 0,
+                photoPreviewHasFlash = false,
+                photoPreviewTorch = false,
                 photoPreviewToken = it.photoPreviewToken + 1,
             )
         }
@@ -569,7 +587,7 @@ object InterpreterController : InterpreterSession.Listener {
             _state.update { it.copy(error = "AI 비서 연결이 끊겼습니다. 사진은 '최근 사진'에 있습니다.") }
             return
         }
-        current.askAboutPhoto(photo.jpeg, question)
+        current.askAboutPhoto(SmartPhoneCamera.shrinkForLive(photo.jpeg), question)
     }
 
     /** 🔍 with the picture already in hand: the precise vision model, read aloud in Korean. */

@@ -2,8 +2,8 @@ package com.parkjunuk.eartranslator.ui
 
 import android.content.Context
 import android.content.Intent
-import android.graphics.SurfaceTexture
 import android.net.Uri
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -120,7 +120,9 @@ fun MainScreen(
     onOneTouch: (OneTouchMode) -> Unit = {},
     cameraGranted: Boolean = true,
     onRequestCamera: () -> Unit = {},
-    onPreviewAttach: (SurfaceTexture, Int, Int) -> Unit = { _, _, _ -> },
+    onPreviewAttach: (PreviewView) -> Unit = {},
+    onPreviewFocus: (Float, Float) -> Unit = { _, _ -> },
+    onPreviewTorch: () -> Unit = {},
     onPreviewShoot: () -> Unit = {},
     onPreviewClose: () -> Unit = {},
     onPreviewRetry: () -> Unit = {},
@@ -237,8 +239,8 @@ fun MainScreen(
         }
     }
 
-    // 1.0.13: the viewfinder sits over the whole screen, so the user aims at the real scene before
-    // 📸 or 🔍 takes anything.
+    // 1.0.14: the viewfinder sits over the whole screen, so the user aims at the real scene before
+    // 📸 or 🔍 takes anything. CameraX draws it; a tap focuses, 🔦 lights a dark label.
     state.photoPreview?.let { action ->
         PhotoPreviewDialog(
             action = action,
@@ -246,11 +248,12 @@ fun MainScreen(
             ready = state.photoPreviewReady,
             shooting = state.photoPreviewShooting,
             error = state.photoPreviewError,
-            streamWidth = state.photoPreviewWidth,
-            streamHeight = state.photoPreviewHeight,
-            rotation = state.photoPreviewRotation,
+            hasFlash = state.photoPreviewHasFlash,
+            torchOn = state.photoPreviewTorch,
             token = state.photoPreviewToken,
             onAttach = onPreviewAttach,
+            onFocus = onPreviewFocus,
+            onTorch = onPreviewTorch,
             onShoot = onPreviewShoot,
             onClose = onPreviewClose,
             onRetry = onPreviewRetry,
