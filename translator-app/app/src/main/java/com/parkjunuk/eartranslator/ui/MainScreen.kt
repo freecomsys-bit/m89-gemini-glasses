@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -47,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -118,6 +120,10 @@ fun MainScreen(
     onOneTouch: (OneTouchMode) -> Unit = {},
     cameraGranted: Boolean = true,
     onRequestCamera: () -> Unit = {},
+    onPreviewAttach: (SurfaceTexture, Int, Int) -> Unit = { _, _, _ -> },
+    onPreviewShoot: () -> Unit = {},
+    onPreviewClose: () -> Unit = {},
+    onPreviewRetry: () -> Unit = {},
 ) {
     var settingsOpen by remember { mutableStateOf(false) }
     val assistant = state.mode == AssistantMode.ASSISTANT
@@ -228,6 +234,29 @@ fun MainScreen(
                     onSettingsSaved()
                 },
             )
+        }
+    }
+
+    // 1.0.13: the viewfinder sits over the whole screen, so the user aims at the real scene before
+    // 📸 or 🔍 takes anything.
+    state.photoPreview?.let { action ->
+        PhotoPreviewDialog(
+            action = action,
+            oneTouch = state.oneTouch,
+            ready = state.photoPreviewReady,
+            shooting = state.photoPreviewShooting,
+            error = state.photoPreviewError,
+            streamWidth = state.photoPreviewWidth,
+            streamHeight = state.photoPreviewHeight,
+            rotation = state.photoPreviewRotation,
+            token = state.photoPreviewToken,
+            onAttach = onPreviewAttach,
+            onShoot = onPreviewShoot,
+            onClose = onPreviewClose,
+            onRetry = onPreviewRetry,
+        )
+        DisposableEffect(Unit) {
+            onDispose { onPreviewClose() }
         }
     }
 }
@@ -991,7 +1020,7 @@ private fun PhotoCard(
     onAskPhoto: () -> Unit,
     onAnalyzePhoto: () -> Unit,
 ) {
-    val busy = state.capturingPhoto || state.analyzing
+    val busy = state.capturingPhoto || state.analyzing || state.photoPreview != null
     SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(

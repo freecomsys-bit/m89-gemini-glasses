@@ -95,6 +95,22 @@ object SmartPhoneCamera {
 
     private val lock = Mutex()
 
+    /**
+     * True while a [PhotoPreviewSession] holds the phone camera for its viewfinder.
+     *
+     * A phone has one camera: while the user is looking through the viewfinder, an off-screen
+     * capture (📸 pressed again, or the AI's own `take_photo`) may not steal it. Such a capture
+     * returns `null` at once instead of waiting for the viewfinder to close, so the AI answers "I
+     * could not take the picture" rather than hanging until the user presses 취소.
+     */
+    @Volatile
+    var viewfinderActive: Boolean = false
+        internal set
+
+    /** Runs [block] with the phone camera to itself: a capture and the viewfinder never overlap. */
+    internal suspend fun <T> lockCamera(block: suspend () -> T): T =
+        withContext(Dispatchers.IO) { lock.withLock { block() } }
+
     fun hasPermission(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
@@ -117,6 +133,10 @@ object SmartPhoneCamera {
         context: Context,
         maxDimension: Int = MAX_DIMENSION,
     ): Photo? = withContext(Dispatchers.IO) {
+        if (viewfinderActive) {
+            Log.w(TAG, "capture skipped: the viewfinder holds the camera")
+            return@withContext null
+        }
         lock.withLock {
             runCatching { captureLocked(context.applicationContext, maxDimension) }
                 .onFailure { Log.w(TAG, "capture failed: ${it.message}") }
@@ -125,14 +145,14 @@ object SmartPhoneCamera {
     }
 
     /** One still capture in flight: the ImageReader thread fills [jpeg] and opens [latch]. */
-    private class Shot {
+    internal class Shot {
         val latch = CountDownLatch(1)
 
         @Volatile var jpeg: ByteArray? = null
     }
 
     /** One already-configured capture session, or `null` when the device refused the targets. */
-    private fun openSession(
+    internal fun openSession(
         camera: CameraDevice,
         targets: List<Surface>,
         handler: Handler,
@@ -339,7 +359,7 @@ object SmartPhoneCamera {
      * shot itself is metered for a still (and the flash fires by itself in a dark room when the
      * phone has one), and [exposureSteps] only moves on the retake of a black frame.
      */
-    private fun shoot(
+    internal fun shoot(
         camera: CameraDevice,
         session: CameraCaptureSession,
         surface: Surface,
@@ -389,7 +409,7 @@ object SmartPhoneCamera {
      * separates a black frame from a dim room as well as the whole 12 MP would, and costs nothing
      * while the user waits for the answer.
      */
-    private fun lumaOfJpeg(jpeg: ByteArray): Double? {
+    internal fun lumaOfJpeg(jpeg: ByteArray): Double? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -415,7 +435,29 @@ object SmartPhoneCamera {
             ?: sizes.minByOrNull { it.width.toLong() * it.height }
     }
 
-    private fun pickBackCamera(manager: CameraManager): String? = runCatching {
+    /**
+     * The preview stream of the 1.0.13 viewfinder: the one closest to the shape of the screen, as
+     * [PreviewGeometry.pickPreviewIndex] decides. Bigger than the warm-up stream above, because this
+     * one is actually looked at.
+     */
+    internal fun pickViewfinderSize(
+        sizes: Array<Size>?,
+        viewWidth: Int,
+        viewHeight: Int,
+        rotationDegrees: Int,
+    ): Size? {
+        if (sizes.isNullOrEmpty()) return null
+        val index = PreviewGeometry.pickPreviewIndex(
+            widths = sizes.map { it.width },
+            heights = sizes.map { it.height },
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            rotationDegrees = rotationDegrees,
+        )
+        return if (index >= 0) sizes[index] else null
+    }
+
+    internal fun pickBackCamera(manager: CameraManager): String? = runCatching {
         val ids = manager.cameraIdList
         ids.firstOrNull { id ->
             manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) ==
@@ -424,7 +466,7 @@ object SmartPhoneCamera {
     }.getOrNull()
 
     /** The sharpest JPEG size that stays near [MAX_SENSOR_PIXELS]: the model needs detail, not 50 MP. */
-    private fun pickSize(sizes: Array<Size>?): Size? {
+    internal fun pickSize(sizes: Array<Size>?): Size? {
         if (sizes.isNullOrEmpty()) return null
         val withinBudget = sizes.filter { it.width.toLong() * it.height <= MAX_SENSOR_PIXELS }
         return (withinBudget.takeIf { it.isNotEmpty() } ?: sizes.toList())

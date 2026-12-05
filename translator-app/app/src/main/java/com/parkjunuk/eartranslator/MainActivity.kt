@@ -105,10 +105,25 @@ private fun AppRoot() {
     var permissionsOk by remember { mutableStateOf(hasAllPermissions(context)) }
     var cameraOk by remember { mutableStateOf(SmartPhoneCamera.hasPermission(context)) }
     var crashReport by remember { mutableStateOf<String?>(null) }
+    // A 📸/🔍 that is waiting for the camera permission the user just granted.
+    var pendingPhoto by remember { mutableStateOf<InterpreterController.PhotoAction?>(null) }
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         permissionsOk = hasAllPermissions(context)
         cameraOk = SmartPhoneCamera.hasPermission(context)
+        // 1.0.13: the viewfinder needs a surface, so a 📸/🔍 pressed without the camera permission
+        // opens the viewfinder itself as soon as the user grants it — no second tap.
+        if (cameraOk) {
+            val pending = pendingPhoto
+            pendingPhoto = null
+            when (pending) {
+                InterpreterController.PhotoAction.ASK ->
+                    runCatching { InterpreterController.askPhoto() }
+                InterpreterController.PhotoAction.ANALYZE ->
+                    runCatching { InterpreterController.analyzePhoto() }
+                null -> Unit
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -159,6 +174,7 @@ private fun AppRoot() {
                         if (cameraOk) {
                             runCatching { InterpreterController.askPhoto() }
                         } else {
+                            pendingPhoto = InterpreterController.PhotoAction.ASK
                             launcher.launch(arrayOf(Manifest.permission.CAMERA))
                         }
                     },
@@ -166,6 +182,7 @@ private fun AppRoot() {
                         if (cameraOk) {
                             runCatching { InterpreterController.analyzePhoto() }
                         } else {
+                            pendingPhoto = InterpreterController.PhotoAction.ANALYZE
                             launcher.launch(arrayOf(Manifest.permission.CAMERA))
                         }
                     },
@@ -174,6 +191,14 @@ private fun AppRoot() {
                     onOneTouch = { runCatching { InterpreterController.setOneTouch(it) } },
                     cameraGranted = cameraOk,
                     onRequestCamera = { launcher.launch(arrayOf(Manifest.permission.CAMERA)) },
+                    onPreviewAttach = { texture, width, height ->
+                        if (cameraOk) {
+                            runCatching { InterpreterController.attachPhotoPreview(texture, width, height) }
+                        }
+                    },
+                    onPreviewShoot = { runCatching { InterpreterController.shootPhotoPreview() } },
+                    onPreviewClose = { runCatching { InterpreterController.cancelPhotoPreview() } },
+                    onPreviewRetry = { runCatching { InterpreterController.retryPhotoPreview() } },
                 )
             }
         }
