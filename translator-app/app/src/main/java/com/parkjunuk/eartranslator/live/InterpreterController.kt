@@ -3,6 +3,7 @@ package com.parkjunuk.eartranslator.live
 import android.content.Context
 import android.media.AudioManager
 import androidx.camera.view.PreviewView
+import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -458,9 +459,14 @@ object InterpreterController : InterpreterSession.Listener {
         },
     )
 
-    /** Hands the viewfinder's [PreviewView] to CameraX, from the moment the screen has made one. */
-    fun attachPhotoPreview(view: PreviewView) {
-        previewSession?.open(view)
+    /** Hands the viewfinder's [PreviewView] to CameraX, from the moment the screen has made one.
+     *
+     * [owner] is the life cycle the overlay was drawn in (the activity's), passed down from
+     * `LocalLifecycleOwner` rather than searched for behind the view's context: CameraX binds the
+     * camera to exactly that owner, so the camera can neither outlive the window nor lag it.
+     */
+    fun attachPhotoPreview(view: PreviewView, owner: LifecycleOwner) {
+        previewSession?.open(view, owner)
     }
 
     /** A tap on the live picture: focus that spot, given as fractions of the viewfinder's size. */

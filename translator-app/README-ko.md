@@ -13,7 +13,7 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 | 항목 | 값 |
 | --- | --- |
 | 앱 이름 | `실시간 통역` |
-| 버전 | `1.0.14` (versionCode 15) — 1.0.0~1.0.13 위에 그대로 덮어쓰기 설치 |
+| 버전 | `1.0.15` (versionCode 16) — 1.0.0~1.0.14 위에 그대로 덮어쓰기 설치 |
 | applicationId | `com.parkjunuk.eartranslator` |
 | 빌드 | `translator-app/` (독립 Gradle 빌드, AGP 9.3.3 / Kotlin 2.4.21) |
 | 서명 | `translator-app/debug.keystore` — `M89 비서`와 **같은 고정 debug 키** |
@@ -22,6 +22,38 @@ Bluetooth 이어폰 하나로 쓰는 초경량 **실시간 연속 동시통역**
 
 `M89 비서`(`android/CyanBridge`, `com.parkjunuk.m89assistant`)와 applicationId 가 달라 한 폰에
 나란히 설치되고, 서로의 업데이트에 영향을 주지 않습니다.
+
+## 1.0.15 변경 (검은 화면 · 촬영 실패 수정)
+
+실기기에서 1.0.14 뷰파인더를 열면 **화면이 검은 채로 남고**, 촬영을 누르면
+**"사진을 찍지 못했습니다. 카메라 권한과 다른 앱의 사용 여부를 확인해 주세요."** 가 뜨던 문제를
+고쳤습니다. 버튼은 `ready=true` 로 활성화되어 있었으니 권한도, 다른 앱도 원인이 아니었습니다.
+
+**1) 원인 — 카메라를 열자마자 스스로 닫고 있었다 (`live/PhotoPreviewSession.kt`)**
+- `openLocked()` 가 카메라를 bind 하고 `onStarted(hasFlash)` 로 "준비됐다"고 알린 뒤 **바로 return**
+  했습니다. 세션을 붙잡아 두는 대기가 없었던 것입니다.
+- 그래서 `open()` 의 `finally` 가 **곧바로 `release()`(`ProcessCameraProvider.unbindAll()`)를 실행**해,
+  카메라가 열린 지 몇 밀리초 만에 닫혔습니다. 프리뷰는 검은 화면, 셔터를 누르면 이미 unbound 라
+  촬영 실패.
+- 이제 `onStarted` 뒤에 **`while (!closed) delay(100ms)`** 로 `close()` 까지 세션을 살려 둡니다
+  (`live/PreviewLifetime.kt` — 순수 Kotlin 이라 JVM 테스트로 고정). `release()` 는 `close()` 나 예외
+  때 **딱 한 번**(`releaseOnce()`)만 실행되고, `imageCapture`·`camera`·`provider` 를 비우며
+  `SmartPhoneCamera.viewfinderActive` 를 항상 `false` 로 되돌립니다.
+
+**2) `Dialog` 를 없애고 활동 창 위 전체 화면 오버레이로 (`ui/PhotoPreviewScreen.kt` · `MainActivity`)**
+- 1.0.14 는 `Dialog` 라는 **별도 윈도우** 안에 `PreviewView` 를 띄웠고, CameraX 에 넘길
+  `LifecycleOwner` 를 뷰의 컨텍스트에서 거슬러 찾았습니다. 윈도우·수명주기가 어긋날 수 있는 구조였습니다.
+- 이제 뷰파인더는 활동의 창 위에 그리는 **전체 화면 오버레이**이고(뒤로 가기 = 닫기, `BackHandler`),
+  `LocalLifecycleOwner.current` 를 `PhotoPreviewSession.open(view, owner)` 에 **직접** 넘깁니다.
+  `ImplementationMode.COMPATIBLE` 은 그대로입니다.
+- 셔터가 `takeJpeg()` 실패·타임아웃·unbound 상태를 만나면 **원인을 로그에 남깁니다**
+  (`still capture failed (code=…)`, `no still: 12000 ms passed without a frame` 로그).
+
+**3) 검증**
+- `PreviewLifetimeTest` 4건 추가: 열려 있는 동안 카메라가 풀리지 않는지, 닫히면 즉시 풀리는지,
+  `close()` 와 `finally` 가 겹쳐도 unbound 가 한 번인지, close 후 한 폴 이내에 끝나는지.
+- `./gradlew testDebugUnitTest` **262건 전부 통과**(1.0.14 의 258 + 4). APK `versionCode 16 /
+  1.0.15`, 기존 고정 debug 키(`387d7164…6025f2`)로 서명 — 1.0.14 위에 덮어쓰기 설치됩니다.
 
 ## 1.0.14 변경 (프리뷰 회전 · 화질 · 초점 · 조명)
 

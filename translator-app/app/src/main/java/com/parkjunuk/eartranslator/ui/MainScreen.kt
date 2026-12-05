@@ -3,7 +3,6 @@ package com.parkjunuk.eartranslator.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -48,7 +47,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -120,12 +118,6 @@ fun MainScreen(
     onOneTouch: (OneTouchMode) -> Unit = {},
     cameraGranted: Boolean = true,
     onRequestCamera: () -> Unit = {},
-    onPreviewAttach: (PreviewView) -> Unit = {},
-    onPreviewFocus: (Float, Float) -> Unit = { _, _ -> },
-    onPreviewTorch: () -> Unit = {},
-    onPreviewShoot: () -> Unit = {},
-    onPreviewClose: () -> Unit = {},
-    onPreviewRetry: () -> Unit = {},
 ) {
     var settingsOpen by remember { mutableStateOf(false) }
     val assistant = state.mode == AssistantMode.ASSISTANT
@@ -239,29 +231,9 @@ fun MainScreen(
         }
     }
 
-    // 1.0.14: the viewfinder sits over the whole screen, so the user aims at the real scene before
-    // 📸 or 🔍 takes anything. CameraX draws it; a tap focuses, 🔦 lights a dark label.
-    state.photoPreview?.let { action ->
-        PhotoPreviewDialog(
-            action = action,
-            oneTouch = state.oneTouch,
-            ready = state.photoPreviewReady,
-            shooting = state.photoPreviewShooting,
-            error = state.photoPreviewError,
-            hasFlash = state.photoPreviewHasFlash,
-            torchOn = state.photoPreviewTorch,
-            token = state.photoPreviewToken,
-            onAttach = onPreviewAttach,
-            onFocus = onPreviewFocus,
-            onTorch = onPreviewTorch,
-            onShoot = onPreviewShoot,
-            onClose = onPreviewClose,
-            onRetry = onPreviewRetry,
-        )
-        DisposableEffect(Unit) {
-            onDispose { onPreviewClose() }
-        }
-    }
+    // 1.0.15: the viewfinder is no longer a dialog opened from here. It is drawn by the activity
+    // over this whole screen (see PhotoPreviewOverlay), so the camera is bound to the activity's own
+    // window and lifecycle — the same reason it is no longer a Dialog with a window of its own.
 }
 
 // ── cards and controls shared by every tab ────────────────────────────────────────────────────

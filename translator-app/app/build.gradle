@@ -16,8 +16,8 @@ android {
         applicationId = "com.parkjunuk.eartranslator"
         minSdk = 29
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.0.14"
+        versionCode = 16
+        versionName = "1.0.15"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -92,6 +92,8 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
+    // 1.0.15: LocalLifecycleOwner, handed straight to CameraX instead of a context walk.
+    implementation(libs.androidx.lifecycle.runtime.compose)
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
 }

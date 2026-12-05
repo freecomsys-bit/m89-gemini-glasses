@@ -1,7 +1,6 @@
 package com.parkjunuk.eartranslator.live
 
 import android.content.Context
-import android.content.ContextWrapper
 import android.graphics.ImageFormat
 import android.util.Log
 import android.view.Surface
@@ -69,7 +68,6 @@ class PhotoPreviewSession(
     private companion object {
         const val TAG = "PhotoPreviewSession"
         const val OPEN_TIMEOUT_MS = 6_000L
-        const val CLOSE_POLL_MS = 100L
 
         /** A full-sensor JPEG is slower than the old 2 MP one; still bounded, never unbounded. */
         const val CAPTURE_TIMEOUT_MS = 12_000L
@@ -88,10 +86,14 @@ class PhotoPreviewSession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val started = AtomicBoolean(false)
-    private val closed = AtomicBoolean(false)
-    private val released = AtomicBoolean(false)
     private val ready = AtomicBoolean(false)
     private val failed = AtomicBoolean(false)
+
+    /**
+     * Open until [close], released once. 1.0.14 released the camera the instant it was bound
+     * because nothing held the session open after `onStarted` — see [PreviewLifetime].
+     */
+    private val lifetime = PreviewLifetime()
 
     @Volatile
     private var provider: ProcessCameraProvider? = null
@@ -111,20 +113,28 @@ class PhotoPreviewSession(
     /**
      * Opens the camera into [view] and keeps it open until [close].
      *
-     * Called once, from the moment the screen has made its `PreviewView`. The camera is opened on a
-     * background thread (binding takes a few hundred milliseconds) and [onStarted] reports whether
-     * the phone has a torch, so the view can show or hide its flash button.
+     * Called once, from the moment the screen has made its `PreviewView`. [owner] is the screen's
+     * lifecycle, handed in by the overlay itself ([androidx.lifecycle.compose.LocalLifecycleOwner])
+     * rather than looked up behind the view's context: CameraX binds the camera to that lifetime, so
+     * it must be the very owner the viewfinder is drawn in.
+     *
+     * The camera is opened on a background thread (binding takes a few hundred milliseconds) and
+     * [onStarted] reports whether the phone has a torch, so the view can show or hide its flash
+     * button. The session then stays open — holding the camera mutex and `viewfinderActive` — until
+     * [close]; the `finally` below unbinds exactly once, on that close or on a failure.
      */
-    fun open(view: PreviewView) {
+    fun open(view: PreviewView, owner: LifecycleOwner) {
         if (!started.compareAndSet(false, true)) return
         SmartPhoneCamera.viewfinderActive = true
         scope.launch {
             try {
-                SmartPhoneCamera.lockCamera { openLocked(view) }
+                SmartPhoneCamera.lockCamera { openLocked(view, owner) }
             } catch (t: Throwable) {
                 Log.w(TAG, "viewfinder failed: ${t.message}")
                 fail("카메라를 열지 못했습니다. 잠시 뒤 다시 시도해 주세요.")
             } finally {
+                // Runs when openLocked returns: on close, or on a failure on the way in. Never at
+                // bind time — openLocked does not return until the viewfinder is closed.
                 release()
                 scope.cancel()
             }
@@ -133,7 +143,7 @@ class PhotoPreviewSession(
 
     /** Closes the camera. Safe to call twice, from any thread, before or after [open]. */
     fun close() {
-        closed.set(true)
+        lifetime.close()
         SmartPhoneCamera.viewfinderActive = false
         release()
     }
@@ -144,8 +154,16 @@ class PhotoPreviewSession(
      * app can hand the model, so a 약병 label or a menu's small print survives the trip.
      */
     suspend fun captureStill(): SmartPhoneCamera.Photo? = withContext(Dispatchers.IO) {
-        if (!ready.get() || closed.get()) return@withContext null
-        val capture = imageCapture ?: return@withContext null
+        if (!ready.get() || lifetime.isClosed) {
+            Log.w(TAG, "shutter ignored: ready=${ready.get()}, closed=${lifetime.isClosed}")
+            return@withContext null
+        }
+        // The camera handle is only non-null while the viewfinder is open (openLocked .. release),
+        // so a null here means it was unbound underneath us — say so instead of failing silently.
+        val capture = imageCapture ?: run {
+            Log.w(TAG, "shutter pressed with no ImageCapture: the camera is no longer bound")
+            return@withContext null
+        }
         // The phone may have been turned while aiming; the JPEG must come out the way it is held.
         withContext(Dispatchers.Main) {
             runCatching { capture.targetRotation = displayRotation(previewView) }
@@ -155,7 +173,7 @@ class PhotoPreviewSession(
         var retries = 0
         while (PhotoBrightness.needsRetake(luma) &&
             retries < SmartPhoneCamera.MAX_DARK_RETRIES &&
-            !closed.get()
+            !lifetime.isClosed
         ) {
             Log.w(TAG, "viewfinder frame is nearly black (luma=$luma); retaking (${retries + 1})")
             addLight()
@@ -208,12 +226,8 @@ class PhotoPreviewSession(
 
     // ── opening ─────────────────────────────────────────────────────────────────────────────
 
-    private suspend fun openLocked(view: PreviewView) {
-        if (closed.get()) return
-        // The owner comes from the view's own context: this class keeps the application context,
-        // which is not a LifecycleOwner, and CameraX binds the camera to a screen's lifetime.
-        val owner = findLifecycleOwner(view.context)
-        if (owner == null) return fail("카메라를 열 수 있는 화면이 아닙니다.")
+    private suspend fun openLocked(view: PreviewView, owner: LifecycleOwner) {
+        if (lifetime.isClosed) return
         val cameraProvider = runCatching {
             withTimeoutOrNull(OPEN_TIMEOUT_MS) { awaitProvider() }
         }.getOrNull() ?: return fail("카메라를 여는 데 시간이 너무 오래 걸립니다.")
@@ -248,7 +262,7 @@ class PhotoPreviewSession(
             return fail("카메라를 열지 못했습니다. 다른 앱이 카메라를 쓰고 있는지 확인해 주세요.")
         }
         val (boundCamera, capture) = bound.getOrThrow()
-        if (closed.get()) {
+        if (lifetime.isClosed) {
             // 취소 or the dialog's removal landing between the bind and here: the camera must not
             // outlive the viewfinder. The unbind is posted after the bind, so it is the last word.
             withContext(Dispatchers.Main) { runCatching { cameraProvider.unbindAll() } }
@@ -260,6 +274,10 @@ class PhotoPreviewSession(
         val hasFlash = runCatching { boundCamera.cameraInfo.hasFlashUnit() }.getOrDefault(false)
         onStarted(hasFlash)
         Log.i(TAG, "viewfinder ready: hasFlash=$hasFlash, still=${capture.resolutionInfo?.resolution}")
+        // The hold of 1.0.15. Without it this method returned the moment it had reported ready, and
+        // `open`'s finally unbound the camera in the same tick: black preview, failing shutter.
+        val polls = lifetime.awaitClose()
+        Log.i(TAG, "viewfinder closed after ${polls * PreviewLifetime.CLOSE_POLL_MS} ms")
     }
 
     /** The process camera provider, awaited on the main thread: `getInstance` must be called there. */
@@ -308,7 +326,19 @@ class PhotoPreviewSession(
     /** One in-memory JPEG and the quarter turn that makes it upright. */
     private class Shot(val jpeg: ByteArray, val rotationDegrees: Int)
 
-    private suspend fun takeJpeg(capture: ImageCapture): Shot? =
+    private suspend fun takeJpeg(capture: ImageCapture): Shot? {
+        val shot = takeJpegWithin(capture)
+        if (shot == null) {
+            Log.w(
+                TAG,
+                "no still: $CAPTURE_TIMEOUT_MS ms passed without a frame " +
+                    "(capture bound=${imageCapture === capture}, closed=${lifetime.isClosed})",
+            )
+        }
+        return shot
+    }
+
+    private suspend fun takeJpegWithin(capture: ImageCapture): Shot? =
         withTimeoutOrNull(CAPTURE_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 capture.takePicture(
@@ -320,7 +350,12 @@ class PhotoPreviewSession(
                         }
 
                         override fun onError(exception: ImageCaptureException) {
-                            Log.w(TAG, "still capture failed: ${exception.message}")
+                            Log.w(
+                                TAG,
+                                "still capture failed (code=${exception.imageCaptureError}): " +
+                                    "${exception.message}",
+                                exception,
+                            )
                             if (cont.isActive) cont.resume(null)
                         }
                     },
@@ -369,7 +404,7 @@ class PhotoPreviewSession(
     }
 
     private fun release() {
-        if (!released.compareAndSet(false, true)) return
+        if (!lifetime.releaseOnce()) return
         ready.set(false)
         val boundCamera = camera
         val cameraProvider = provider
@@ -398,13 +433,4 @@ class PhotoPreviewSession(
         return rotation ?: Surface.ROTATION_0
     }
 
-    /** The activity behind the dialog, which CameraX binds the camera's lifetime to. */
-    private fun findLifecycleOwner(context: Context): LifecycleOwner? {
-        var current: Context? = context
-        while (current is ContextWrapper) {
-            if (current is LifecycleOwner) return current
-            current = current.baseContext
-        }
-        return null
-    }
 }

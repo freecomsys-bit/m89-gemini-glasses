@@ -30,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -48,6 +49,7 @@ import com.parkjunuk.eartranslator.live.SmartPhoneCamera
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.ui.EarTheme
 import com.parkjunuk.eartranslator.ui.MainScreen
+import com.parkjunuk.eartranslator.ui.PhotoPreviewOverlay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -137,73 +139,68 @@ private fun AppRoot() {
 
     val state by InterpreterController.state.collectAsState()
 
-    Scaffold { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            if (!permissionsOk) {
-                PermissionBanner { launcher.launch(sessionPermissions().toTypedArray()) }
-            }
-            Box(Modifier.fillMaxSize()) {
-                MainScreen(
-                    state = state,
-                    prefs = prefs,
-                    onToggle = {
-                        if (permissionsOk) {
-                            runCatching { InterpreterController.toggle() }
-                        } else {
-                            launcher.launch(sessionPermissions().toTypedArray())
-                        }
-                    },
-                    onListen = { runCatching { InterpreterController.setListen(it) } },
-                    onPtt = {
-                        if (permissionsOk) {
-                            runCatching { InterpreterController.togglePtt() }
-                        } else {
-                            launcher.launch(sessionPermissions().toTypedArray())
-                        }
-                    },
-                    onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
-                    onMode = { runCatching { InterpreterController.setMode(it) } },
-                    onAsk = { runCatching { InterpreterController.askText(it) } },
-                    onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
-                    onLeftLanguage = { runCatching { InterpreterController.setLeftLanguage(it) } },
-                    onRightLanguage = { runCatching { InterpreterController.setRightLanguage(it) } },
-                    onSituation = { runCatching { InterpreterController.setSituation(it) } },
-                    onDismissError = { runCatching { InterpreterController.clearError() } },
-                    onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
-                    onAskPhoto = {
-                        if (cameraOk) {
-                            runCatching { InterpreterController.askPhoto() }
-                        } else {
-                            pendingPhoto = InterpreterController.PhotoAction.ASK
-                            launcher.launch(arrayOf(Manifest.permission.CAMERA))
-                        }
-                    },
-                    onAnalyzePhoto = {
-                        if (cameraOk) {
-                            runCatching { InterpreterController.analyzePhoto() }
-                        } else {
-                            pendingPhoto = InterpreterController.PhotoAction.ANALYZE
-                            launcher.launch(arrayOf(Manifest.permission.CAMERA))
-                        }
-                    },
-                    onRepeatAnalysis = { runCatching { InterpreterController.repeatAnalysis() } },
-                    onDismissAnalysis = { runCatching { InterpreterController.dismissAnalysis() } },
-                    onOneTouch = { runCatching { InterpreterController.setOneTouch(it) } },
-                    cameraGranted = cameraOk,
-                    onRequestCamera = { launcher.launch(arrayOf(Manifest.permission.CAMERA)) },
-                    onPreviewAttach = { view ->
-                        if (cameraOk) {
-                            runCatching { InterpreterController.attachPhotoPreview(view) }
-                        }
-                    },
-                    onPreviewFocus = { x, y -> runCatching { InterpreterController.focusPhotoPreview(x, y) } },
-                    onPreviewTorch = { runCatching { InterpreterController.togglePhotoTorch() } },
-                    onPreviewShoot = { runCatching { InterpreterController.shootPhotoPreview() } },
-                    onPreviewClose = { runCatching { InterpreterController.cancelPhotoPreview() } },
-                    onPreviewRetry = { runCatching { InterpreterController.retryPhotoPreview() } },
-                )
+    // One full-window Box: the screen inside the Scaffold, and the viewfinder drawn last so it
+    // covers everything — system bars included — while it is open.
+    Box(Modifier.fillMaxSize()) {
+        Scaffold { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                if (!permissionsOk) {
+                    PermissionBanner { launcher.launch(sessionPermissions().toTypedArray()) }
+                }
+                Box(Modifier.fillMaxSize()) {
+                    MainScreen(
+                        state = state,
+                        prefs = prefs,
+                        onToggle = {
+                            if (permissionsOk) {
+                                runCatching { InterpreterController.toggle() }
+                            } else {
+                                launcher.launch(sessionPermissions().toTypedArray())
+                            }
+                        },
+                        onListen = { runCatching { InterpreterController.setListen(it) } },
+                        onPtt = {
+                            if (permissionsOk) {
+                                runCatching { InterpreterController.togglePtt() }
+                            } else {
+                                launcher.launch(sessionPermissions().toTypedArray())
+                            }
+                        },
+                        onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
+                        onMode = { runCatching { InterpreterController.setMode(it) } },
+                        onAsk = { runCatching { InterpreterController.askText(it) } },
+                        onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
+                        onLeftLanguage = { runCatching { InterpreterController.setLeftLanguage(it) } },
+                        onRightLanguage = { runCatching { InterpreterController.setRightLanguage(it) } },
+                        onSituation = { runCatching { InterpreterController.setSituation(it) } },
+                        onDismissError = { runCatching { InterpreterController.clearError() } },
+                        onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
+                        onAskPhoto = {
+                            if (cameraOk) {
+                                runCatching { InterpreterController.askPhoto() }
+                            } else {
+                                pendingPhoto = InterpreterController.PhotoAction.ASK
+                                launcher.launch(arrayOf(Manifest.permission.CAMERA))
+                            }
+                        },
+                        onAnalyzePhoto = {
+                            if (cameraOk) {
+                                runCatching { InterpreterController.analyzePhoto() }
+                            } else {
+                                pendingPhoto = InterpreterController.PhotoAction.ANALYZE
+                                launcher.launch(arrayOf(Manifest.permission.CAMERA))
+                            }
+                        },
+                        onRepeatAnalysis = { runCatching { InterpreterController.repeatAnalysis() } },
+                        onDismissAnalysis = { runCatching { InterpreterController.dismissAnalysis() } },
+                        onOneTouch = { runCatching { InterpreterController.setOneTouch(it) } },
+                        cameraGranted = cameraOk,
+                        onRequestCamera = { launcher.launch(arrayOf(Manifest.permission.CAMERA)) },
+                    )
+                }
             }
         }
+
         crashReport?.let { report ->
             CrashDialog(
                 report = report,
@@ -212,6 +209,38 @@ private fun AppRoot() {
                     crashReport = null
                 },
             )
+        }
+
+        // 1.0.15: the viewfinder, over the activity's own window instead of a Dialog's. CameraX
+        // binds the camera to the lifecycle owner this overlay hands it (the activity's), and the
+        // overlay's BackHandler closes it like 취소. Nothing here can leave a bound camera behind:
+        // the session is closed when the overlay leaves the composition.
+        state.photoPreview?.let { action ->
+            PhotoPreviewOverlay(
+                action = action,
+                oneTouch = state.oneTouch,
+                ready = state.photoPreviewReady,
+                shooting = state.photoPreviewShooting,
+                error = state.photoPreviewError,
+                hasFlash = state.photoPreviewHasFlash,
+                torchOn = state.photoPreviewTorch,
+                token = state.photoPreviewToken,
+                onAttach = { view, owner ->
+                    if (cameraOk) {
+                        runCatching { InterpreterController.attachPhotoPreview(view, owner) }
+                    }
+                },
+                onFocus = { x, y ->
+                    runCatching { InterpreterController.focusPhotoPreview(x, y) }
+                },
+                onTorch = { runCatching { InterpreterController.togglePhotoTorch() } },
+                onShoot = { runCatching { InterpreterController.shootPhotoPreview() } },
+                onClose = { runCatching { InterpreterController.cancelPhotoPreview() } },
+                onRetry = { runCatching { InterpreterController.retryPhotoPreview() } },
+            )
+            DisposableEffect(Unit) {
+                onDispose { runCatching { InterpreterController.cancelPhotoPreview() } }
+            }
         }
     }
 }
