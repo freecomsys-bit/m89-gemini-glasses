@@ -496,4 +496,157 @@ class InterpreterPromptTest {
             }
         }
     }
+
+    // ── 1.0.16: the language lock that opens and closes 동시대화통역 ──────────
+
+    /** Every ordered pair of two different languages: 5 × 4 = 20 directions. */
+    private val everyLanguagePair: List<Pair<ConversationLanguage, ConversationLanguage>> =
+        ConversationLanguage.entries.flatMap { left ->
+            ConversationLanguage.entries.filter { it != left }.map { left to it }
+        }
+
+    @Test
+    fun theLockForbidsTheLanguageJustHeardAndAllowsOnlyItsOpposite() {
+        // The failure the user reported: the model answers or repeats in the language it heard.
+        // The lock must name both directions of every pair, so no pair is left without a rule.
+        assertEquals(20, everyLanguagePair.size)
+        everyLanguagePair.forEach { (left, right) ->
+            val lock = InterpreterPrompt.dualEarLanguageLock(left, right)
+            val pair = "${left.name}->${right.name}"
+            assertTrue(pair, lock.startsWith("LANGUAGE LOCK"))
+            // Input left → right only, and the reverse.
+            assertTrue(
+                "$pair must translate ${left.spoken} into ${right.spoken} only",
+                lock.contains("${left.spoken} input → ${right.spoken} output ONLY"),
+            )
+            assertTrue(
+                "$pair must translate ${right.spoken} into ${left.spoken} only",
+                lock.contains("${right.spoken} input → ${left.spoken} output ONLY"),
+            )
+            // Speaking or answering in the language that was just heard is banned outright.
+            assertTrue(
+                "$pair must forbid ${left.spoken} output after ${left.spoken} input",
+                lock.contains("while ${left.spoken} is spoken, any ${left.spoken} output is forbidden"),
+            )
+            assertTrue(
+                "$pair must forbid ${right.spoken} output after ${right.spoken} input",
+                lock.contains("while ${right.spoken} is spoken, any ${right.spoken} output is forbidden"),
+            )
+        }
+    }
+
+    @Test
+    fun theLockPinsTheFourPairsTheBriefNames() {
+        // Korean against each partner language, in both speaker orders.
+        listOf(
+            ConversationLanguage.JAPANESE,
+            ConversationLanguage.ENGLISH,
+            ConversationLanguage.CHINESE,
+            ConversationLanguage.FILIPINO,
+        ).forEach { partner ->
+            val koreanFirst = InterpreterPrompt.dualEarLanguageLock(ConversationLanguage.KOREAN, partner)
+            assertTrue(koreanFirst.contains("Korean input → ${partner.spoken} output ONLY"))
+            assertTrue(koreanFirst.contains("${partner.spoken} input → Korean output ONLY"))
+            val koreanSecond = InterpreterPrompt.dualEarLanguageLock(partner, ConversationLanguage.KOREAN)
+            assertTrue(koreanSecond.contains("${partner.spoken} input → Korean output ONLY"))
+            assertTrue(koreanSecond.contains("Korean input → ${partner.spoken} output ONLY"))
+        }
+    }
+
+    @Test
+    fun theLockStopsAssistantLikeAnswersAndThePreviousTurnsLanguage() {
+        val lock = InterpreterPrompt.dualEarLanguageLock(
+            ConversationLanguage.KOREAN,
+            ConversationLanguage.JAPANESE,
+        )
+        // A question, a greeting or a request is still only translated.
+        assertTrue(lock.contains("question, a greeting or a request"))
+        assertTrue(lock.contains("never answer it like an AI assistant"))
+        // The next turn's output language depends on the sentence just heard, not the last one.
+        assertTrue(lock.contains("never follow the language of the previous turn"))
+        assertTrue(lock.contains("output only the translation of the sentence you just heard, in the opposite language"))
+    }
+
+    @Test
+    fun everyLanguagePairGetsTheLockAtTheVeryFrontOfTheInstruction() {
+        everyLanguagePair.forEach { (left, right) ->
+            val lock = InterpreterPrompt.dualEarLanguageLock(left, right)
+            val text = InterpreterPrompt.dualEarInstruction(left, right)
+            assertTrue(
+                "${left.name}->${right.name} must open with the lock",
+                text.startsWith(lock),
+            )
+            // The lock leads; the role sentence follows it rather than being replaced.
+            assertTrue(
+                "${left.name}->${right.name} must still state the role",
+                text.contains("You are a strict two-way simultaneous interpreter"),
+            )
+        }
+    }
+
+    @Test
+    fun everyLanguagePairRepeatsTheLockAtTheEndJustBeforeTheNoFillerRule() {
+        everyLanguagePair.forEach { (left, right) ->
+            val lock = InterpreterPrompt.dualEarLanguageLock(left, right)
+            val text = InterpreterPrompt.dualEarInstruction(left, right)
+            val last = text.lastIndexOf(lock)
+            assertTrue(
+                "${left.name}->${right.name} must repeat the lock at the end",
+                last > 0,
+            )
+            val closing = text.substring(last + lock.length).trim()
+            assertTrue(
+                "${left.name}->${right.name} must keep the filler rule after the lock",
+                closing.startsWith("NEVER say or write filler"),
+            )
+            assertTrue(
+                "${left.name}->${right.name} must end with the silence rule",
+                text.endsWith("silence is the only correct output."),
+            )
+        }
+    }
+
+    @Test
+    fun theSituationAndTheModeOverloadKeepTheLockAtBothEnds() {
+        val left = ConversationLanguage.KOREAN
+        val right = ConversationLanguage.ENGLISH
+        val lock = InterpreterPrompt.dualEarLanguageLock(left, right)
+        SituationPreset.entries.forEach { situation ->
+            val text = InterpreterPrompt.dualEarInstruction(left, right, situation)
+            assertTrue("${situation.name} must still open with the lock", text.startsWith(lock))
+            val last = text.lastIndexOf(lock)
+            assertTrue("${situation.name} must still close with the lock", last > 0)
+            // Exactly twice: once at the front, once as the closing rule. The situation hint
+            // sits between them and never displaces either.
+            assertEquals("${situation.name} must carry the lock exactly twice", last, text.indexOf(lock, 1))
+            if (situation.hint.isNotEmpty()) {
+                val hintAt = text.indexOf(situation.hint)
+                assertTrue("${situation.name} hint must sit before the closing lock", hintAt in 1 until last)
+            }
+        }
+        val throughMode = InterpreterPrompt.systemInstruction(
+            AssistantMode.DUAL_EAR,
+            ListenLanguage.AUTO,
+            left,
+            right,
+        )
+        assertTrue(throughMode.startsWith(lock))
+    }
+
+    @Test
+    fun theSameLanguageModeAndTheOtherModesGetNoLock() {
+        // The lock is about translating into the other person's language; with one language on both
+        // sides there is nothing to lock, and the one-way modes have their own rule.
+        assertFalse(
+            InterpreterPrompt.dualEarInstruction(
+                ConversationLanguage.ENGLISH,
+                ConversationLanguage.ENGLISH,
+            ).contains("LANGUAGE LOCK"),
+        )
+        ListenLanguage.entries.forEach { language ->
+            assertFalse(InterpreterPrompt.systemInstruction(language).contains("LANGUAGE LOCK"))
+            assertFalse(InterpreterPrompt.shortInstruction(language).contains("LANGUAGE LOCK"))
+        }
+        assertFalse(InterpreterPrompt.ASSISTANT.contains("LANGUAGE LOCK"))
+    }
 }

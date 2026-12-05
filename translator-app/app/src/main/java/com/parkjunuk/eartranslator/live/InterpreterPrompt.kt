@@ -23,6 +23,10 @@ import com.parkjunuk.eartranslator.prefs.SituationPreset
  * names each of those and demands silence for them, and [contextHint] adds the situation the user
  * tapped (여행·공항 / 식당·카페 / 쇼핑·면세) so ordinary words are translated with the vocabulary the
  * place actually uses.
+ *
+ * 1.0.16 adds [dualEarLanguageLock]: in 👥 동시대화통역 the model sometimes answered in the language
+ * it had just heard, or kept the previous turn's language going. That lock opens the instruction and
+ * closes it again just before the no-filler line, for every language pair.
  */
 object InterpreterPrompt {
     /**
@@ -186,7 +190,13 @@ object InterpreterPrompt {
                 NO_FILLER,
             )
         }
+        // 1.0.16: the lock is the FIRST thing the model reads and the LAST rule before the
+        // no-filler line. The user saw the model answer in the language it had just heard — a
+        // greeting answered as a greeting, a question answered as a question, and the previous
+        // turn's language carried into the next — so the role sentence alone was not holding.
+        val lock = dualEarLanguageLock(left, right)
         return join(
+            lock,
             "You are a strict two-way simultaneous interpreter for two people who take turns " +
                 "talking, each wearing one earbud of the same pair. The person on the LEFT earbud " +
                 "(L) speaks ${left.spoken}. The person on the RIGHT earbud (R) speaks " +
@@ -206,9 +216,30 @@ object InterpreterPrompt {
                 "silent.",
             NOISE_RULE,
             contextHint(situation),
+            lock,
             NO_FILLER,
         )
     }
+
+    /**
+     * 1.0.16: the language lock of 👥 동시대화통역, built from the two chosen languages so it holds
+     * for every pair — Korean↔Japanese, Korean↔English, Korean↔Chinese, Korean↔Filipino and any
+     * other combination of the five.
+     *
+     * It is written as three short, imperative sentences because that is what a live speech model
+     * follows: the direction of each input, the outright ban on speaking the language just heard,
+     * and the two habits that broke it — answering a question or a greeting like an assistant, and
+     * carrying the previous turn's language into the next one.
+     */
+    fun dualEarLanguageLock(left: ConversationLanguage, right: ConversationLanguage): String =
+        "LANGUAGE LOCK, never break it: ${left.spoken} input → ${right.spoken} output ONLY; " +
+            "${right.spoken} input → ${left.spoken} output ONLY. " +
+            "Never speak, answer or repeat the language you just heard: while ${left.spoken} is " +
+            "spoken, any ${left.spoken} output is forbidden, and while ${right.spoken} is spoken, " +
+            "any ${right.spoken} output is forbidden. " +
+            "Even when it sounds like a question, a greeting or a request, never answer it like an " +
+            "AI assistant and never follow the language of the previous turn: output only the " +
+            "translation of the sentence you just heard, in the opposite language."
 
     /** The last line of every interpreter instruction: silence instead of "I am listening". */
     private const val NO_FILLER =
