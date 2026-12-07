@@ -61,6 +61,14 @@ class InterpreterAudioIo(
     private val onError: (String) -> Unit,
     /** DUAL_EAR only: which ear each translated line goes to; null plays into both ears. */
     private val dualEar: DualEarRouter? = null,
+    /**
+     * 1.0.17: the `🔉 작은 목소리도 잡기` setting, read from the preferences on every frame so the
+     * switch takes effect in a running conversation instead of after a restart.
+     */
+    private val smallVoice: () -> Boolean = {
+        runCatching { com.parkjunuk.eartranslator.prefs.EarPrefs.get(context).smallVoice }
+            .getOrDefault(true)
+    },
 ) {
     companion object {
         private const val TAG = "InterpreterAudioIo"
@@ -102,6 +110,16 @@ class InterpreterAudioIo(
      * never re-opened the gate.
      */
     private val noiseGate = AudioNoiseGate()
+
+    /**
+     * 1.0.17: the adaptive gate, the pre-roll and the leveler that replace the fixed threshold while
+     * `🔉 작은 목소리도 잡기` is on. The 1.0.12 gate stays above, untouched, for when it is off.
+     */
+    private val smallGate = SmallVoiceGate()
+    private val micLeveler = VoiceLeveler()
+
+    /** One leveler per ear, so a quiet speaker's translation is lifted on its own side. */
+    private val earLevelers = EarLevelers()
 
     private val captureRunning = AtomicBoolean(false)
     @Volatile
@@ -187,6 +205,9 @@ class InterpreterAudioIo(
             return
         }
         noiseGate.reset()
+        smallGate.reset()
+        micLeveler.reset()
+        earLevelers.reset()
         refreshRouting(SystemClock.elapsedRealtime(), force = true)
         deviceWatch = AudioRouting.watchDevices(context) {
             refreshRouting(SystemClock.elapsedRealtime(), force = true)
@@ -230,16 +251,35 @@ class InterpreterAudioIo(
                 bytes[index * 2] = (value and 0xFF).toByte()
                 bytes[index * 2 + 1] = ((value shr 8) and 0xFF).toByte()
             }
-            // 1.0.12: the last step before the server. A frame below the speech level, and outside
-            // the hangover, goes out as digital silence instead of room noise.
-            val forwarded = noiseGate.filter(bytes.copyOf(read * 2), now)
-            if (noiseGate.isOpen) {
-                noiseLogged = false
-            } else if (!noiseLogged) {
-                noiseLogged = true
-                Log.i(TAG, "noise gate closed (rms ${noiseGate.lastRms.toInt()})")
+            // 1.0.12/1.0.17: the last step before the server. A frame below the speech level, and
+            // outside the hangover, goes out as digital silence instead of room noise.
+            if (smallVoice()) {
+                // 1.0.17: adaptive threshold + pre-roll + loudness leveling, so a partner speaking
+                // softly is still heard (and still translated).
+                val chunks = smallGate.filter(bytes.copyOf(read * 2), now)
+                for (chunk in chunks) {
+                    onChunk(if (VoiceLevel.isSilent(chunk)) chunk else micLeveler.process(chunk))
+                }
+                if (smallGate.isOpen) {
+                    noiseLogged = false
+                } else if (!noiseLogged) {
+                    noiseLogged = true
+                    Log.i(
+                        TAG,
+                        "small-voice gate closed (rms ${smallGate.lastRms.toInt()}, " +
+                            "floor ${smallGate.noiseFloorRms.toInt()})",
+                    )
+                }
+            } else {
+                val forwarded = noiseGate.filter(bytes.copyOf(read * 2), now)
+                if (noiseGate.isOpen) {
+                    noiseLogged = false
+                } else if (!noiseLogged) {
+                    noiseLogged = true
+                    Log.i(TAG, "noise gate closed (rms ${noiseGate.lastRms.toInt()})")
+                }
+                onChunk(forwarded)
             }
-            onChunk(forwarded)
         }
     }
 
@@ -325,7 +365,14 @@ class InterpreterAudioIo(
      */
     private fun writeFrame(pcm: ByteArray, channel: EarChannel?) {
         val output = track ?: return
-        val bytes = if (channel == null) pcm else StereoPcm.interleave(pcm, channel)
+        // 1.0.17: lift a quietly generated translation to a comfortable level, each ear on its own
+        // state, before it is laid out as stereo.
+        val leveled = if (smallVoice() && !VoiceLevel.isSilent(pcm)) {
+            earLevelers.process(pcm, channel ?: EarChannel.BOTH)
+        } else {
+            pcm
+        }
+        val bytes = if (channel == null) leveled else StereoPcm.interleave(leveled, channel)
         if (bytes.isEmpty()) return
         pendingPlayback.incrementAndGet()
         val queued = runCatching {
@@ -374,6 +421,9 @@ class InterpreterAudioIo(
         gateLogged = false
         noiseLogged = false
         noiseGate.reset()
+        smallGate.reset()
+        micLeveler.reset()
+        earLevelers.reset()
         dualPlayback?.reset()
         clearRoutingText()
         playback.shutdownNow()

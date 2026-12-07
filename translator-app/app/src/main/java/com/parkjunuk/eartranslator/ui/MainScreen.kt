@@ -43,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -995,7 +996,7 @@ private fun PhotoCard(
     onAskPhoto: () -> Unit,
     onAnalyzePhoto: () -> Unit,
 ) {
-    val busy = state.capturingPhoto || state.analyzing || state.photoPreview != null
+    val busy = state.capturingPhoto || state.analyzing || state.photoPreview != null || state.lens
     SurfaceCard(modifier = Modifier.fillMaxWidth(), radius = 16.dp) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -1017,7 +1018,7 @@ private fun PhotoCard(
                     Spacer(Modifier.width(10.dp))
                     Text("스마트폰으로 찍는 중…", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
                 } else {
-                    Text("📸  지금 보는 것 물어보기", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("📸  지금 보는 것 (렌즈 번역)", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                 }
             }
             val outlineShape = RoundedCornerShape(14.dp)
@@ -1052,7 +1053,7 @@ private fun PhotoCard(
                 }
             }
             Text(
-                "📸는 빠른 대화, 🔍는 고성능 비전 모델이 정확히 읽고 한국어로 읽어 줍니다.",
+                "📸는 카메라에 비친 글자 위에 한국어를 바로 겹쳐 보여 주고, 그 화면의 📷으로 AI에게 물을 수 있습니다. 🔍는 고성능 비전 모델이 정확히 읽어 줍니다.",
                 fontSize = 10.5.sp,
                 lineHeight = 15.sp,
                 color = EarPalette.TextTertiary,
@@ -1399,6 +1400,42 @@ private fun SettingsSheet(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("설정", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = EarPalette.TextPrimary)
+
+        // 1.0.17: how sensitive the microphone is. On (the default) the gate follows the room and
+        // lifts soft speech, so a partner answering quietly is still translated. Off restores the
+        // fixed 1.0.12 threshold exactly.
+        var smallVoice by remember { mutableStateOf(prefs.smallVoice) }
+        SurfaceCard(radius = 14.dp) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "🔉 작은 목소리도 잡기",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = EarPalette.TextPrimary,
+                    )
+                    Text(
+                        "켜면 조용한 방이나 작게 말하는 상대의 소리까지 잡아 통역합니다. " +
+                            "끄면 예전(1.0.12)의 고정 음량 기준으로 돌아갑니다.",
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        color = EarPalette.TextTertiary,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Switch(
+                    checked = smallVoice,
+                    onCheckedChange = { checked ->
+                        smallVoice = checked
+                        prefs.smallVoice = checked
+                    },
+                )
+            }
+        }
 
         FlowRowLabel("AI 엔진")
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {

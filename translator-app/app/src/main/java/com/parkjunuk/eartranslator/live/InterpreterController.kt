@@ -14,6 +14,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.parkjunuk.eartranslator.lens.LensFrame
+import com.parkjunuk.eartranslator.lens.LensSession
+import com.parkjunuk.eartranslator.lens.LensSource
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.AssistantMode
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
@@ -106,6 +109,32 @@ object InterpreterController : InterpreterSession.Listener {
         val photoPreviewTorch: Boolean = false,
         /** Changes whenever a fresh viewfinder opens, so the screen builds a new camera surface. */
         val photoPreviewToken: Long = 0L,
+
+        // ── 1.0.17: 🔤 렌즈 모드 — 카메라에 비친 글자 위에 한국어가 겹쳐 나오는 화면 ────────
+        /** True while the lens is open (it covers the whole window). */
+        val lens: Boolean = false,
+        /** False until the live picture is on screen. */
+        val lensReady: Boolean = false,
+        /** Why the lens could not open, shown over the picture. */
+        val lensError: String? = null,
+        val lensHasFlash: Boolean = false,
+        val lensTorch: Boolean = false,
+        /** ⏸ 정지: analysis stopped, the last frame's translation stays up. */
+        val lensPaused: Boolean = false,
+        /** True while 📷 이 장면 물어보기 is taking its still. */
+        val lensShooting: Boolean = false,
+        /** Changes whenever a fresh lens opens, so the screen builds a new camera surface. */
+        val lensToken: Long = 0L,
+        /** 🇯🇵 · 🇺🇸 · 🇵🇭 · 🌐 — what the lens reads. Persisted in the preferences. */
+        val lensSource: LensSource = LensSource.JAPANESE,
+        /** false = 번역 (Korean), true = 원문 (as read). */
+        val lensShowOriginal: Boolean = false,
+        /** The translation model download, or the paused note. */
+        val lensStatus: String? = null,
+        /** 🌐: the badge of the language ML Kit identified for the current frame. */
+        val lensDetected: String? = null,
+        /** The blocks of the last analyzed frame, in the upright picture's coordinates. */
+        val lensFrame: LensFrame? = null,
     )
 
     /** The two things a photo can be for: 📸 a spoken answer, 🔍 a precise read-aloud analysis. */
@@ -135,6 +164,9 @@ object InterpreterController : InterpreterSession.Listener {
 
     /** The open viewfinder, if any. One at a time: a phone has one camera. */
     private var previewSession: PhotoPreviewSession? = null
+
+    /** The open 🔤 lens, if any. Also one at a time, for the same reason. */
+    private var lensSession: LensSession? = null
 
     /** True while the last history row is a typed question waiting for its answer. */
     private var typedQuestionOpen = false
@@ -390,7 +422,7 @@ object InterpreterController : InterpreterSession.Listener {
      * that. The AI 비서 session is started (or kept) while the user aims, so the answer follows the
      * shutter within a second.
      */
-    fun askPhoto() = openPhotoPreview(PhotoAction.ASK)
+    fun askPhoto() = openLens()
 
     /**
      * 🔍 정밀 사진 분석: the same viewfinder, then the full vision model over REST and read aloud in
@@ -438,6 +470,218 @@ object InterpreterController : InterpreterSession.Listener {
                 photoPreviewToken = it.photoPreviewToken + 1,
                 error = null,
             )
+        }
+    }
+
+    // ── 1.0.17: 🔤 렌즈 모드 ────────────────────────────────────────────────────────────────
+
+    /**
+     * 📸 지금 보는 것 물어보기 opens the lens: the camera's live picture with the Korean translation
+     * of every sign, menu and label drawn over the words themselves. It needs no API key — ML Kit
+     * translates on the phone — so the lens works even when the Gemini/OpenAI key is missing or its
+     * quota is spent; only `📷 이 장면 물어보기` inside it needs the AI 비서.
+     */
+    fun openLens() {
+        val app = appContext ?: return
+        val current = _state.value
+        if (current.lens || current.photoPreview != null || current.capturingPhoto || current.analyzing) return
+        if (!SmartPhoneCamera.hasPermission(app)) {
+            _state.update {
+                it.copy(error = "카메라 권한이 없습니다. 위의 '권한 허용'을 눌러 주세요.")
+            }
+            return
+        }
+        val prefs = EarPrefs.get(app)
+        lensSession?.close()
+        lensSession = newLensSession(app)
+        _state.update {
+            it.copy(
+                lens = true,
+                lensReady = false,
+                lensError = null,
+                lensHasFlash = false,
+                lensTorch = false,
+                lensPaused = false,
+                lensShooting = false,
+                lensSource = prefs.lensSource,
+                lensShowOriginal = false,
+                lensStatus = null,
+                lensDetected = null,
+                lensFrame = null,
+                lensToken = it.lensToken + 1,
+                error = null,
+            )
+        }
+    }
+
+    private fun newLensSession(app: Context): LensSession = LensSession(
+        context = app,
+        // Read live: choosing another chip takes effect on the next frame of the running lens.
+        source = { _state.value.lensSource },
+        onReady = { hasFlash ->
+            _state.update { it.copy(lensReady = true, lensHasFlash = hasFlash) }
+        },
+        onFailed = { message ->
+            _state.update {
+                it.copy(lensError = message, lensReady = false, lensTorch = false)
+            }
+        },
+        onStatus = { status ->
+            _state.update { it.copy(lensStatus = status) }
+        },
+        onFrame = { frame ->
+            _state.update { it.copy(lensFrame = frame) }
+        },
+        onDetected = { detected ->
+            _state.update { it.copy(lensDetected = detected?.badge) }
+        },
+    )
+
+    /** ✕ or Back: closes the lens without taking anything. */
+    fun closeLens() {
+        lensSession?.close()
+        lensSession = null
+        _state.update {
+            it.copy(
+                lens = false,
+                lensReady = false,
+                lensError = null,
+                lensTorch = false,
+                lensPaused = false,
+                lensShooting = false,
+                lensStatus = null,
+                lensDetected = null,
+                lensFrame = null,
+            )
+        }
+    }
+
+    /** 다시 시도: a fresh camera and a fresh surface, with the lens still open. */
+    fun retryLens() {
+        val app = appContext ?: return
+        if (!_state.value.lens) return
+        if (!SmartPhoneCamera.hasPermission(app)) {
+            _state.update {
+                it.copy(lensError = "카메라 권한이 없습니다. 앱을 다시 열고 '권한 허용'을 눌러 주세요.")
+            }
+            return
+        }
+        lensSession?.close()
+        lensSession = newLensSession(app)
+        _state.update {
+            it.copy(
+                lensReady = false,
+                lensError = null,
+                lensHasFlash = false,
+                lensTorch = false,
+                lensPaused = false,
+                lensShooting = false,
+                lensStatus = null,
+                lensDetected = null,
+                lensFrame = null,
+                lensToken = it.lensToken + 1,
+            )
+        }
+    }
+
+    /** The phone was turned: CameraX re-aims the analyzed frames at the new display rotation. */
+    fun updateLensRotation() {
+        lensSession?.updateRotation()
+    }
+
+    /** Hands the lens's [PreviewView] to CameraX, exactly as the viewfinder does. */
+    fun attachLens(view: PreviewView, owner: LifecycleOwner) {
+        lensSession?.open(view, owner)
+    }
+
+    /** A tap on the live picture: focus that spot (fractions of the view's size). */
+    fun focusLens(xFraction: Float, yFraction: Float) {
+        lensSession?.focusAt(xFraction, yFraction)
+    }
+
+    fun toggleLensTorch() {
+        val session = lensSession ?: return
+        if (!_state.value.lensReady) return
+        val on = !_state.value.lensTorch
+        session.setTorch(on)
+        _state.update { it.copy(lensTorch = on) }
+    }
+
+    /** ⏸ 정지 / ▶ 재개: analysis stops, the last frame stays readable on screen. */
+    fun toggleLensPause() {
+        val session = lensSession ?: return
+        val paused = !_state.value.lensPaused
+        session.setPaused(paused)
+        _state.update {
+            it.copy(
+                lensPaused = paused,
+                lensStatus = if (paused) "일시 정지 — 화면의 번역이 마지막 프레임 그대로입니다" else null,
+            )
+        }
+    }
+
+    /** One of the four chips. Saved, so the lens opens in the same language next time. */
+    fun setLensSource(source: LensSource) {
+        val app = appContext ?: return
+        if (_state.value.lensSource == source) return
+        EarPrefs.get(app).lensSource = source
+        _state.update {
+            // The frame on screen belongs to the old language; drop it rather than mislabel it.
+            it.copy(lensSource = source, lensFrame = null, lensDetected = null, lensStatus = null)
+        }
+    }
+
+    /** 원문 / 번역: what the boxes show. */
+    fun toggleLensText() {
+        _state.update { it.copy(lensShowOriginal = !it.lensShowOriginal) }
+    }
+
+    /**
+     * 📷 이 장면 물어보기: one still of what the lens is looking at, then the AI 비서's spoken answer
+     * in the existing result card — the 1.0.5 flow, kept inside the lens. The lens closes first so
+     * the phone camera is free and the answer is read without the live picture in the way.
+     */
+    fun askLensScene() {
+        val app = appContext ?: return
+        val session = lensSession ?: return
+        val current = _state.value
+        if (!current.lensReady || current.lensShooting) return
+        val prefs = EarPrefs.get(app)
+        if (!prefs.hasActiveKey()) {
+            // The lens itself needs no key (ML Kit runs on the phone); only this button does.
+            _state.update {
+                it.copy(lensStatus = "이 버튼은 AI 비서를 씁니다. ⚙️ 설정에서 API 키를 입력해 주세요.")
+            }
+            return
+        }
+        _state.update { it.copy(lensShooting = true) }
+        scope.launch {
+            val photo = session.captureStill()
+            session.close()
+            if (lensSession === session) lensSession = null
+            _state.update {
+                it.copy(
+                    lens = false,
+                    lensReady = false,
+                    lensShooting = false,
+                    lensError = null,
+                    lensTorch = false,
+                    lensPaused = false,
+                    lensStatus = null,
+                    lensDetected = null,
+                    lensFrame = null,
+                )
+            }
+            if (photo == null) {
+                _state.update {
+                    it.copy(
+                        error = "사진을 찍지 못했습니다. 카메라 권한과 다른 앱의 사용 여부를 확인해 주세요.",
+                    )
+                }
+                return@launch
+            }
+            showPhoto(photo)
+            askAbout(photo)
         }
     }
 

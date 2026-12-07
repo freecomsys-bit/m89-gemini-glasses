@@ -80,6 +80,14 @@ object OpenAiInterpreterProtocol {
      * before the detector fires.
      */
     const val VAD_THRESHOLD = 0.6
+
+    /**
+     * 1.0.17: the threshold while `🔉 작은 목소리도 잡기` is on. A quiet partner — the shop assistant
+     * answering across the counter — spoke below 0.6 and their whole turn never started, so the app
+     * answered nothing. 0.4 still sits above a room's own noise once the app has leveled the quiet
+     * frames up, so the 1.0.12 rule (noise must not become a turn) stays whole.
+     */
+    const val VAD_THRESHOLD_QUIET = 0.4
     const val VAD_PREFIX_PADDING_MS = 250
     const val VAD_SILENCE_DURATION_MS = 350
 
@@ -131,6 +139,8 @@ object OpenAiInterpreterProtocol {
         left: ConversationLanguage = ConversationLanguage.KOREAN,
         right: ConversationLanguage = ConversationLanguage.ENGLISH,
         situation: SituationPreset = SituationPreset.GENERAL,
+        /** 1.0.17: 🔉 작은 목소리도 잡기 — a lower server VAD threshold, so soft speech starts a turn. */
+        smallVoice: Boolean = false,
     ): String {
         val transcription = JSONObject()
             .put("model", transcribeModel.trim().ifBlank { DEFAULT_TRANSCRIBE_MODEL })
@@ -145,7 +155,7 @@ object OpenAiInterpreterProtocol {
                 "turn_detection",
                 JSONObject()
                     .put("type", "server_vad")
-                    .put("threshold", VAD_THRESHOLD)
+                    .put("threshold", if (smallVoice) VAD_THRESHOLD_QUIET else VAD_THRESHOLD)
                     .put("prefix_padding_ms", VAD_PREFIX_PADDING_MS)
                     .put("silence_duration_ms", VAD_SILENCE_DURATION_MS)
                     .put("create_response", true)

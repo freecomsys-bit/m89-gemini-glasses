@@ -337,6 +337,7 @@ class OpenAiInterpreterSession(
                 left = prefs.leftLanguage,
                 right = prefs.rightLanguage,
                 situation = prefs.situation,
+                smallVoice = prefs.smallVoice,
             ),
         )
     }

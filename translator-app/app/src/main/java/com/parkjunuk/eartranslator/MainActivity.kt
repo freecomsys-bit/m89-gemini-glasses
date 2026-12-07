@@ -48,6 +48,7 @@ import com.parkjunuk.eartranslator.live.InterpreterController
 import com.parkjunuk.eartranslator.live.SmartPhoneCamera
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.ui.EarTheme
+import com.parkjunuk.eartranslator.ui.LensOverlay
 import com.parkjunuk.eartranslator.ui.MainScreen
 import com.parkjunuk.eartranslator.ui.PhotoPreviewOverlay
 
@@ -120,7 +121,7 @@ private fun AppRoot() {
             pendingPhoto = null
             when (pending) {
                 InterpreterController.PhotoAction.ASK ->
-                    runCatching { InterpreterController.askPhoto() }
+                    runCatching { InterpreterController.openLens() }
                 InterpreterController.PhotoAction.ANALYZE ->
                     runCatching { InterpreterController.analyzePhoto() }
                 null -> Unit
@@ -177,7 +178,7 @@ private fun AppRoot() {
                         onSettingsSaved = { runCatching { InterpreterController.reloadSettings() } },
                         onAskPhoto = {
                             if (cameraOk) {
-                                runCatching { InterpreterController.askPhoto() }
+                                runCatching { InterpreterController.openLens() }
                             } else {
                                 pendingPhoto = InterpreterController.PhotoAction.ASK
                                 launcher.launch(arrayOf(Manifest.permission.CAMERA))
@@ -209,6 +210,44 @@ private fun AppRoot() {
                     crashReport = null
                 },
             )
+        }
+
+        // 1.0.17: 🔤 렌즈 모드 — the camera picture with the Korean translation drawn over the words.
+        // Same window, same lifecycle rule as the viewfinder below: the overlay is composed over the
+        // activity's own window, CameraX binds to that owner, and leaving the composition closes the
+        // camera exactly once.
+        if (state.lens) {
+            LensOverlay(
+                ready = state.lensReady,
+                error = state.lensError,
+                hasFlash = state.lensHasFlash,
+                torchOn = state.lensTorch,
+                paused = state.lensPaused,
+                source = state.lensSource,
+                detected = state.lensDetected,
+                showOriginal = state.lensShowOriginal,
+                status = state.lensStatus,
+                frame = state.lensFrame,
+                shooting = state.lensShooting,
+                token = state.lensToken,
+                onAttach = { view, owner ->
+                    if (cameraOk) {
+                        runCatching { InterpreterController.attachLens(view, owner) }
+                    }
+                },
+                onFocus = { x, y -> runCatching { InterpreterController.focusLens(x, y) } },
+                onTorch = { runCatching { InterpreterController.toggleLensTorch() } },
+                onPause = { runCatching { InterpreterController.toggleLensPause() } },
+                onSource = { source -> runCatching { InterpreterController.setLensSource(source) } },
+                onToggleText = { runCatching { InterpreterController.toggleLensText() } },
+                onAskScene = { runCatching { InterpreterController.askLensScene() } },
+                onClose = { runCatching { InterpreterController.closeLens() } },
+                onRetry = { runCatching { InterpreterController.retryLens() } },
+                onRotate = { runCatching { InterpreterController.updateLensRotation() } },
+            )
+            DisposableEffect(Unit) {
+                onDispose { runCatching { InterpreterController.closeLens() } }
+            }
         }
 
         // 1.0.15: the viewfinder, over the activity's own window instead of a Dialog's. CameraX

@@ -385,7 +385,7 @@ private fun View.awaitAttach(onAttached: () -> Unit) {
 
 /** A translucent, white-outlined button for the dark viewfinder (다시 시도 · 닫기). */
 @Composable
-private fun OutlinedLightButton(text: String, onClick: () -> Unit) {
+internal fun OutlinedLightButton(text: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))

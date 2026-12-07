@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.parkjunuk.eartranslator.lens.LensSource
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -217,6 +218,24 @@ class EarPrefs private constructor(context: Context) {
         get() = runCatching { SituationPreset.valueOf(str("situation_preset") ?: "") }
             .getOrDefault(SituationPreset.GENERAL)
         set(value) = write { putString("situation_preset", value.name) }
+
+    /**
+     * 1.0.17: `🔉 작은 목소리도 잡기`, on by default. On, the microphone gate follows the room and
+     * lifts quiet speech; off, the fixed 1.0.12 threshold comes back exactly as it was. It survives
+     * a restart, because the shop counter where the partner is soft-spoken is still that counter
+     * tomorrow.
+     */
+    var smallVoice: Boolean
+        get() = runCatching { prefs.getBoolean("small_voice", true) }.getOrDefault(true)
+        set(value) = write { putBoolean("small_voice", value) }
+
+    /**
+     * 1.0.17: what the 🔤 lens is pointed at — 일본어 · 영어 · 필리핀어 · 언어 감지. Kept across
+     * restarts: the menu of the day is in the same language as the one yesterday.
+     */
+    var lensSource: LensSource
+        get() = LensSource.fromName(str("lens_source"))
+        set(value) = write { putString("lens_source", value.name) }
 }
 
 /**
