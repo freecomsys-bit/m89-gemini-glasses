@@ -90,6 +90,21 @@ class LensSession(
         const val ANALYSIS_HEIGHT = 960
         const val PREVIEW_WIDTH = 1440
         const val PREVIEW_HEIGHT = 1080
+
+        /** At most three requests for one frame, so a wall of text still answers this frame. */
+        const val MAX_CHUNKS_PER_FRAME = 3
+
+        /** Between two requests of one frame: the server sees a person, not a burst. */
+        const val CHUNK_GAP_MS = 250L
+
+        /** No new request is started after this much of the frame: the user is still holding up. */
+        const val FRAME_BUDGET_MS = 9_000L
+
+        /** A chunk needs at least this much of the budget left to be worth starting. */
+        const val CHUNK_MIN_REMAINING_MS = 3_000L
+
+        const val QUOTA_PAUSE_MS = 60_000L
+        const val FATAL_PAUSE_MS = 300_000L
     }
 
     private val context: Context = context.applicationContext
@@ -151,6 +166,18 @@ class LensSession(
     @Volatile
     private var notice: String? = null
 
+    /** A model-download or ML Kit translation problem; shown ahead of the cloud's own line. */
+    @Volatile
+    private var engineNotice: String? = null
+
+    /** What the last cloud answer amounted to (partial frame, quota, a key that does not work). */
+    @Volatile
+    private var cloudNotice: String? = null
+
+    /** Gemini failed at least once: borrow the phone's translator until it answers again. */
+    @Volatile
+    private var geminiFailed = false
+
     private val engine = LensEngine(
         context,
         onModel = { state -> onModel(state) },
@@ -203,10 +230,28 @@ class LensSession(
         engine.retryModel(lastTag)
     }
 
+    /** A notice from the on-device engine (a model download, an ML Kit translation error). */
     private fun showNotice(message: String?) {
-        if (notice == message) return
-        notice = message
-        onNotice(message)
+        if (engineNotice == message) return
+        engineNotice = message
+        publishNotice()
+    }
+
+    /**
+     * A notice about the cloud answer. It stays until a later frame replaces or clears it, so a
+     * failure is readable for longer than a glance; it never hides an engine error.
+     */
+    private fun showCloudNotice(message: String?) {
+        if (cloudNotice == message) return
+        cloudNotice = message
+        publishNotice()
+    }
+
+    private fun publishNotice() {
+        val next = engineNotice ?: cloudNotice
+        if (notice == next) return
+        notice = next
+        onNotice(next)
     }
 
     /** ⏸ 정지 / ▶ 재개: stops the analysis but keeps the picture up with the last translation. */
@@ -442,15 +487,11 @@ class LensSession(
 
         val kind = engineKind()
         // ── stage 1: on-device Korean, drawn immediately ───────────────────────────────────
-        // In Gemini mode it is only used when the ML Kit model is already on the phone; this engine
-        // never starts a 30 MB download behind the user's back while Gemini is the chosen engine.
-        val fast: List<String?> = when {
-            kind == LensEngineKind.FAST -> blocks.map { engine.translation(tag, it.text) }
-            engine.isReady(tag) -> blocks.map { engine.translation(tag, it.text) }
-            else -> List(blocks.size) { null }
-        }
+        val fast = fastTranslations(kind, tag, blocks)
         if (LensBatch.hasTranslation(fast)) {
             lastKoreanAt = android.os.SystemClock.elapsedRealtime()
+            // Fast Korean on screen answers the model error too: the card is gone.
+            if (engineNotice != null) showNotice(null)
             clearNoticeIfDone()
         }
         publish(pane, blocks, fast)
@@ -461,7 +502,7 @@ class LensSession(
         }
         if (kind == LensEngineKind.GOOGLE) {
             // Kept for the next step: the Cloud Translation call is not made from the lens yet.
-            showNotice("🌐 구글 번역은 결제 계정 연결 뒤에 쓸 수 있습니다 — 지금은 빠른 번역으로 표시합니다")
+            showCloudNotice("🌐 구글 번역은 결제 계정 연결 뒤에 쓸 수 있습니다 — 지금은 빠른 번역으로 표시합니다")
             reportDelayIfNeeded(fast)
             return
         }
@@ -469,10 +510,36 @@ class LensSession(
         // ── stage 2: Gemini replaces it when the answer arrives ─────────────────────────────
         if (!translationFailedRecently()) {
             val sourceLabel = sourceLabel(choice, detected)
-            translateWithCloud(kind, tag, sourceLabel, blocks, fast, pane)
+            translateWithCloud(tag, sourceLabel, blocks, fast, pane)
         }
         reportDelayIfNeeded(fast)
     }
+
+    /**
+     * The phone's own Korean: always for ⚡, for 🤖 when the model is already on the phone, and —
+     * once Gemini has failed — as the fallback that keeps Korean on screen while the model downloads.
+     * Before a failure it is not started from Gemini mode, so a working Gemini never spends 30–60 MB
+     * of the traveler's data behind their back.
+     */
+    private fun fastTranslations(
+        kind: LensEngineKind,
+        tag: String,
+        blocks: List<LensBlock>,
+    ): List<String?> = when {
+        kind == LensEngineKind.FAST -> blocks.map { localKorean(tag, it.text) }
+        engine.isReady(tag) -> blocks.map { localKorean(tag, it.text) }
+        kind == LensEngineKind.GEMINI && (geminiFailed || translationFailedRecently()) ->
+            blocks.map { localKorean(tag, it.text) }
+        else -> List(blocks.size) { null }
+    }
+
+    /**
+     * The phone's Korean for one box. ML Kit sometimes hands back the original print unchanged
+     * (a brand name, a number), and drawing that as a "translation" is what made the screen look
+     * untranslated; only an answer with Hangul is treated as one.
+     */
+    private fun localKorean(tag: String, text: String): String? =
+        LensKorean.accept(engine.translation(tag, text))
 
     private fun publish(pane: LensPane, blocks: List<LensBlock>, values: List<String?>) {
         val items = blocks.mapIndexed { index, block ->
@@ -486,12 +553,14 @@ class LensSession(
     }
 
     /**
-     * One cloud request for the boxes that have no Korean yet, then one more frame with the answer.
-     * The boxes are the same objects that were just drawn, so index *i* of the answer belongs to
-     * box *i* by construction; [LensBatch.assemble] refuses an answer of a different length.
+     * Gemini for the boxes that have no Korean yet, in requests of at most
+     * [LensCloudFormat.MAX_BOXES], then one more frame with whatever came back.
+     *
+     * 1.0.20 answers the whole frame even when one request fails or the model skips a box: the
+     * answers are joined slot by slot ([LensBatch.applyAnswers]), only Korean answers are kept, and
+     * the boxes without one show the phone's translation or the original text.
      */
     private fun translateWithCloud(
-        kind: LensEngineKind,
         tag: String,
         sourceLabel: String?,
         blocks: List<LensBlock>,
@@ -499,13 +568,14 @@ class LensSession(
         pane: LensPane,
     ) {
         val texts = blocks.map { it.text }
-        val cacheEngine = if (kind == LensEngineKind.GEMINI) LensTranslationCache.GEMINI else LensTranslationCache.GOOGLE
-        val cached = texts.map { cloudCache.get(cacheEngine, tag, it) }
+        val cached = texts.map { cloudCache.get(LensTranslationCache.GEMINI, tag, it) }
         val plan = LensBatch.plan(texts, cached)
         if (plan.empty) {
             if (LensBatch.hasTranslation(cached)) {
+                geminiFailed = false
                 lastKoreanAt = android.os.SystemClock.elapsedRealtime()
                 clearNoticeIfDone()
+                showCloudNotice(null)
                 publish(pane, blocks, mergeWithFast(cached, fast))
             }
             return
@@ -514,32 +584,82 @@ class LensSession(
         if (now < cloudPausedUntil) return
         if (!throttle.tryAcquire()) return
 
-        val result = when (kind) {
-            LensEngineKind.GEMINI -> cloud.gemini(geminiKey(), sourceLabel, plan.texts)
-            LensEngineKind.GOOGLE, LensEngineKind.FAST -> return
+        val chunks = LensBatch.chunks(plan).take(MAX_CHUNKS_PER_FRAME)
+        val deadline = now + FRAME_BUDGET_MS
+        var merged: List<String?> = cached.toMutableList()
+        val accepted = LinkedHashMap<Int, String>()
+        var failure: String? = null
+        var failedChunks = 0
+        var rejected = 0
+        var quota = false
+        var fatal = false
+
+        for ((index, chunk) in chunks.withIndex()) {
+            if (index > 0) runCatching { Thread.sleep(CHUNK_GAP_MS) }
+            if (deadline - android.os.SystemClock.elapsedRealtime() < CHUNK_MIN_REMAINING_MS) {
+                failedChunks++
+                failure = failure ?: "시간이 모자라 일부 상자를 번역하지 못했습니다"
+                break
+            }
+            val result = cloud.gemini(geminiKey(), sourceLabel, chunk.texts)
+            if (result.quota) {
+                quota = true
+                failure = result.error ?: failure
+                break
+            }
+            val translations = result.translations
+            if (translations == null) {
+                failedChunks++
+                failure = result.error ?: failure
+                if (result.fatal) {
+                    fatal = true
+                    break
+                }
+                continue
+            }
+            val filled = LensBatch.applyAnswers(merged, chunk.slots, translations)
+            merged = filled.values
+            accepted.putAll(filled.accepted)
+            rejected += filled.rejected
+            if (filled.accepted.isEmpty() && chunk.texts.isNotEmpty()) failedChunks++
         }
-        if (result.quota) {
-            cloudPausedUntil = now + 60_000L
-            showNotice("Gemini 한도 초과 — 빠른 번역으로 표시합니다")
-            return
+
+        // Only Korean is worth remembering: a Latin answer would come back for every later frame.
+        accepted.forEach { (box, korean) ->
+            cloudCache.put(LensTranslationCache.GEMINI, tag, texts[box], korean)
         }
-        if (!result.ok) {
-            if (result.fatal) cloudPausedUntil = now + 300_000L
-            showNotice("${kind.short}: ${result.error} — 빠른 번역으로 표시")
-            Log.w(TAG, "${kind.name} translation failed: ${result.error}")
-            return
+
+        val korean = merged.indices.count { !merged[it].isNullOrBlank() }
+        val fallbackReady = engine.isReady(tag) || engine.supports(tag)
+        val fallbackTail = if (fallbackReady) " — 휴대폰 번역으로 표시합니다" else " — 원문 표시"
+        val answeredAt = android.os.SystemClock.elapsedRealtime()
+        if (korean > 0) lastKoreanAt = answeredAt
+        geminiFailed = korean == 0
+        if (quota) cloudPausedUntil = answeredAt + QUOTA_PAUSE_MS
+        if (fatal) cloudPausedUntil = answeredAt + FATAL_PAUSE_MS
+
+        val cloudError = when {
+            fatal -> "Gemini 키를 확인해 주세요: ${failure ?: "인증에 실패했습니다"}"
+            quota -> "Gemini 한도 초과 — 휴대폰 번역으로 표시합니다"
+            failure != null && korean == 0 -> "${LensEngineKind.GEMINI.short}: $failure$fallbackTail"
+            else -> null
         }
-        val translations = result.translations ?: return
-        val merged = LensBatch.assemble(cached, plan.missing, translations) ?: run {
-            showNotice("번역 응답의 개수가 맞지 않아 원문을 유지합니다")
-            return
-        }
-        plan.missing.forEachIndexed { slot, box ->
-            cloudCache.put(cacheEngine, tag, texts[box], translations.getOrNull(slot).orEmpty())
-        }
-        lastKoreanAt = android.os.SystemClock.elapsedRealtime()
-        showNotice(null)
-        publish(pane, blocks, mergeWithFast(merged, fast))
+        showCloudNotice(
+            cloudError ?: LensReport.notice(
+                LensReport.Outcome(
+                    boxes = blocks.size,
+                    korean = korean,
+                    rejected = rejected,
+                    failedChunks = failedChunks,
+                ),
+            ),
+        )
+        if (failure != null) Log.w(TAG, "Gemini frame: $failure (${korean}/${blocks.size} Korean)")
+
+        // Whatever Gemini could not answer, the phone's own translator fills in (and starts its
+        // one-time model download) so the frame is never left with nothing but the original.
+        val fallback = if (korean < blocks.size) fastTranslations(LensEngineKind.GEMINI, tag, blocks) else fast
+        publish(pane, blocks, mergeWithFast(merged, fallback))
     }
 
     /** Cloud Korean where it exists, on-device Korean (or the original) everywhere else. */
@@ -555,13 +675,15 @@ class LensSession(
     private fun reportDelayIfNeeded(fast: List<String?>) {
         if (LensBatch.hasTranslation(fast)) return
         if (engine.modelState().busy) return
+        // A specific reason (a failed request, a model error) is more useful than "지연".
+        if (engineNotice != null || cloudNotice != null) return
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - lastKoreanAt >= LensDelay.NOTICE_MS) showNotice(LensDelay.MESSAGE)
+        if (now - lastKoreanAt >= LensDelay.NOTICE_MS) showCloudNotice(LensDelay.MESSAGE)
     }
 
     /** A translation arrived: only the "번역 지연" line goes away; an engine error stays readable. */
     private fun clearNoticeIfDone() {
-        if (notice == LensDelay.MESSAGE) showNotice(null)
+        if (notice == LensDelay.MESSAGE) showCloudNotice(null)
     }
 
     /** What to tell Gemini the source language is; 🌐 leaves it to the model when unsure. */
@@ -656,7 +778,10 @@ class LensSession(
         lastTag = null
         cloudPausedUntil = 0L
         lastKoreanAt = 0L
+        geminiFailed = false
         notice = null
+        engineNotice = null
+        cloudNotice = null
         onStatus(null)
         onNotice(null)
         onFrame(null)
