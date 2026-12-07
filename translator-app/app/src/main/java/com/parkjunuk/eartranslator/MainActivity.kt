@@ -168,7 +168,15 @@ private fun AppRoot() {
                             }
                         },
                         onReplayPtt = { runCatching { InterpreterController.replayPtt() } },
-                        onMode = { runCatching { InterpreterController.setMode(it) } },
+                        // 1.0.18: a swipe (or a tap) moves to another page. Whatever camera the
+                        // page being left had open is closed here first — the lens and the
+                        // viewfinder are full-window overlays bound to this activity, so leaving
+                        // the page must not leave either one running behind the next page.
+                        onMode = { mode ->
+                            runCatching { InterpreterController.closeLens() }
+                            runCatching { InterpreterController.cancelPhotoPreview() }
+                            runCatching { InterpreterController.setMode(mode) }
+                        },
                         onAsk = { runCatching { InterpreterController.askText(it) } },
                         onMyTarget = { runCatching { InterpreterController.setMyTarget(it) } },
                         onLeftLanguage = { runCatching { InterpreterController.setLeftLanguage(it) } },

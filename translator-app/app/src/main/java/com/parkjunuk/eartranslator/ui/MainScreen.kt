@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -121,19 +123,37 @@ fun MainScreen(
     onRequestCamera: () -> Unit = {},
 ) {
     var settingsOpen by remember { mutableStateOf(false) }
-    val assistant = state.mode == AssistantMode.ASSISTANT
+
+    // 1.0.18: the three tabs are three pages of one horizontal pager, so a left/right swipe moves
+    // between 내 말 통역 · 동시대화통역 · AI 비서, and the pill above follows the page (and vice versa).
+    // Every piece of state these pages show lives in InterpreterController, not in the page, so a
+    // swipe disposes nothing that matters: a running session, the earbud connection and a typed
+    // question all survive. All three pages are kept composed (beyondViewportPageCount) so even
+    // text being typed into the AI question box is still there after a round trip.
+    val modes = remember { AssistantMode.entries.toList() }
+    val pagerState = rememberPagerState(initialPage = state.mode.ordinal.coerceIn(0, modes.lastIndex)) {
+        modes.size
+    }
+
+    // Swipe → pill. Reacting to the *settled* page (not currentPage) keeps a drag from fighting the
+    // animation the tap path starts.
+    LaunchedEffect(pagerState.settledPage) {
+        val target = modes.getOrNull(pagerState.settledPage) ?: return@LaunchedEffect
+        if (state.mode != target) onMode(target)
+    }
+    // Pill → page, and any other change of mode (a restored session, the app's own restart): glide
+    // to that page instead of jumping.
+    LaunchedEffect(state.mode) {
+        val target = modes.indexOf(state.mode)
+        if (target >= 0 && pagerState.currentPage != target) {
+            pagerState.animateScrollToPage(target)
+        }
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(EarPalette.Background)
-            // The AI 비서 now carries the photo cards, a preview and the read-aloud answer as well
-            // as the transcript: on a small phone that is more than one screen, so that one mode
-            // scrolls instead of squeezing the subtitle area to nothing.
-            .then(
-                if (assistant) Modifier.verticalScroll(rememberScrollState())
-                else Modifier,
-            )
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -145,64 +165,110 @@ fun MainScreen(
 
         OutputBadgeCard(state.outputLabel, state.outputBluetooth, state.outputHeadset)
 
-        when (state.mode) {
-            AssistantMode.INTERPRET -> InterpretLanguagePicker(state.listen, onListen)
-            AssistantMode.DUAL_EAR -> DualEarLanguageCards(
-                left = state.leftLanguage,
-                right = state.rightLanguage,
-                onLeft = onLeftLanguage,
-                onRight = onRightLanguage,
-            )
-            AssistantMode.ASSISTANT -> Unit
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            beyondViewportPageCount = modes.size,
+            key = { page -> modes[page].name },
+        ) { page ->
+            when (modes[page]) {
+                AssistantMode.INTERPRET, AssistantMode.DUAL_EAR -> {
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (modes[page] == AssistantMode.INTERPRET) {
+                            InterpretLanguagePicker(state.listen, onListen)
+                        } else {
+                            DualEarLanguageCards(
+                                left = state.leftLanguage,
+                                right = state.rightLanguage,
+                                onLeft = onLeftLanguage,
+                                onRight = onRightLanguage,
+                            )
+                        }
+
+                        // 1.0.12: one line of situation chips above the transcript.
+                        SituationChips(selected = state.situation, onSelect = onSituation)
+
+                        StartButton(
+                            mode = modes[page],
+                            running = state.running,
+                            busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
+                            onToggle = onToggle,
+                        )
+
+                        StatusRow(
+                            status = state.status + engineSuffix(state),
+                            running = state.running,
+                            onSettings = { settingsOpen = true },
+                        )
+
+                        CaptionList(state = state, modifier = Modifier.weight(1f))
+
+                        if (modes[page] == AssistantMode.DUAL_EAR) {
+                            DualEarGuideCard(state)
+                        } else {
+                            PttCard(state, onPtt, onReplayPtt, onMyTarget)
+                        }
+
+                        state.error?.let { message -> ErrorCard(message, onDismissError) }
+                    }
+                }
+
+                AssistantMode.ASSISTANT -> {
+                    // The AI 비서 page carries more than one screen on a small phone, so this page —
+                    // and only this one — scrolls vertically inside the pager.
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        StartButton(
+                            mode = AssistantMode.ASSISTANT,
+                            running = state.running,
+                            busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
+                            onToggle = onToggle,
+                        )
+
+                        StatusRow(
+                            status = state.status + engineSuffix(state),
+                            running = state.running,
+                            onSettings = { settingsOpen = true },
+                        )
+
+                        // The three cards of the AI 대화 screen, with the phone's camera in place of
+                        // the glasses.
+                        PhotoCard(
+                            state = state,
+                            cameraGranted = cameraGranted,
+                            onRequestCamera = onRequestCamera,
+                            onAskPhoto = onAskPhoto,
+                            onAnalyzePhoto = onAnalyzePhoto,
+                        )
+                        OneTouchCard(state.oneTouch, onOneTouch)
+                        if (state.photoJpeg != null) RecentPhotoCard(state, onAnalyzePhoto)
+                        AnalysisCard(
+                            state.analysis,
+                            state.analysisModel,
+                            state.analysisError,
+                            state.analyzing,
+                            onRepeatAnalysis,
+                            onDismissAnalysis,
+                        )
+
+                        CaptionList(state = state, modifier = Modifier.height(200.dp))
+
+                        AskCard(state, onAsk)
+
+                        state.error?.let { message -> ErrorCard(message, onDismissError) }
+                    }
+                }
+            }
         }
-
-        // 1.0.12: one line of situation chips. The AI 비서 tab keeps its own three cards and its
-        // scrolling layout, so the row belongs only to the two interpreter tabs.
-        if (state.mode != AssistantMode.ASSISTANT) {
-            SituationChips(selected = state.situation, onSelect = onSituation)
-        }
-
-        StartButton(
-            mode = state.mode,
-            running = state.running,
-            busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
-            onToggle = onToggle,
-        )
-
-        StatusRow(
-            status = state.status + engineSuffix(state),
-            running = state.running,
-            onSettings = { settingsOpen = true },
-        )
-
-        if (assistant) {
-            // The three cards of the AI 대화 screen, with the phone's camera in place of the glasses.
-            PhotoCard(
-                state = state,
-                cameraGranted = cameraGranted,
-                onRequestCamera = onRequestCamera,
-                onAskPhoto = onAskPhoto,
-                onAnalyzePhoto = onAnalyzePhoto,
-            )
-            OneTouchCard(state.oneTouch, onOneTouch)
-            if (state.photoJpeg != null) RecentPhotoCard(state, onAnalyzePhoto)
-            AnalysisCard(state.analysis, state.analysisModel, state.analysisError, state.analyzing, onRepeatAnalysis, onDismissAnalysis)
-        }
-
-        CaptionList(
-            state = state,
-            modifier = if (assistant) Modifier.height(200.dp) else Modifier.weight(1f),
-        )
-
-        if (state.mode == AssistantMode.ASSISTANT) {
-            AskCard(state, onAsk)
-        } else if (state.mode == AssistantMode.DUAL_EAR) {
-            DualEarGuideCard(state)
-        } else {
-            PttCard(state, onPtt, onReplayPtt, onMyTarget)
-        }
-
-        state.error?.let { message -> ErrorCard(message, onDismissError) }
     }
 
     if (settingsOpen) {
