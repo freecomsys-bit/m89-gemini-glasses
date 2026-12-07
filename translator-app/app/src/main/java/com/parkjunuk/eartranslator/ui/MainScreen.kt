@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -439,7 +440,12 @@ private fun ModeTabs(
         // inside `offset`, which runs at layout time) moves the white capsule every frame of the
         // drag instead of waiting for settledPage, which is what felt like a delay in 1.0.18.
         val position = { (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f) }
-        val pxPosition = position()
+        // The capsule itself reads the raw position at layout time, so it moves every frame while
+        // the finger does. The label colours only need ~20 steps across a page: deriving a quantised
+        // value keeps a drag from recomposing the three texts on every single frame.
+        val labelPosition by remember(pagerState) {
+            derivedStateOf { ((position() * 20f).roundToInt() / 20f) }
+        }
         Box {
             Box(
                 modifier = Modifier
@@ -455,7 +461,7 @@ private fun ModeTabs(
             )
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
                 AssistantMode.entries.forEachIndexed { index, candidate ->
-                    val distance = abs(pxPosition - index).coerceIn(0f, 1f)
+                    val distance = abs(labelPosition - index).coerceIn(0f, 1f)
                     Box(
                         modifier = Modifier
                             .weight(1f)
