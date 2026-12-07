@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -63,8 +65,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -72,6 +76,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,6 +90,8 @@ import com.parkjunuk.eartranslator.prefs.ListenLanguage
 import com.parkjunuk.eartranslator.prefs.OneTouchMode
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import com.parkjunuk.eartranslator.prefs.SituationPreset
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -159,6 +166,7 @@ fun MainScreen(
     ) {
         ModeTabs(
             selected = state.mode,
+            pagerState = pagerState,
             onMode = onMode,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -413,6 +421,7 @@ private fun Caption(text: String) {
 @Composable
 private fun ModeTabs(
     selected: AssistantMode,
+    pagerState: PagerState,
     onMode: (AssistantMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -423,34 +432,48 @@ private fun ModeTabs(
             .padding(4.dp),
     ) {
         val withEmoji = maxWidth >= 336.dp
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            AssistantMode.entries.forEach { candidate ->
-                val active = selected == candidate
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .then(
-                            if (active) {
-                                Modifier.shadow(2.dp, RoundedCornerShape(12.dp))
-                            } else {
-                                Modifier
-                            },
+        val gap = 4.dp
+        val cellWidth = (maxWidth - gap * 2) / 3
+        val density = LocalDensity.current
+        // 1.0.19: the thumb follows the finger. Reading the pager's fractional position here (and
+        // inside `offset`, which runs at layout time) moves the white capsule every frame of the
+        // drag instead of waiting for settledPage, which is what felt like a delay in 1.0.18.
+        val position = { (pagerState.currentPage + pagerState.currentPageOffsetFraction).coerceIn(0f, 2f) }
+        val pxPosition = position()
+        Box {
+            Box(
+                modifier = Modifier
+                    .offset {
+                        val step = with(density) { (cellWidth + gap).toPx() }
+                        IntOffset((position() * step).roundToInt(), 0)
+                    }
+                    .width(cellWidth)
+                    .height(38.dp)
+                    .shadow(2.dp, RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(EarPalette.Surface),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                AssistantMode.entries.forEachIndexed { index, candidate ->
+                    val distance = abs(pxPosition - index).coerceIn(0f, 1f)
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(role = Role.Tab) { onMode(candidate) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (withEmoji) "${candidate.emoji} ${candidate.label}" else candidate.label,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Clip,
+                            fontWeight = if (distance < 0.5f) FontWeight.Bold else FontWeight.Medium,
+                            color = lerp(EarPalette.TextSecondary, EarPalette.Primary, 1f - distance),
                         )
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (active) EarPalette.Surface else Color.Transparent)
-                        .clickable(role = Role.Tab) { onMode(candidate) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (withEmoji) "${candidate.emoji} ${candidate.label}" else candidate.label,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Clip,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        color = if (active) EarPalette.Primary else EarPalette.TextSecondary,
-                    )
+                    }
                 }
             }
         }

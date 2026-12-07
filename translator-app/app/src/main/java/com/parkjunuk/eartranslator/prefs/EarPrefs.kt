@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.parkjunuk.eartranslator.lens.LensEngineKind
 import com.parkjunuk.eartranslator.lens.LensSource
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -236,6 +237,25 @@ class EarPrefs private constructor(context: Context) {
     var lensSource: LensSource
         get() = LensSource.fromName(str("lens_source"))
         set(value) = write { putString("lens_source", value.name) }
+
+    /**
+     * 1.0.19: how the lens translates — Gemini with the key already stored (the default, because
+     * the user chose to judge its quality first), the on-device ML Kit model, or Google Cloud
+     * Translation (kept for the next step). Stored across restarts.
+     */
+    var lensEngine: LensEngineKind
+        get() = LensEngineKind.fromName(str("lens_engine"))
+        set(value) = write { putString("lens_engine", value.name) }
+
+    /** 1.0.19: the Cloud Translation key, kept encrypted for the next step; not called yet. */
+    var googleTranslateKey: String
+        get() = secret("google_translate_key_enc")
+        set(value) = putSecret("google_translate_key_enc", value)
+
+    /** 1.0.19: download the ~30 MB ML Kit model only on Wi-Fi. Off by default (data abroad). */
+    var lensWifiOnly: Boolean
+        get() = runCatching { prefs.getBoolean("lens_wifi_only", false) }.getOrDefault(false)
+        set(value) = write { putBoolean("lens_wifi_only", value) }
 }
 
 /**

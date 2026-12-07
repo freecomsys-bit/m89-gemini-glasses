@@ -63,9 +63,17 @@ import kotlinx.coroutines.withTimeoutOrNull
 class LensSession(
     context: Context,
     private val source: () -> LensSource,
+    /** ⚡ 빠른 번역 / 🤖 Gemini — read on every frame, so a change inside the lens applies at once. */
+    private val engineKind: () -> LensEngineKind,
+    /** The app's existing Gemini key (settings → Gemini API 키); blank when never entered. */
+    private val geminiKey: () -> String,
+    /** The lens screen's Wi-Fi-only switch for the ~30 MB model. */
+    private val wifiOnly: () -> Boolean,
     private val onReady: (hasFlash: Boolean) -> Unit,
     private val onFailed: (message: String) -> Unit,
     private val onStatus: (String?) -> Unit,
+    private val onModel: (LensModelState) -> Unit,
+    private val onNotice: (String?) -> Unit,
     private val onFrame: (LensFrame?) -> Unit,
     private val onDetected: (LensDetected?) -> Unit,
 ) {
@@ -104,6 +112,10 @@ class LensSession(
     @Volatile
     private var lastFrameMs = 0L
 
+    /** The source language of the frame on screen, for 다시 시도 on the model card. */
+    @Volatile
+    private var lastTag: String? = null
+
     @Volatile
     private var provider: ProcessCameraProvider? = null
 
@@ -119,7 +131,31 @@ class LensSession(
     @Volatile
     private var previewView: PreviewView? = null
 
-    private val engine = LensEngine(context, onStatus = { status -> onStatus(status) })
+    /** The cloud translator of 🤖 Gemini (and the kept 🌐 Google path). */
+    private val cloud = LensCloud()
+
+    /** Gemini's Korean, keyed by the engine so switching engines does not mix answers. */
+    private val cloudCache = LensTranslationCache()
+
+    /** At most one cloud request a second; the cache covers the frames in between. */
+    private val throttle = LensThrottle(1_000L)
+
+    /** A quota failure or a dead key pauses the cloud for this long, with fast Korean still drawn. */
+    @Volatile
+    private var cloudPausedUntil = 0L
+
+    /** When the last Korean (from either engine) reached the screen. */
+    @Volatile
+    private var lastKoreanAt = 0L
+
+    @Volatile
+    private var notice: String? = null
+
+    private val engine = LensEngine(
+        context,
+        onModel = { state -> onModel(state) },
+        onNotice = { message -> showNotice(message) },
+    )
 
     /** Only touches the camera once the screen is really holding it. */
     val isReady: Boolean get() = ready.get()
@@ -129,6 +165,9 @@ class LensSession(
     fun open(view: PreviewView, owner: LifecycleOwner) {
         if (!started.compareAndSet(false, true)) return
         SmartPhoneCamera.viewfinderActive = true
+        engine.setWifiOnly(wifiOnly())
+        // The 3-second silence clock starts with the lens, not with the phone's uptime.
+        lastKoreanAt = android.os.SystemClock.elapsedRealtime()
         // A model already on the phone answers frames at once; the others are downloaded on demand.
         scope.launch {
             runCatching { engine.prewarm(LensSource.CHIPS.mapNotNull { it.tag }) }
@@ -152,6 +191,22 @@ class LensSession(
         lifetime.close()
         SmartPhoneCamera.viewfinderActive = false
         release()
+    }
+
+    /** The lens screen's Wi-Fi-only switch changed while the lens is open. */
+    fun setWifiOnly(value: Boolean) {
+        engine.setWifiOnly(value)
+    }
+
+    /** 다시 시도 on the model card. */
+    fun retryModel() {
+        engine.retryModel(lastTag)
+    }
+
+    private fun showNotice(message: String?) {
+        if (notice == message) return
+        notice = message
+        onNotice(message)
     }
 
     /** ⏸ 정지 / ▶ 재개: stops the analysis but keeps the picture up with the last translation. */
@@ -377,13 +432,150 @@ class LensSession(
         } else {
             choice.tag
         }
+        lastTag = tag
 
-        val items = blocks.map { block ->
-            val translated = tag?.let { engine.translation(it, block.text) }
-            LensItem(original = block.text, translated = translated, box = block.box)
+        if (blocks.isEmpty() || tag == null) {
+            publish(pane, blocks, List(blocks.size) { null })
+            clearNoticeIfDone()
+            return
+        }
+
+        val kind = engineKind()
+        // ── stage 1: on-device Korean, drawn immediately ───────────────────────────────────
+        // In Gemini mode it is only used when the ML Kit model is already on the phone; this engine
+        // never starts a 30 MB download behind the user's back while Gemini is the chosen engine.
+        val fast: List<String?> = when {
+            kind == LensEngineKind.FAST -> blocks.map { engine.translation(tag, it.text) }
+            engine.isReady(tag) -> blocks.map { engine.translation(tag, it.text) }
+            else -> List(blocks.size) { null }
+        }
+        if (LensBatch.hasTranslation(fast)) {
+            lastKoreanAt = android.os.SystemClock.elapsedRealtime()
+            clearNoticeIfDone()
+        }
+        publish(pane, blocks, fast)
+
+        if (kind == LensEngineKind.FAST) {
+            reportDelayIfNeeded(fast)
+            return
+        }
+        if (kind == LensEngineKind.GOOGLE) {
+            // Kept for the next step: the Cloud Translation call is not made from the lens yet.
+            showNotice("🌐 구글 번역은 결제 계정 연결 뒤에 쓸 수 있습니다 — 지금은 빠른 번역으로 표시합니다")
+            reportDelayIfNeeded(fast)
+            return
+        }
+
+        // ── stage 2: Gemini replaces it when the answer arrives ─────────────────────────────
+        if (!translationFailedRecently()) {
+            val sourceLabel = sourceLabel(choice, detected)
+            translateWithCloud(kind, tag, sourceLabel, blocks, fast, pane)
+        }
+        reportDelayIfNeeded(fast)
+    }
+
+    private fun publish(pane: LensPane, blocks: List<LensBlock>, values: List<String?>) {
+        val items = blocks.mapIndexed { index, block ->
+            LensItem(
+                original = block.text,
+                translated = values.getOrNull(index),
+                box = block.box,
+            )
         }
         onFrame(LensFrame(width = pane.width, height = pane.height, items = items))
     }
+
+    /**
+     * One cloud request for the boxes that have no Korean yet, then one more frame with the answer.
+     * The boxes are the same objects that were just drawn, so index *i* of the answer belongs to
+     * box *i* by construction; [LensBatch.assemble] refuses an answer of a different length.
+     */
+    private fun translateWithCloud(
+        kind: LensEngineKind,
+        tag: String,
+        sourceLabel: String?,
+        blocks: List<LensBlock>,
+        fast: List<String?>,
+        pane: LensPane,
+    ) {
+        val texts = blocks.map { it.text }
+        val cacheEngine = if (kind == LensEngineKind.GEMINI) LensTranslationCache.GEMINI else LensTranslationCache.GOOGLE
+        val cached = texts.map { cloudCache.get(cacheEngine, tag, it) }
+        val plan = LensBatch.plan(texts, cached)
+        if (plan.empty) {
+            if (LensBatch.hasTranslation(cached)) {
+                lastKoreanAt = android.os.SystemClock.elapsedRealtime()
+                clearNoticeIfDone()
+                publish(pane, blocks, mergeWithFast(cached, fast))
+            }
+            return
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < cloudPausedUntil) return
+        if (!throttle.tryAcquire()) return
+
+        val result = when (kind) {
+            LensEngineKind.GEMINI -> cloud.gemini(geminiKey(), sourceLabel, plan.texts)
+            LensEngineKind.GOOGLE, LensEngineKind.FAST -> return
+        }
+        if (result.quota) {
+            cloudPausedUntil = now + 60_000L
+            showNotice("Gemini 한도 초과 — 빠른 번역으로 표시합니다")
+            return
+        }
+        if (!result.ok) {
+            if (result.fatal) cloudPausedUntil = now + 300_000L
+            showNotice("${kind.short}: ${result.error} — 빠른 번역으로 표시")
+            Log.w(TAG, "${kind.name} translation failed: ${result.error}")
+            return
+        }
+        val translations = result.translations ?: return
+        val merged = LensBatch.assemble(cached, plan.missing, translations) ?: run {
+            showNotice("번역 응답의 개수가 맞지 않아 원문을 유지합니다")
+            return
+        }
+        plan.missing.forEachIndexed { slot, box ->
+            cloudCache.put(cacheEngine, tag, texts[box], translations.getOrNull(slot).orEmpty())
+        }
+        lastKoreanAt = android.os.SystemClock.elapsedRealtime()
+        showNotice(null)
+        publish(pane, blocks, mergeWithFast(merged, fast))
+    }
+
+    /** Cloud Korean where it exists, on-device Korean (or the original) everywhere else. */
+    private fun mergeWithFast(cloudValues: List<String?>, fast: List<String?>): List<String?> =
+        cloudValues.indices.map { index ->
+            cloudValues[index] ?: fast.getOrNull(index)
+        }
+
+    private fun translationFailedRecently(): Boolean =
+        android.os.SystemClock.elapsedRealtime() < cloudPausedUntil
+
+    /** 3 seconds with no Korean at all says so, instead of a silent picture. */
+    private fun reportDelayIfNeeded(fast: List<String?>) {
+        if (LensBatch.hasTranslation(fast)) return
+        if (engine.modelState().busy) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastKoreanAt >= LensDelay.NOTICE_MS) showNotice(LensDelay.MESSAGE)
+    }
+
+    /** A translation arrived: only the "번역 지연" line goes away; an engine error stays readable. */
+    private fun clearNoticeIfDone() {
+        if (notice == LensDelay.MESSAGE) showNotice(null)
+    }
+
+    /** What to tell Gemini the source language is; 🌐 leaves it to the model when unsure. */
+    private fun sourceLabel(choice: LensSource, detected: LensDetected?): String? = when {
+        !choice.isAuto -> choice.label
+        detected == null -> null
+        else -> when (detected.tag.lowercase()) {
+            "ja" -> "일본어"
+            "en" -> "영어"
+            "tl", "fil" -> "필리핀어"
+            else -> detected.tag
+        }
+    }
+
 
     // ── the still behind 📷 이 장면 물어보기 ───────────────────────────────────────────────────
 
@@ -461,7 +653,12 @@ class LensSession(
         }
         runCatching { analyzerExecutor.shutdown() }
         runCatching { engine.close() }
+        lastTag = null
+        cloudPausedUntil = 0L
+        lastKoreanAt = 0L
+        notice = null
         onStatus(null)
+        onNotice(null)
         onFrame(null)
         onDetected(null)
         SmartPhoneCamera.viewfinderActive = false

@@ -3,25 +3,26 @@ package com.parkjunuk.eartranslator.lens
 /**
  * The translations already made, so a sign that stays in frame for a minute is translated once.
  *
- * The lens analyzes two to four frames a second; a menu on a wall does not change between them, and
- * an on-device translation costs tens of milliseconds per block. The cache turns the second and
- * later frames into a dictionary lookup. A key is the source language, the target (always Korean),
- * and the cleaned text — the same words in a different place or with a different line break are the
- * same translation.
+ * 1.0.19 keys an entry by the engine as well as the language and the words: the same Japanese line
+ * gives a different Korean sentence from ML Kit and from Gemini, and switching engines must not
+ * hand back the other one's answer. The lens analyzes up to three frames a second; a menu on a wall
+ * does not change between them, so frames after the first are a dictionary lookup.
  *
  * Deliberately small and bounded ([maxEntries], least recently used thrown away first): a lens
- * pointed at a street would otherwise grow a dictionary of every sign in Fukuoka in one walking
- * afternoon.
+ * pointed at a street would otherwise grow a dictionary of every sign in Fukuoka in one afternoon.
  */
 class LensTranslationCache(private val maxEntries: Int = DEFAULT_ENTRIES) {
 
     companion object {
         const val DEFAULT_ENTRIES = 240
         const val TARGET = "ko"
+        const val MLKIT = "mlkit"
+        const val GEMINI = "gemini"
+        const val GOOGLE = "google"
 
-        /** The key for one block: `ja>ko>text`, case-folded and whitespace-collapsed. */
-        fun key(sourceTag: String, text: String): String =
-            "${sourceTag.lowercase()}>$TARGET>${LensBlocks.clean(text).lowercase()}"
+        /** The key for one block: `engine>ja>ko>text`, case-folded and whitespace-collapsed. */
+        fun key(engine: String, sourceTag: String, text: String): String =
+            "${engine.lowercase()}>${sourceTag.lowercase()}>$TARGET>${LensBlocks.clean(text).lowercase()}"
     }
 
     private val entries = object : LinkedHashMap<String, String>(64, 0.75f, true) {
@@ -30,13 +31,13 @@ class LensTranslationCache(private val maxEntries: Int = DEFAULT_ENTRIES) {
     }
 
     @Synchronized
-    fun get(sourceTag: String, text: String): String? = entries[key(sourceTag, text)]
+    fun get(engine: String, sourceTag: String, text: String): String? = entries[key(engine, sourceTag, text)]
 
     @Synchronized
-    fun put(sourceTag: String, text: String, translation: String) {
+    fun put(engine: String, sourceTag: String, text: String, translation: String) {
         val cleaned = LensBlocks.clean(translation)
         if (cleaned.isEmpty()) return
-        entries[key(sourceTag, text)] = cleaned
+        entries[key(engine, sourceTag, text)] = cleaned
     }
 
     @Synchronized

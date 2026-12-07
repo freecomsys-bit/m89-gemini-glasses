@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Rect
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.languageid.IdentifiedLanguage
@@ -20,35 +21,48 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 /**
  * The on-device half of the lens: ML Kit reads the picture, identifies the language when asked, and
- * translates to Korean — all on the phone, with no API key, no network per frame and no Gemini
- * call. Plan: `text-recognition` (+ `text-recognition-japanese`), `language-id`, `translate`.
+ * translates to Korean — all on the phone, with no API key and no per-frame network call.
+ *
+ * **1.0.19 rewrites the model download.** 1.0.17 called `downloadModelIfNeeded` and waited for a
+ * callback that, on the user's phone, never came: the screen said "내려받는 중" while nothing was
+ * translated. Now the download is explicit (`RemoteModelManager.download`) and every outcome is
+ * reported: 확인 중 → 내려받는 중 → 준비 완료 / 실패(코드·메시지·이유). A watchdog turns a silent
+ * stall into a visible failure after [DOWNLOAD_TIMEOUT_S], a failure can be retried (it no longer
+ * adds the language to a permanent "unsupported" set), and a Wi-Fi-only option is offered without
+ * ever being required by default — the traveler is on mobile data abroad.
  *
  * Everything here blocks on ML Kit's `Task`s and must be called from a background thread; the only
  * caller is the analyzer that CameraX runs on its own executor.
- *
- * The first use of a language pair downloads its translation model (about 30 MB, once per device).
- * [translation] never waits for that download: it asks [prepare] to start it, answers `null` for
- * the frames that arrive meanwhile (the screen shows the original text), and reports the wait
- * through [onStatus] so the user knows why there is no Korean yet. ML Kit exposes no byte-level
- * progress for the download, so the message is a state, not a percentage.
  */
 internal class LensEngine(
     context: Context,
-    private val onStatus: (String?) -> Unit,
+    private val onModel: (LensModelState) -> Unit,
+    private val onNotice: (String?) -> Unit,
 ) {
     private companion object {
         const val TAG = "LensEngine"
         const val TRANSLATE_TIMEOUT_S = 8L
         const val IDENTIFY_TIMEOUT_S = 4L
-        const val MODEL_SIZE_NOTE = "약 30MB"
+        const val DOWNLOAD_TIMEOUT_S = 150L
     }
 
-    private val appContext = context.applicationContext
     private val cache = LensTranslationCache()
+    private val manager = RemoteModelManager.getInstance()
+    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "lens-model").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var wifiOnly = false
+
+    @Volatile
+    private var closed = false
 
     private val latin: TextRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -62,6 +76,18 @@ internal class LensEngine(
     private val ready = HashSet<String>()
     private val downloading = HashSet<String>()
     private val unsupported = HashSet<String>()
+    private val failures = HashMap<String, LensModelState>()
+    private val attempts = HashMap<String, Int>()
+
+    @Volatile
+    private var lastModel: LensModelState = LensModelState.IDLE
+
+    /** The screen's Wi-Fi-only switch. A model asked for while it is on waits for Wi-Fi. */
+    fun setWifiOnly(value: Boolean) {
+        wifiOnly = value
+    }
+
+    fun modelState(): LensModelState = lastModel
 
     /**
      * Reads one frame with [script]'s model. The boxes are in the upright picture's coordinates
@@ -105,16 +131,23 @@ internal class LensEngine(
         }
     }
 
+    /** True when this language's model is already usable on the phone. */
+    fun isReady(tag: String): Boolean {
+        val source = normalizeTag(tag) ?: return false
+        return synchronized(this) { ready.contains(source) }
+    }
+
     /**
-     * Korean for [text] in [tag], or `null` while the model is still coming down — or for a language
-     * ML Kit cannot translate at all, which [supports] answers up front.
+     * Korean for [text] in [tag], or `null` while the model is still coming down — or for a
+     * language ML Kit cannot translate at all, which [supports] answers up front. A translation
+     * exception is shown on screen as a one-line notice and the original text stays.
      */
     fun translation(tag: String, text: String): String? {
         val source = normalizeTag(tag) ?: return null
         if (!supports(source)) return null
-        cache.get(source, text)?.let { return it }
-        if (!ready.contains(source)) {
-            prepare(source)
+        cache.get(LensTranslationCache.MLKIT, source, text)?.let { return it }
+        if (!isReady(source)) {
+            ensureModel(source)
             return null
         }
         val translator = translator(source) ?: return null
@@ -126,10 +159,12 @@ internal class LensEngine(
                 TRANSLATE_TIMEOUT_S,
                 TimeUnit.SECONDS,
             )
-            cache.put(source, cleaned, translated)
+            cache.put(LensTranslationCache.MLKIT, source, cleaned, translated)
             translated
         } catch (t: Throwable) {
             Log.w(TAG, "translation ($source) failed: ${t.message}")
+            val code = (t as? MlKitException)?.errorCode ?: -1
+            onNotice("번역 오류 (${LensModelFailure.summary(code, t.message)}) — 원문 표시 중")
             null
         }
     }
@@ -144,44 +179,153 @@ internal class LensEngine(
     }
 
     /**
-     * Starts (once) the download of [tag]'s translation model, and tells the screen what is
-     * happening. A model already on the phone resolves at once, so a language used yesterday opens
-     * with no message at all.
+     * Checks the phone for [tag]'s model and, when it is missing, downloads it explicitly. Safe to
+     * call from every frame: a ready or in-flight language returns at once, a failed one keeps
+     * showing its reason until [retryModel] or another language is asked for.
      */
-    fun prepare(tag: String) {
+    fun ensureModel(tag: String, force: Boolean = false) {
         val source = normalizeTag(tag) ?: return
-        if (!supports(source)) return
-        synchronized(this) {
-            if (ready.contains(source) || downloading.contains(source)) return
-            downloading.add(source)
-        }
-        onStatus("한국어 번역 모델 내려받는 중… (처음 한 번만, $MODEL_SIZE_NOTE)")
-        // No Wi-Fi requirement: the traveler is on mobile data in Fukuoka, and a 30 MB download
-        // that waits for hotel Wi-Fi would leave the screen showing original text all day.
-        val conditions = DownloadConditions.Builder().build()
-        val translator = translator(source)
-        if (translator == null) {
-            synchronized(this) { downloading.remove(source) }
-            onStatus(null)
+        if (!supports(source)) {
+            val state = LensModelState.failed(
+                summary = "ML Kit이 지원하지 않는 언어입니다",
+                detail = "언어 코드: $source",
+                canRetry = false,
+            )
+            synchronized(this) { failures[source] = state }
+            publish(state)
             return
         }
-        translator.downloadModelIfNeeded(conditions).addOnSuccessListener {
-            synchronized(this) {
-                downloading.remove(source)
-                ready.add(source)
+        val attempt: Int
+        synchronized(this) {
+            if (ready.contains(source) || downloading.contains(source)) return
+            val known = failures[source]
+            if (known != null && !force) {
+                publish(known)
+                return
             }
-            onStatus(null)
-            Log.i(TAG, "translation model ready: $source")
-        }.addOnFailureListener { error ->
-            synchronized(this) {
-                downloading.remove(source)
-                unsupported.add(source)
-            }
-            onStatus(
-                "번역 모델을 내려받지 못했습니다. 인터넷 연결을 확인하고 렌즈를 다시 열어 주세요. (원문만 표시 중)",
-            )
-            Log.w(TAG, "translation model download failed ($source): ${error.message}")
+            failures.remove(source)
+            downloading.add(source)
+            attempt = (attempts[source] ?: 0) + 1
+            attempts[source] = attempt
         }
+        publish(LensModelState.checking(wifiOnly))
+        worker.execute { startDownload(source, attempt) }
+    }
+
+    /** 다시 시도: forget the failure and ask again, with the same conditions. */
+    fun retryModel(tag: String? = null) {
+        val tags = if (tag != null) {
+            listOfNotNull(normalizeTag(tag))
+        } else {
+            synchronized(this) { failures.keys.toList() }
+        }
+        tags.forEach { ensureModel(it, force = true) }
+    }
+
+    /**
+     * Downloads what the pair needs: the source language's model **and** Korean's. ML Kit's
+     * `downloadModelIfNeeded` fetched both; calling `RemoteModelManager.download` by hand means
+     * asking for both, or the translator has one half of the pair and never answers.
+     */
+    private fun startDownload(source: String, attempt: Int) {
+        val languages = listOf(source, LensTranslationCache.TARGET).distinct()
+        publish(LensModelState.downloading(wifiOnly))
+        downloadNext(languages, index = 0, source = source, attempt = attempt)
+        runCatching {
+            worker.schedule(
+                {
+                    if (isCurrent(source, attempt) && synchronized(this) { downloading.contains(source) }) {
+                        if (wifiOnly) {
+                            fail(
+                                source,
+                                MlKitException.DEADLINE_EXCEEDED,
+                                "Wi-Fi 연결을 기다리는 중입니다 — Wi-Fi에서만 받기를 끄면 지금 내려받습니다",
+                                attempt,
+                            )
+                        } else {
+                            fail(
+                                source,
+                                MlKitException.DEADLINE_EXCEEDED,
+                                "${DOWNLOAD_TIMEOUT_S}초 동안 응답이 없습니다",
+                                attempt,
+                            )
+                        }
+                    }
+                },
+                DOWNLOAD_TIMEOUT_S,
+                TimeUnit.SECONDS,
+            )
+        }
+        Log.i(TAG, "download started: $languages wifiOnly=$wifiOnly")
+    }
+
+    private fun downloadNext(languages: List<String>, index: Int, source: String, attempt: Int) {
+        if (!isCurrent(source, attempt)) return
+        if (index >= languages.size) {
+            finishReady(source, attempt)
+            return
+        }
+        val language = languages[index]
+        val conditions = DownloadConditions.Builder()
+            .apply { if (wifiOnly) requireWifi() }
+            .build()
+        val task = try {
+            manager.download(TranslateRemoteModel.Builder(language).build(), conditions)
+        } catch (t: Throwable) {
+            fail(source, (t as? MlKitException)?.errorCode ?: -1, t.message, attempt)
+            return
+        }
+        task.addOnSuccessListener {
+            downloadNext(languages, index + 1, source, attempt)
+        }.addOnFailureListener { error ->
+            val code = (error as? MlKitException)?.errorCode ?: -1
+            fail(source, code, error.message, attempt)
+        }.addOnCanceledListener {
+            fail(source, MlKitException.CANCELLED, "다운로드가 취소되었습니다", attempt)
+        }
+    }
+
+    private fun finishReady(source: String, attempt: Int? = null) {
+        if (attempt != null && !isCurrent(source, attempt)) return
+        synchronized(this) {
+            downloading.remove(source)
+            failures.remove(source)
+            ready.add(source)
+        }
+        publish(LensModelState.ready())
+        Log.i(TAG, "translation model ready: $source")
+        // The card says 준비 완료 for a moment, then the screen is free for the next message.
+        runCatching {
+            worker.schedule(
+                { if (!closed && lastModel.phase == LensModelState.Phase.READY) publish(LensModelState.IDLE) },
+                1_800L,
+                TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun fail(source: String, code: Int, message: String?, attempt: Int) {
+        if (!isCurrent(source, attempt)) return
+        val summary = LensModelFailure.summary(code, message)
+        val state = LensModelState.failed(
+            summary = summary,
+            detail = LensModelFailure.detail(code, message),
+        )
+        synchronized(this) {
+            downloading.remove(source)
+            failures[source] = state
+        }
+        publish(state)
+        Log.w(TAG, "model download failed ($source): $state")
+    }
+
+    private fun isCurrent(source: String, attempt: Int): Boolean =
+        !closed && synchronized(this) { attempts[source] == attempt && downloading.contains(source) }
+
+    private fun publish(state: LensModelState) {
+        if (lastModel == state && state.phase != LensModelState.Phase.READY) return
+        lastModel = state
+        onModel(state)
     }
 
     /** The languages whose models are already on the phone, used to keep the first frame quiet. */
@@ -190,7 +334,7 @@ internal class LensEngine(
         if (wanted.isEmpty()) return
         try {
             val models: Set<TranslateRemoteModel> = Tasks.await(
-                RemoteModelManager.getInstance().getDownloadedModels(TranslateRemoteModel::class.java),
+                manager.getDownloadedModels(TranslateRemoteModel::class.java),
                 IDENTIFY_TIMEOUT_S,
                 TimeUnit.SECONDS,
             )
@@ -225,6 +369,8 @@ internal class LensEngine(
     }
 
     fun close() {
+        closed = true
+        worker.shutdownNow()
         synchronized(this) {
             runCatching { latin.close() }
             runCatching { japanese.close() }
@@ -234,8 +380,11 @@ internal class LensEngine(
             cache.clear()
             ready.clear()
             downloading.clear()
+            failures.clear()
+            unsupported.clear()
+            attempts.clear()
         }
-        onStatus(null)
+        publish(LensModelState.IDLE)
     }
 
     private fun Rect.toLensBox(): LensBox = LensBox(

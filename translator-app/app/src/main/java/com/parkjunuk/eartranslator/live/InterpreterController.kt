@@ -14,7 +14,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.parkjunuk.eartranslator.lens.LensEngineKind
 import com.parkjunuk.eartranslator.lens.LensFrame
+import com.parkjunuk.eartranslator.lens.LensModelState
 import com.parkjunuk.eartranslator.lens.LensSession
 import com.parkjunuk.eartranslator.lens.LensSource
 import com.parkjunuk.eartranslator.prefs.AiEngine
@@ -135,6 +137,16 @@ object InterpreterController : InterpreterSession.Listener {
         val lensDetected: String? = null,
         /** The blocks of the last analyzed frame, in the upright picture's coordinates. */
         val lensFrame: LensFrame? = null,
+        /** 1.0.19: 🤖 Gemini · ⚡ 빠른 번역 · 🌐 구글 번역 (아직 선택 불가). */
+        val lensEngine: LensEngineKind = LensEngineKind.DEFAULT,
+        /** The ⚡ model's download state, drawn as a card while it is not idle. */
+        val lensModel: LensModelState = LensModelState.IDLE,
+        /** One line about the cloud engine (fallback, quota, a missing key) — not the model card. */
+        val lensNotice: String? = null,
+        /** Whether the ~30 MB model waits for Wi-Fi. */
+        val lensWifiOnly: Boolean = false,
+        /** True when a 🌐 Cloud Translation key is stored (kept for the next step). */
+        val lensGoogleKeyPresent: Boolean = false,
     )
 
     /** The two things a photo can be for: 📸 a spoken answer, 🔍 a precise read-aloud analysis. */
@@ -492,6 +504,20 @@ object InterpreterController : InterpreterSession.Listener {
             return
         }
         val prefs = EarPrefs.get(app)
+        val stored = prefs.lensEngine
+        // A stored engine that cannot work right now starts on the on-device one and says why;
+        // the choice itself is kept, so entering the Gemini key makes the next open use it.
+        val effective = when {
+            !stored.selectable -> LensEngineKind.FAST
+            stored == LensEngineKind.GEMINI && prefs.geminiKey.isBlank() -> LensEngineKind.FAST
+            else -> stored
+        }
+        val notice = when {
+            !stored.selectable -> "🌐 구글 번역은 결제 계정 연결 뒤에 쓸 수 있습니다 — 빠른 번역으로 시작합니다"
+            stored == LensEngineKind.GEMINI && prefs.geminiKey.isBlank() ->
+                "Gemini 키가 없어 빠른 번역으로 시작합니다 — 설정에서 Gemini API 키를 입력해 주세요"
+            else -> null
+        }
         lensSession?.close()
         lensSession = newLensSession(app)
         _state.update {
@@ -508,6 +534,11 @@ object InterpreterController : InterpreterSession.Listener {
                 lensStatus = null,
                 lensDetected = null,
                 lensFrame = null,
+                lensEngine = effective,
+                lensModel = LensModelState.IDLE,
+                lensNotice = notice,
+                lensWifiOnly = prefs.lensWifiOnly,
+                lensGoogleKeyPresent = prefs.googleTranslateKey.isNotBlank(),
                 lensToken = it.lensToken + 1,
                 error = null,
             )
@@ -518,6 +549,9 @@ object InterpreterController : InterpreterSession.Listener {
         context = app,
         // Read live: choosing another chip takes effect on the next frame of the running lens.
         source = { _state.value.lensSource },
+        engineKind = { _state.value.lensEngine },
+        geminiKey = { EarPrefs.get(app).geminiKey },
+        wifiOnly = { _state.value.lensWifiOnly },
         onReady = { hasFlash ->
             _state.update { it.copy(lensReady = true, lensHasFlash = hasFlash) }
         },
@@ -528,6 +562,12 @@ object InterpreterController : InterpreterSession.Listener {
         },
         onStatus = { status ->
             _state.update { it.copy(lensStatus = status) }
+        },
+        onModel = { model ->
+            _state.update { it.copy(lensModel = model) }
+        },
+        onNotice = { message ->
+            _state.update { it.copy(lensNotice = message) }
         },
         onFrame = { frame ->
             _state.update { it.copy(lensFrame = frame) }
@@ -552,6 +592,8 @@ object InterpreterController : InterpreterSession.Listener {
                 lensStatus = null,
                 lensDetected = null,
                 lensFrame = null,
+                lensModel = LensModelState.IDLE,
+                lensNotice = null,
             )
         }
     }
@@ -579,9 +621,58 @@ object InterpreterController : InterpreterSession.Listener {
                 lensStatus = null,
                 lensDetected = null,
                 lensFrame = null,
+                lensModel = LensModelState.IDLE,
+                lensNotice = null,
                 lensToken = it.lensToken + 1,
             )
         }
+    }
+
+    /**
+     * ⚙ 렌즈 번역 설정 → engine chip. Gemini is stored even when its key is still missing (the next
+     * open will use it once the key is entered); the icon is a live read by the running lens.
+     */
+    fun setLensEngine(kind: LensEngineKind) {
+        val app = appContext ?: return
+        if (!kind.selectable) {
+            _state.update {
+                it.copy(lensNotice = "🌐 구글 번역은 결제 계정 연결 뒤에 쓸 수 있습니다 — Gemini 또는 빠른 번역을 써 주세요")
+            }
+            return
+        }
+        EarPrefs.get(app).lensEngine = kind
+        val missingKey = kind == LensEngineKind.GEMINI && EarPrefs.get(app).geminiKey.isBlank()
+        _state.update {
+            it.copy(
+                lensEngine = kind,
+                lensModel = LensModelState.IDLE,
+                lensNotice = if (missingKey) {
+                    "Gemini 키가 없습니다 — 설정에서 Gemini API 키를 입력하면 바로 바뀝니다"
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    /** 다시 시도 on the model card: asks for the failed language's model again. */
+    fun retryLensModel() {
+        lensSession?.retryModel()
+    }
+
+    /** Wi-Fi에서만 받기. Kept for the next lens, and applied to the running one at once. */
+    fun setLensWifiOnly(value: Boolean) {
+        val app = appContext ?: return
+        EarPrefs.get(app).lensWifiOnly = value
+        _state.update { it.copy(lensWifiOnly = value) }
+        lensSession?.setWifiOnly(value)
+    }
+
+    /** The 🌐 Cloud Translation key, stored encrypted for the next step. Not called yet. */
+    fun saveGoogleTranslateKey(value: String) {
+        val app = appContext ?: return
+        EarPrefs.get(app).googleTranslateKey = value
+        _state.update { it.copy(lensGoogleKeyPresent = value.isNotBlank()) }
     }
 
     /** The phone was turned: CameraX re-aims the analyzed frames at the new display rotation. */

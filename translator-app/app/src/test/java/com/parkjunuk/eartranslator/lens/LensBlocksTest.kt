@@ -34,10 +34,14 @@ class LensBlocksTest {
 
     @Test
     fun theLinesOfABlockBecomeOneSentence() {
+        // Japanese is written without spaces between characters: joining two lines of a label
+        // must not insert one (1.0.18 did, and ベビース + ター became two words for the translator).
         assertEquals(
-            "本日のおすすめ 焼き魚定食",
+            "本日のおすすめ焼き魚定食",
             LensBlocks.join(listOf("本日のおすすめ", " 焼き魚定食 ")),
         )
+        // Latin still needs its space.
+        assertEquals("BABY STAR Ramen", LensBlocks.join(listOf("BABY STAR", "Ramen")))
     }
 
     @Test
@@ -48,7 +52,7 @@ class LensBlocksTest {
             ),
         )
         assertEquals(1, blocks.size)
-        assertEquals("ラーメン 税込 850", blocks[0].text)
+        assertEquals("ラーメン税込 850", blocks[0].text)
         assertEquals(LensBox(0f, 100f, 300f, 170f), blocks[0].box)
         assertEquals(2, blocks[0].lines)
     }
@@ -74,7 +78,7 @@ class LensBlocksTest {
             ),
         )
         assertEquals(1, blocks.size)
-        assertEquals("当店は 現金のみです", blocks[0].text)
+        assertEquals("当店は現金のみです", blocks[0].text)
     }
 
     @Test
@@ -109,6 +113,40 @@ class LensBlocksTest {
         assertEquals(5, kept.size)
         // Reading order: top to bottom.
         assertEquals(kept.map { it.box.top }.sorted(), kept.map { it.box.top })
+    }
+
+    @Test
+    fun aBarcodeOrNumberColumnIsNotABox() {
+        // Digits and separators past half, with fewer than two letters: a barcode or a page number.
+        assertFalse(LensBlocks.isReadable("4901234567894"))
+        assertFalse(LensBlocks.isReadable("12.5 / 100 / 250"))
+        // A menu line that happens to carry a price is still a menu line.
+        assertTrue(LensBlocks.isReadable("ラーメン 850円"))
+        assertTrue(LensBlocks.isReadable("税込 850"))
+    }
+
+    @Test
+    fun verticalJapaneseIsReadRightToLeft() {
+        // A label like the snack bag: three vertical columns, the rightmost read first.
+        fun column(text: String, left: Float, top: Float = 100f) =
+            LensBlock(text, LensBox(left, top, left + 40f, top + 220f))
+        val left = column("ター", left = 0f)
+        val middle = column("ス", left = 60f)
+        val right = column("ベビー", left = 120f)
+        val ordered = LensBlocks.readingOrder(listOf(left, middle, right))
+        assertEquals(listOf("ベビー", "ス", "ター"), ordered.map { it.text })
+        // Each column is then read top to bottom: two stacked pieces of the right column stay in order.
+        val top = column("ベビー", left = 120f, top = 40f)
+        val bottom = column("スター", left = 120f, top = 260f)
+        val columnOrder = LensBlocks.readingOrder(listOf(bottom, top, left))
+        assertEquals(listOf("ベビー", "スター", "ター"), columnOrder.map { it.text })
+    }
+
+    @Test
+    fun aHeadingAndASmallCaptionAreNotOneParagraph() {
+        val heading = LensBlock("ベビースターラーメン", LensBox(0f, 100f, 300f, 160f))
+        val caption = LensBlock("JAPAN", LensBox(0f, 168f, 300f, 178f))
+        assertEquals(2, LensBlocks.mergeNearby(listOf(heading, caption)).size)
     }
 
     @Test

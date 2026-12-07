@@ -18,16 +18,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,8 +72,11 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.parkjunuk.eartranslator.lens.LensBubble
+import com.parkjunuk.eartranslator.lens.LensEngineKind
 import com.parkjunuk.eartranslator.lens.LensFrame
 import com.parkjunuk.eartranslator.lens.LensGeometry
+import com.parkjunuk.eartranslator.lens.LensModelState
 import com.parkjunuk.eartranslator.lens.LensPane
 import com.parkjunuk.eartranslator.lens.LensSource
 import kotlin.math.max
@@ -103,9 +113,14 @@ internal fun LensOverlay(
     torchOn: Boolean,
     paused: Boolean,
     source: LensSource,
+    engine: LensEngineKind,
     detected: String?,
     showOriginal: Boolean,
     status: String?,
+    model: LensModelState,
+    notice: String?,
+    wifiOnly: Boolean,
+    googleKeyPresent: Boolean,
     frame: LensFrame?,
     shooting: Boolean,
     token: Long,
@@ -114,16 +129,21 @@ internal fun LensOverlay(
     onTorch: () -> Unit,
     onPause: () -> Unit,
     onSource: (LensSource) -> Unit,
+    onEngine: (LensEngineKind) -> Unit,
     onToggleText: () -> Unit,
     onAskScene: () -> Unit,
     onClose: () -> Unit,
     onRetry: () -> Unit,
+    onRetryModel: () -> Unit,
+    onWifiOnly: (Boolean) -> Unit,
+    onSaveGoogleKey: (String) -> Unit,
     onRotate: () -> Unit,
 ) {
     val attach by rememberUpdatedState(onAttach)
     val focus by rememberUpdatedState(onFocus)
     val density = LocalDensity.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var showSettings by remember { mutableStateOf(false) }
 
     // A turn of the phone re-aims the analyzer: the analyzed frames must follow the display's
     // rotation, or every box slides off the words after the phone is turned.
@@ -135,6 +155,20 @@ internal fun LensOverlay(
     // Back closes the lens like ✕, but never while the still for 📷 is being taken.
     BackHandler(enabled = true) {
         if (!shooting) onClose()
+    }
+
+    if (showSettings) {
+        LensSettingsDialog(
+            engine = engine,
+            model = model,
+            wifiOnly = wifiOnly,
+            googleKeyPresent = googleKeyPresent,
+            onEngine = onEngine,
+            onWifiOnly = onWifiOnly,
+            onRetryModel = onRetryModel,
+            onSaveGoogleKey = onSaveGoogleKey,
+            onClose = { showSettings = false },
+        )
     }
 
     BoxWithConstraints(
@@ -249,7 +283,7 @@ internal fun LensOverlay(
                         text = if (paused) {
                             "일시 정지 · ▶ 를 누르면 다시 읽습니다"
                         } else {
-                            "${source.chip} → 🇰🇷 한국어"
+                            "${source.chip} → 🇰🇷 한국어 · ${engine.short}"
                         },
                         color = Color(0xFFCBD5E1),
                         fontSize = 11.5.sp,
@@ -272,6 +306,8 @@ internal fun LensOverlay(
                     }
                     Spacer(Modifier.width(8.dp))
                 }
+                RoundLightButton(text = "⚙", description = "렌즈 번역 설정") { showSettings = true }
+                Spacer(Modifier.width(8.dp))
                 RoundLightButton(
                     text = if (paused) "▶" else "⏸",
                     description = if (paused) "다시 읽기" else "일시 정지",
@@ -328,28 +364,56 @@ internal fun LensOverlay(
                     Text("카메라 여는 중…", color = Color.White, fontSize = 13.5.sp)
                 }
                 Spacer(Modifier.height(12.dp))
-            } else if (status != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xCC101828))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (paused) {
-                        Text("⏸", color = Color.White, fontSize = 12.sp)
-                    } else {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = Color.White,
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Text(status, color = Color.White, fontSize = 11.5.sp)
+            } else {
+                // ── the translation model of ⚡ 빠른 번역 ─────────────────────────────────
+                if (model.phase != LensModelState.Phase.IDLE) {
+                    ModelCard(
+                        model = model,
+                        wifiOnly = wifiOnly,
+                        onRetry = onRetryModel,
+                        onWifiOnly = onWifiOnly,
+                    )
+                    Spacer(Modifier.height(10.dp))
                 }
-                Spacer(Modifier.height(10.dp))
+                // ── one line about the cloud engine, when it is not answering as asked ────
+                notice?.let { line ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xCC101828))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("⚠️", fontSize = 11.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(line, color = Color(0xFFFDE68A), fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+                if (status != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xCC101828))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (paused) {
+                            Text("⏸", color = Color.White, fontSize = 12.sp)
+                        } else {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White,
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Text(status, color = Color.White, fontSize = 11.5.sp)
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
             }
 
             // ── 원문 / 번역 ───────────────────────────────────────────────────────────────
@@ -373,6 +437,46 @@ internal fun LensOverlay(
                 )
             }
             Spacer(Modifier.height(8.dp))
+
+            // ── how the frame is translated ──────────────────────────────────────────────
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                LensEngineKind.CHIPS.forEach { chip ->
+                    val selected = chip == engine
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(32.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) Color.White else Color.Transparent)
+                            .clickable {
+                                if (chip.selectable) onEngine(chip) else showSettings = true
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = chip.label,
+                            fontSize = 10.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = when {
+                                selected -> EarPalette.Primary
+                                chip.selectable -> Color(0xFFE2E8F0)
+                                else -> Color(0xFF94A3B8)
+                            },
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(7.dp))
 
             // ── the four source languages ────────────────────────────────────────────────
             Row(
@@ -495,10 +599,12 @@ private fun LensTextLayer(
             // Type follows the height of the words it replaces, within what a phone screen can read.
             val rawSp = with(density) { (box.height * 0.62f).toSp().value }
             val fontSize = rawSp.coerceIn(9f, 20f).sp
-            val maxWidth = max(box.width, with(density) { 64.dp.toPx() })
-                .coerceAtMost(viewWidth - box.left - 4f)
+            // 1.0.19: no more `…`. A Korean sentence is longer than the Japanese word it replaces,
+            // so it may take the width of the screen and up to four lines; LensBubble then puts it
+            // inside the box when it fits and in a bubble under the box when it does not.
+            val bubbleMaxWidth = (viewWidth - with(density) { 10.dp.toPx() })
                 .toInt()
-                .coerceAtLeast(40)
+                .coerceAtLeast(60)
             val layout = measurer.measure(
                 text = shown,
                 style = TextStyle(
@@ -507,17 +613,23 @@ private fun LensTextLayer(
                     fontWeight = FontWeight.SemiBold,
                     lineHeight = fontSize * 1.15f,
                 ),
-                overflow = TextOverflow.Ellipsis,
-                maxLines = if (shown.length > 24) 3 else 2,
-                constraints = Constraints(maxWidth = maxWidth),
+                overflow = TextOverflow.Clip,
+                maxLines = 4,
+                constraints = Constraints(maxWidth = bubbleMaxWidth),
             )
-            val pad = with(density) { 3.dp.toPx() }
-            val width = max(box.width, layout.size.width.toFloat()) + pad * 2
-            val height = max(box.height, layout.size.height.toFloat()) + pad * 2
+            val pad = with(density) { 4.dp.toPx() }
+            val placed = LensBubble.place(
+                box = box,
+                textWidth = layout.size.width.toFloat(),
+                textHeight = layout.size.height.toFloat(),
+                viewWidth = viewWidth,
+                viewHeight = viewHeight,
+                padding = pad,
+            )
             Painted(
                 background = androidx.compose.ui.geometry.Rect(
-                    offset = Offset(box.left - pad, box.top - pad),
-                    size = Size(width, height),
+                    offset = Offset(placed.left, placed.top),
+                    size = Size(placed.width, placed.height),
                 ),
                 layout = layout,
                 dim = fallback,
@@ -606,4 +718,218 @@ private fun View.awaitAttach(onAttached: () -> Unit) {
 
         override fun onViewDetachedFromWindow(view: View) = Unit
     })
+}
+
+/**
+ * The ⚡ 빠른 번역 model's state: a spinner while checking/downloading, the exception's reason and
+ * 다시 시도 when it failed, and a switch for "Wi-Fi에서만 받기" — the 1.0.17 endless "내려받는 중"
+ * is now a card that says what happened.
+ */
+@Composable
+private fun ModelCard(
+    model: LensModelState,
+    wifiOnly: Boolean,
+    onRetry: () -> Unit,
+    onWifiOnly: (Boolean) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xCC101828))
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+    ) {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (model.busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White,
+                    )
+                } else {
+                    Text(if (model.failed) "⚠️" else "✅", fontSize = 12.sp)
+                }
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = model.message,
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            if (model.failed) {
+                model.detail?.let { detail ->
+                    Text(
+                        text = detail,
+                        color = Color(0xFF94A3B8),
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp,
+                        modifier = Modifier.padding(start = 23.dp, top = 4.dp),
+                    )
+                }
+                Row(
+                    modifier = Modifier.padding(start = 23.dp, top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (model.canRetry) {
+                        OutlinedLightButton("다시 시도", onRetry)
+                    }
+                    OutlinedLightButton(
+                        if (wifiOnly) "Wi-Fi에서만: 켬" else "Wi-Fi에서만: 끔",
+                    ) { onWifiOnly(!wifiOnly) }
+                }
+                Text(
+                    text = "Wi-Fi에서만 받기를 끄면 지금 쓰는 데이터로 바로 내려받습니다.",
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(start = 23.dp, top = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * ⚙ 렌즈 번역 설정: which engine translates the frame, the Google key kept for the next step, and
+ * the model's Wi-Fi rule. Kept in a dialog so the camera screen stays uncluttered.
+ */
+@Composable
+private fun LensSettingsDialog(
+    engine: LensEngineKind,
+    model: LensModelState,
+    wifiOnly: Boolean,
+    googleKeyPresent: Boolean,
+    onEngine: (LensEngineKind) -> Unit,
+    onWifiOnly: (Boolean) -> Unit,
+    onRetryModel: () -> Unit,
+    onSaveGoogleKey: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    var googleKey by remember { mutableStateOf("") }
+    var keyMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("🔤 렌즈 번역 설정", fontSize = 17.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 560.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text("번역 엔진", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                LensEngineKind.entries.forEach { candidate ->
+                    val selected = candidate == engine
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(
+                                if (selected) EarPalette.Primary.copy(alpha = 0.10f)
+                                else Color(0xFFF1F5F9),
+                            )
+                            .clickable {
+                                if (candidate.selectable) onEngine(candidate) else keyMessage =
+                                    "🌐 구글 번역은 결제 계정 연결이 필요해 다음 단계로 미뤄 두었습니다."
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (selected) "●" else "○",
+                                color = if (selected) EarPalette.Primary else Color(0xFF94A3B8),
+                                fontSize = 12.sp,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = candidate.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (candidate.selectable) EarPalette.TextPrimary else Color(0xFF94A3B8),
+                            )
+                        }
+                        Text(
+                            text = candidate.description,
+                            fontSize = 10.5.sp,
+                            lineHeight = 15.sp,
+                            color = EarPalette.TextTertiary,
+                            modifier = Modifier.padding(start = 20.dp, top = 2.dp),
+                        )
+                    }
+                }
+
+                Text("🌐 구글 번역 API 키 (다음 단계용)", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (googleKeyPresent) {
+                        "키가 저장되어 있습니다. 지금은 호출하지 않고 Gemini·빠른 번역만 씁니다."
+                    } else {
+                        "아직 키가 없습니다. 아래 순서로 발급해 붙여넣으면 다음 단계에서 바로 씁니다."
+                    },
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = EarPalette.TextTertiary,
+                )
+                Text(
+                    text = "1) console.cloud.google.com 에서 프로젝트 만들기\n" +
+                        "2) 결제 계정 연결 (월 50만 자까지 무료)\n" +
+                        "3) Cloud Translation API 사용 설정\n" +
+                        "4) API 키 만들어 아래에 붙여넣기",
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = EarPalette.TextSecondary,
+                )
+                OutlinedTextField(
+                    value = googleKey,
+                    onValueChange = { googleKey = it },
+                    label = { Text("구글 번역 API 키", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            onSaveGoogleKey(googleKey)
+                            keyMessage = if (googleKey.isBlank()) "키를 지웠습니다." else "키를 저장했습니다."
+                        },
+                        shape = RoundedCornerShape(11.dp),
+                    ) { Text("키 저장", fontSize = 12.5.sp) }
+                }
+
+                Text("번역 모델", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = when (model.phase) {
+                        LensModelState.Phase.IDLE -> "⚡ 빠른 번역 모델: 필요할 때 확인합니다."
+                        LensModelState.Phase.READY -> "✅ ${model.message}"
+                        else -> model.message + (model.detail?.let { " ($it)" } ?: "")
+                    },
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp,
+                    color = EarPalette.TextSecondary,
+                )
+                if (model.failed && model.canRetry) {
+                    OutlinedButton(onClick = onRetryModel, shape = RoundedCornerShape(11.dp)) {
+                        Text("모델 다시 시도", fontSize = 12.5.sp)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Wi-Fi에서만 받기", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            "켜면 약 30MB 모델을 Wi-Fi에서만 받습니다. 해외 데이터 절약용.",
+                            fontSize = 10.sp,
+                            color = EarPalette.TextTertiary,
+                        )
+                    }
+                    Switch(checked = wifiOnly, onCheckedChange = onWifiOnly)
+                }
+                keyMessage?.let { message ->
+                    Text(message, fontSize = 11.sp, color = EarPalette.TextSecondary)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("닫기") } },
+    )
 }
