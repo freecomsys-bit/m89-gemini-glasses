@@ -49,7 +49,7 @@ internal class LensEngine(
         const val TAG = "LensEngine"
         const val TRANSLATE_TIMEOUT_S = 8L
         const val IDENTIFY_TIMEOUT_S = 4L
-        const val DOWNLOAD_TIMEOUT_S = 150L
+        const val DOWNLOAD_TIMEOUT_S = 300L
     }
 
     private val cache = LensTranslationCache()

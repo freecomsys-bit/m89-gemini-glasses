@@ -84,9 +84,9 @@ data class LensModelState(
         fun downloading(wifiOnly: Boolean): LensModelState = LensModelState(
             phase = Phase.DOWNLOADING,
             message = if (wifiOnly) {
-                "Wi-Fi를 기다리는 중… (약 30MB, 처음 한 번만)"
+                "Wi-Fi를 기다리는 중… (약 30~60MB, 처음 한 번만)"
             } else {
-                "한국어 번역 모델 내려받는 중… (약 30MB, 처음 한 번만)"
+                "한국어 번역 모델 내려받는 중… (약 30~60MB, 처음 한 번만)"
             },
         )
 

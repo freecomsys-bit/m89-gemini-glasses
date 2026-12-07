@@ -918,7 +918,7 @@ private fun LensSettingsDialog(
                     Column(Modifier.weight(1f)) {
                         Text("Wi-Fi에서만 받기", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                         Text(
-                            "켜면 약 30MB 모델을 Wi-Fi에서만 받습니다. 해외 데이터 절약용.",
+                            "켜면 약 30~60MB 모델을 Wi-Fi에서만 받습니다. 해외 데이터 절약용.",
                             fontSize = 10.sp,
                             color = EarPalette.TextTertiary,
                         )
