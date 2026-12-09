@@ -153,10 +153,7 @@ object InterpreterController : InterpreterSession.Listener {
     /** The two things a photo can be for: 📸 a spoken answer, 🔍 a precise read-aloud analysis. */
     enum class PhotoAction { ASK, ANALYZE }
 
-    companion object {
-        private const val TAG = "InterpreterController"
-    }
-
+    private const val TAG = "InterpreterController"
     private const val MAX_HISTORY = 40
     private const val PTT_MAX_MS = 20_000L
     /** How long 📸 waits for a session that was just started to finish connecting. */
