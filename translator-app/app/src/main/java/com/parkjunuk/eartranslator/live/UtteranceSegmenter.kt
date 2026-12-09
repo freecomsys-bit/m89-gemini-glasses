@@ -44,20 +44,20 @@ class UtteranceSegmenter(
         const val DEFAULT_MAX_UTTERANCE_MS = 15_000
         const val DEFAULT_MIN_SPEECH_MS = 300
         const val DEFAULT_PREROLL_MS = 300
+    }
 
-        /** What one finished utterance is: 16 kHz mono PCM16 and how much of it was speech. */
-        data class Utterance(
-            val pcm: ByteArray,
-            val speechMs: Int,
-            val totalMs: Int,
-        ) {
-            // A ByteArray field makes the generated equals a reference comparison; the tests and the
-            // log read the sizes, so compare those.
-            override fun equals(other: Any?): Boolean =
-                other is Utterance && other.pcm.contentEquals(pcm) && other.speechMs == speechMs
+    /** What one finished utterance is: 16 kHz mono PCM16 and how much of it was speech. */
+    data class Utterance(
+        val pcm: ByteArray,
+        val speechMs: Int,
+        val totalMs: Int,
+    ) {
+        // A ByteArray field makes the generated equals a reference comparison; the tests and the log
+        // read the sizes, so compare those.
+        override fun equals(other: Any?): Boolean =
+            other is Utterance && other.pcm.contentEquals(pcm) && other.speechMs == speechMs
 
-            override fun hashCode(): Int = pcm.contentHashCode() * 31 + speechMs
-        }
+        override fun hashCode(): Int = pcm.contentHashCode() * 31 + speechMs
     }
 
     private val bytesPerMs: Int = (sampleRate * 2) / 1_000

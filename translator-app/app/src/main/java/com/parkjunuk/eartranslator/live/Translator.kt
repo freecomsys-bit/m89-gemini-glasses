@@ -72,6 +72,14 @@ object Translator {
             "asked for and output only that translation: no greeting, no explanation, no answer."
 
     /**
+     * 1.0.23: the chat half of the 👥 3단 mode on the OpenAI engine. It must not be [TEXT_SYSTEM_PROMPT],
+     * which asks for a bare translation; this request asks for a JSON object and nothing else.
+     */
+    private const val DIALOGUE_SYSTEM_PROMPT =
+        "You are a precise, natural interpreter. Follow the instruction exactly and answer with " +
+            "the JSON object it asks for, and nothing else: no greeting, no explanation, no answer."
+
+    /**
      * The fastest Gemini models for one spoken sentence, tried in this order.
      *
      * 1.0.7 leaves the retired 2.5 names behind: `gemini-2.5-flash` was withdrawn and answers 404
@@ -244,7 +252,7 @@ object Translator {
             } else {
                 DialogueTurn.strictPrompt(left, right, situation)
             }
-            val chat = chat(key, prompt + "\n\n[transcript]\n" + transcript, TEXT_SYSTEM_PROMPT)
+            val chat = chat(key, prompt + "\n\n[transcript]\n" + transcript, DIALOGUE_SYSTEM_PROMPT)
             if (!chat.ok) return DialogueResult(false, error = chat.error)
             val reading = DialogueTurn.read(chat.text, left, right)
             if (reading != null) return dialogueResult(reading, chat.model, transcript)
