@@ -73,13 +73,15 @@ class UtteranceSegmenterTest {
     fun aRealSentenceComesOutWithItsPause() {
         val segmenter = UtteranceSegmenter(sampleRate = rate)
         val out = mutableListOf<UtteranceSegmenter.Utterance>()
+        // Room tone first (as the microphone always has): that is what the preroll carries.
+        out += feed(segmenter, silence(300))
         out += feed(segmenter, frame(2_000, millis = 1_000))
         assertTrue(out.isEmpty()) // still being said
         out += feed(segmenter, silence(800))
         assertEquals(1, out.size)
         val utterance = out.first()
         // 300 ms of pre-roll + the second of speech, and no trailing silence.
-        assertTrue(utterance.totalMs in 1_200..1_400)
+        assertTrue("total was ${utterance.totalMs} ms", utterance.totalMs in 1_200..1_400)
         assertEquals(1_000, utterance.speechMs)
     }
 
