@@ -132,4 +132,22 @@ class TranslatorFastPathTest {
             Translator.textPrompt("계산해 주세요", PartnerLanguage.ENGLISH),
         )
     }
+
+    @Test
+    fun theOneShotCanAlsoTranslateIntoAnyOfTheTwoWayLanguages() {
+        // 1.0.21: the repair after a 👥 direction violation names its own target, including Korean,
+        // which PartnerLanguage cannot say.
+        val prompt = Translator.textPromptTo("감사합니다", "Japanese")
+        assertTrue(prompt.contains("Japanese"))
+        assertTrue(prompt.contains("감사합니다"))
+        assertTrue(prompt.contains("번역문만 출력한다"))
+        val intoKorean = Translator.textPromptTo("ありがとうございます", "Korean")
+        assertTrue(intoKorean.contains("Korean"))
+        assertTrue(intoKorean.contains("ありがとうございます"))
+        // The situation hint is still carried, so a repair uses the words of the place.
+        assertTrue(
+            Translator.textPromptTo("감사합니다", "Japanese", SituationPreset.RESTAURANT)
+                .contains(SituationPreset.RESTAURANT.koHint),
+        )
+    }
 }

@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.live
 
 import android.util.Base64
 import com.parkjunuk.eartranslator.prefs.AiEngine
+import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
 import com.parkjunuk.eartranslator.prefs.PartnerLanguage
 import com.parkjunuk.eartranslator.prefs.SituationPreset
@@ -34,6 +35,18 @@ object Translator {
     private const val OPENAI_BASE = "https://api.openai.com/v1"
     private const val BUSY_RETRY_DELAY_MS = 400L
     private const val OPENAI_CHAT_MODEL = "gpt-4o-mini"
+
+    /** The recording is my Korean: the chat half of that pipeline stays Korean-to-foreign. */
+    private const val TRAVEL_SYSTEM_PROMPT =
+        "You are a precise, natural Korean-to-foreign interpreter for a traveler."
+
+    /**
+     * 1.0.21: the text request names its own direction, so the system line only has to keep the
+     * model to a translation — no greeting, no explanation, no answer.
+     */
+    private const val TEXT_SYSTEM_PROMPT =
+        "You are a precise, natural interpreter. Translate the user's sentence into the language " +
+            "asked for and output only that translation: no greeting, no explanation, no answer."
 
     /**
      * The fastest Gemini models for one spoken sentence, tried in this order.
@@ -71,13 +84,26 @@ object Translator {
         }
 
     /** Typed fallback, and the retry when a recorded request is rejected. */
-    fun translateText(prefs: EarPrefs, text: String, target: PartnerLanguage): Result {
+    fun translateText(prefs: EarPrefs, text: String, target: PartnerLanguage): Result =
+        translateTextTo(prefs, text, target.spoken)
+
+    /**
+     * 1.0.21: the same one-shot request, into any of the five 👥 동시대화통역 languages.
+     *
+     * The 👥 pair is [ConversationLanguage], where Korean is a full member — the fallback after a
+     * direction violation has to be able to answer "Japanese in, Korean out" as well, which
+     * [PartnerLanguage] cannot say.
+     */
+    fun translateText(prefs: EarPrefs, text: String, target: ConversationLanguage): Result =
+        translateTextTo(prefs, text, target.spoken)
+
+    internal fun translateTextTo(prefs: EarPrefs, text: String, targetSpoken: String): Result {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return Result(false, error = "번역할 내용이 없습니다.")
         val situation = prefs.situation
         return when (prefs.engine) {
-            AiEngine.GEMINI -> translateTextGemini(prefs.geminiKey, trimmed, target, situation)
-            AiEngine.OPENAI -> translateTextOpenAi(prefs.openAiKey, trimmed, target, situation)
+            AiEngine.GEMINI -> translateTextGemini(prefs.geminiKey, trimmed, targetSpoken, situation)
+            AiEngine.OPENAI -> translateTextOpenAi(prefs.openAiKey, trimmed, targetSpoken, situation)
         }
     }
 
@@ -104,6 +130,21 @@ object Translator {
         situation: SituationPreset = SituationPreset.GENERAL,
     ): String = buildString {
         append("다음 한국어를 ${target.spoken}로 자연스럽고 공손한 구어체로 번역해라. ")
+        if (situation.koHint.isNotBlank()) append(situation.koHint).append(' ')
+        append("번역문만 출력한다:\n")
+        append(text)
+    }
+
+    /**
+     * The one-sentence text request, by language name. 1.0.21 does not assume the source is Korean:
+     * in 👥 동시대화통역 the sentence to re-translate is whichever side just spoke.
+     */
+    internal fun textPromptTo(
+        text: String,
+        targetSpoken: String,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): String = buildString {
+        append("다음 문장을 $targetSpoken 로 자연스럽고 공손한 구어체로 번역해라. ")
         if (situation.koHint.isNotBlank()) append(situation.koHint).append(' ')
         append("번역문만 출력한다:\n")
         append(text)
@@ -216,14 +257,14 @@ object Translator {
     private fun translateTextGemini(
         apiKey: String,
         text: String,
-        target: PartnerLanguage,
+        targetSpoken: String,
         situation: SituationPreset = SituationPreset.GENERAL,
     ): Result {
         val key = apiKey.trim()
         if (key.isBlank()) return Result(false, error = "Gemini API 키가 없습니다. 설정에서 키를 입력해 주세요.")
         var lastError = "번역에 실패했습니다"
         for (model in geminiModels) {
-            when (val attempt = requestGemini(key, model, textPrompt(text, target, situation), audio = null)) {
+            when (val attempt = requestGemini(key, model, textPromptTo(text, targetSpoken, situation), audio = null)) {
                 is Attempt.Ok -> return Result(true, text, attempt.text.trim(), attempt.model)
                 is Attempt.Missing -> lastError = attempt.message
                 is Attempt.Busy -> lastError = attempt.message
@@ -353,12 +394,12 @@ object Translator {
     private fun translateTextOpenAi(
         apiKey: String,
         text: String,
-        target: PartnerLanguage,
+        targetSpoken: String,
         situation: SituationPreset = SituationPreset.GENERAL,
     ): Result {
         val key = apiKey.trim()
         if (key.isBlank()) return Result(false, error = "OpenAI API 키가 없습니다. 설정에서 키를 입력해 주세요.")
-        val chat = chat(key, textPrompt(text, target, situation))
+        val chat = chat(key, textPromptTo(text, targetSpoken, situation), TEXT_SYSTEM_PROMPT)
         return if (chat.ok) {
             Result(true, text, chat.text.trim(), chat.model)
         } else {
@@ -402,7 +443,7 @@ object Translator {
         }
     }
 
-    private fun chat(apiKey: String, user: String): TextResult {
+    private fun chat(apiKey: String, user: String, system: String = TRAVEL_SYSTEM_PROMPT): TextResult {
         val body = JSONObject()
             .put("model", OPENAI_CHAT_MODEL)
             .put("temperature", 0.2)
@@ -413,7 +454,7 @@ object Translator {
                     .put(
                         JSONObject()
                             .put("role", "system")
-                            .put("content", "You are a precise, natural Korean-to-foreign interpreter for a traveler."),
+                            .put("content", system),
                     )
                     .put(JSONObject().put("role", "user").put("content", user)),
             )

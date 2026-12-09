@@ -2,6 +2,7 @@ package com.parkjunuk.eartranslator.live
 
 import android.content.Context
 import android.media.AudioManager
+import android.util.Log
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CoroutineScope
@@ -152,6 +153,10 @@ object InterpreterController : InterpreterSession.Listener {
     /** The two things a photo can be for: 📸 a spoken answer, 🔍 a precise read-aloud analysis. */
     enum class PhotoAction { ASK, ANALYZE }
 
+    companion object {
+        private const val TAG = "InterpreterController"
+    }
+
     private const val MAX_HISTORY = 40
     private const val PTT_MAX_MS = 20_000L
     /** How long 📸 waits for a session that was just started to finish connecting. */
@@ -185,6 +190,13 @@ object InterpreterController : InterpreterSession.Listener {
 
     private val original = StringBuilder()
     private val translation = StringBuilder()
+
+    /**
+     * 1.0.21: how a failing 👥 turn is repaired — the echo of the sentence just heard is never put
+     * on the screen, at most one re-translation is requested for a burst of violations, and the
+     * live model is told which direction it broke every second time. Reset with the session.
+     */
+    private val dualEarRecovery = ViolationRecovery()
 
     fun init(context: Context) {
         runCatching {
@@ -250,6 +262,7 @@ object InterpreterController : InterpreterSession.Listener {
             return
         }
         clearBuffers()
+        dualEarRecovery.reset()
         val created = when (prefs.engine) {
             AiEngine.GEMINI -> GeminiInterpreterSession(app, prefs, this)
             AiEngine.OPENAI -> OpenAiInterpreterSession(app, prefs, this)
@@ -1077,6 +1090,7 @@ object InterpreterController : InterpreterSession.Listener {
         session = null
         runCatching { current?.stop("언어 변경") }
         clearBuffers()
+        dualEarRecovery.reset()
         _state.update {
             it.copy(phase = Phase.CONNECTING, status = statusLabel, original = "", translation = "")
         }
@@ -1251,7 +1265,18 @@ object InterpreterController : InterpreterSession.Listener {
         translation.append(text)
         val shown = translation.toString().trimStart()
         _state.update {
-            it.copy(translation = if (CaptionFilter.hideTranslation(shown, it.mode)) "" else shown)
+            val wrongDirection = it.mode == AssistantMode.DUAL_EAR &&
+                DirectionGuard.check(
+                    original.toString(),
+                    shown,
+                    it.leftLanguage,
+                    it.rightLanguage,
+                ).violated
+            // 1.0.21: the echo of what was just said never reaches the translation column, not even
+            // for the moment the model is streaming it.
+            it.copy(
+                translation = if (wrongDirection || CaptionFilter.hideTranslation(shown, it.mode)) "" else shown,
+            )
         }
     }
 
@@ -1272,6 +1297,20 @@ object InterpreterController : InterpreterSession.Listener {
             return
         }
         val mode = _state.value.mode
+        // 1.0.21: in 👥 동시대화통역 the model sometimes hands the sentence back instead of
+        // translating it. That line is never shown; the turn is repaired instead.
+        if (mode == AssistantMode.DUAL_EAR) {
+            val verdict = DirectionGuard.check(
+                spoken,
+                korean,
+                _state.value.leftLanguage,
+                _state.value.rightLanguage,
+            )
+            if (verdict.violated) {
+                repairDirectionViolation(spoken, verdict)
+                return
+            }
+        }
         if (CaptionFilter.shouldDrop(spoken, korean, mode)) {
             // The loop of 1.0.0 showed up here as "대기 중입니다" or the user's own Korean repeated
             // back; keep it out of the history entirely.
@@ -1291,6 +1330,95 @@ object InterpreterController : InterpreterSession.Listener {
             }
             current.copy(original = "", translation = "", history = history.takeLast(MAX_HISTORY))
         }
+    }
+
+    /**
+     * 1.0.21: one 👥 turn the model handed back instead of translating.
+     *
+     * The echo is kept off the screen (the turn's own sentence stays, its translation column is
+     * empty until a real translation exists), the same sentence is translated once more in the app
+     * through the one-shot REST path, and every second violation in the session also tells the live
+     * model which direction it broke. Nothing is reported to the user as an error: they simply see
+     * the right translation, which is what they asked for. The whole event is logged so it can be
+     * read back from logcat afterwards.
+     */
+    private fun repairDirectionViolation(spoken: String, verdict: DirectionVerdict) {
+        val app = appContext
+        val plan = dualEarRecovery.record(android.os.SystemClock.elapsedRealtime())
+        Log.i(
+            TAG,
+            "dual-ear direction violation #${plan.strike}: heard=${verdict.heard?.name} " +
+                "expected=${verdict.expected?.name} reTranslate=${plan.fallback} " +
+                "correctSession=${plan.correct} sentence=${spoken.take(120)}",
+        )
+        // The wrong line never becomes a subtitle. The speaker's own sentence is real and stays;
+        // only the translation column waits for the repair.
+        val at = System.currentTimeMillis()
+        _state.update { current ->
+            current.copy(
+                original = "",
+                translation = "",
+                history = (current.history + Caption(spoken, "", at)).takeLast(MAX_HISTORY),
+            )
+        }
+        val heard = verdict.heard
+        val expected = verdict.expected ?: return
+        if (plan.correct && heard != null) {
+            // One short text turn in the running session, naming the two languages of this pair.
+            session?.sendText(DirectionGuard.correctionMessage(heard, expected))
+            Log.i(TAG, "dual-ear correction turn sent: ${heard.spoken} -> ${expected.spoken}")
+        }
+        if (!plan.fallback || app == null) return
+        val left = _state.value.leftLanguage
+        val right = _state.value.rightLanguage
+        scope.launch {
+            val result = Translator.translateText(EarPrefs.get(app), spoken, expected)
+            val corrected = result.translation.trim()
+            if (!result.ok || corrected.isBlank()) {
+                Log.w(TAG, "dual-ear re-translation failed: ${result.error}")
+                return@launch
+            }
+            if (DirectionGuard.check(spoken, corrected, left, right).violated) {
+                Log.w(TAG, "dual-ear re-translation repeated the input language, dropped")
+                return@launch
+            }
+            Log.i(TAG, "dual-ear re-translation ok (model=${result.model}): ${corrected.take(120)}")
+            fillCaptionTranslation(at, corrected)
+            speakCorrectedTranslation(app, corrected, expected)
+        }
+    }
+
+    /** Puts the repaired sentence into the row that was waiting for it. */
+    private fun fillCaptionTranslation(at: Long, corrected: String) {
+        _state.update { current ->
+            val index = current.history.indexOfLast { it.at == at && it.translation.isBlank() }
+            if (index < 0) return@update current
+            val history = current.history.toMutableList()
+            history[index] = history[index].copy(translation = corrected)
+            current.copy(history = history)
+        }
+    }
+
+    /**
+     * The repaired line is also said out loud, for the person whose ear the live session never
+     * reached. It goes over the same media output the session plays on, and the microphone closes
+     * while it plays so the model cannot hear the repair and translate it back.
+     *
+     * The phone's speech engine has one output, not one per earbud, so both people hear this line —
+     * which is still better than the partner hearing nothing at all.
+     */
+    private fun speakCorrectedTranslation(context: Context, text: String, target: ConversationLanguage) {
+        session?.setMuted(true)
+        TtsSpeaker.speak(
+            context = context,
+            text = text,
+            languageTags = target.ttsTags,
+            stream = AudioManager.STREAM_MUSIC,
+        ) { warning ->
+            session?.setMuted(false)
+            if (warning != null) Log.w(TAG, "the repaired line could not be spoken: $warning")
+        }
+        scheduleUnmute(15_000L)
     }
 
     private fun clearBuffers() {

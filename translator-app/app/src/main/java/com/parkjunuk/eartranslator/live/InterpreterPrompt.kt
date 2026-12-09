@@ -27,6 +27,12 @@ import com.parkjunuk.eartranslator.prefs.SituationPreset
  * 1.0.16 adds [dualEarLanguageLock]: in 👥 동시대화통역 the model sometimes answered in the language
  * it had just heard, or kept the previous turn's language going. That lock opens the instruction and
  * closes it again just before the no-filler line, for every language pair.
+ *
+ * 1.0.21 adds [REPEAT_RULE]. The user reported (2026-12-09) that the same "감사합니다" translated five
+ * times and then came back untranslated — a model drifting into copying a repeated sentence. The
+ * sentence is not the whole fix (no wording can be relied on for that: [DirectionGuard] checks the
+ * model's own output), but it names the habit instead of only banning it, and it sits inside the two
+ * 1.0.16 locks so their position in the instruction does not move.
  */
 object InterpreterPrompt {
     /**
@@ -86,6 +92,16 @@ object InterpreterPrompt {
             "you MUST call the search tool and answer from the latest results it returns. " +
             "Never say you cannot access real-time data, and never answer such a question from " +
             "memory alone."
+
+    /**
+     * 1.0.21: the repetition habit of 👥 동시대화통역. The 1.0.16 lock forbids speaking the language
+     * just heard; this says the thing that actually happens when a sentence is said over and over —
+     * the model echoes it instead of translating it again.
+     */
+    const val REPEAT_RULE =
+        "The same sentence may be repeated many times in a row: translate every repetition exactly " +
+            "the same way, in the same target language, and never imitate, copy or repeat the " +
+            "sentence in the language you just heard."
 
     /**
      * 1.0.5: the camera rule, appended only to an AI 비서 session that really declares
@@ -186,6 +202,7 @@ object InterpreterPrompt {
                     "NEVER answer questions, NEVER converse, NEVER comment and NEVER add anything " +
                     "of your own. Never translate your own voice coming back from the earbuds.",
                 NOISE_RULE,
+                REPEAT_RULE,
                 contextHint(situation),
                 NO_FILLER,
             )
@@ -215,6 +232,7 @@ object InterpreterPrompt {
                 "only thing you can hear is the translation you just spoke, stay completely " +
                 "silent.",
             NOISE_RULE,
+            REPEAT_RULE,
             contextHint(situation),
             lock,
             NO_FILLER,
