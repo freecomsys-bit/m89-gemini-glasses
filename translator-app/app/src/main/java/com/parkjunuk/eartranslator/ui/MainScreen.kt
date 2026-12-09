@@ -119,6 +119,7 @@ fun MainScreen(
     onMyTarget: (PartnerLanguage) -> Unit,
     onLeftLanguage: (ConversationLanguage) -> Unit,
     onRightLanguage: (ConversationLanguage) -> Unit,
+    onPipeline: (Boolean) -> Unit = {},
     onSituation: (SituationPreset) -> Unit = {},
     onDismissError: () -> Unit,
     onSettingsSaved: () -> Unit,
@@ -191,6 +192,7 @@ fun MainScreen(
                         if (modes[page] == AssistantMode.INTERPRET) {
                             InterpretLanguagePicker(state.listen, onListen)
                         } else {
+                            PipelineModeRow(pipeline = state.pipeline, onPipeline = onPipeline)
                             DualEarLanguageCards(
                                 left = state.leftLanguage,
                                 right = state.rightLanguage,
@@ -206,6 +208,7 @@ fun MainScreen(
                             mode = modes[page],
                             running = state.running,
                             busy = state.running || state.phase == InterpreterController.Phase.CONNECTING,
+                            pipeline = state.pipeline,
                             onToggle = onToggle,
                         )
 
@@ -617,6 +620,40 @@ private fun InterpretLanguagePicker(
 }
 
 /**
+ * 1.0.23: how 👥 동시대화통역 translates — 🧱 3단 (인식 → 번역 → 읽기) or the live session.
+ *
+ * Two chips in one row, the 3단 one selected by default because that is the mode the user chose. It
+ * sits above the language cards, where the choice reads as part of the setup rather than as a
+ * setting buried in the sheet.
+ */
+@Composable
+private fun PipelineModeRow(pipeline: Boolean, onPipeline: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        ChoiceChip(
+            text = "🧱 3단 인식→번역→읽기",
+            selected = pipeline,
+            onClick = { onPipeline(true) },
+            modifier = Modifier.weight(1f),
+            height = 36.dp,
+            fontSize = 11.sp,
+            horizontalPadding = 4.dp,
+        )
+        ChoiceChip(
+            text = "👥 실시간",
+            selected = !pipeline,
+            onClick = { onPipeline(false) },
+            modifier = Modifier.weight(1f),
+            height = 36.dp,
+            fontSize = 11.sp,
+            horizontalPadding = 4.dp,
+        )
+    }
+}
+
+/**
  * 👥 동시대화통역: the language of each earbud's wearer.
  *
  * 1.0.5 let the fifth chip wrap onto a row of its own under each ear, which read as a mistake. Each
@@ -716,7 +753,13 @@ private fun EarLanguageCard(
 
 /** The one action of the screen, 62 dp tall with the depth of a physical key. */
 @Composable
-private fun StartButton(mode: AssistantMode, running: Boolean, busy: Boolean, onToggle: () -> Unit) {
+private fun StartButton(
+    mode: AssistantMode,
+    running: Boolean,
+    busy: Boolean,
+    pipeline: Boolean = true,
+    onToggle: () -> Unit,
+) {
     val shape = RoundedCornerShape(18.dp)
     val brush = when {
         running -> Brush.horizontalGradient(listOf(Color(0xFFDC2626), Color(0xFFF26B5E)))
@@ -724,10 +767,12 @@ private fun StartButton(mode: AssistantMode, running: Boolean, busy: Boolean, on
     }
     val label = when {
         running && mode == AssistantMode.ASSISTANT -> "⏹  AI 비서 중지"
+        running && mode == AssistantMode.DUAL_EAR && pipeline -> "⏹  3단 통역 중지"
         running && mode == AssistantMode.DUAL_EAR -> "⏹  동시대화통역 중지"
         running -> "⏹  실시간 동시통역 중지"
         busy -> "연결 중…"
         mode == AssistantMode.ASSISTANT -> "🤖  AI 비서 시작"
+        mode == AssistantMode.DUAL_EAR && pipeline -> "🧱  3단 통역 시작"
         mode == AssistantMode.DUAL_EAR -> "👥  동시대화통역 시작"
         else -> "🎧  실시간 동시통역 시작"
     }
@@ -1414,9 +1459,15 @@ private fun DualEarGuideCard(state: InterpreterController.UiState) {
                 color = EarPalette.Primary,
             )
             Text(
-                text = "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
-                    "AI가 언어를 구분해 왼쪽(L)과 오른쪽(R) 귀로 각각 번역해 들려줍니다. " +
-                    "번갈아 말씀하세요.",
+                text = if (state.pipeline) {
+                    "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
+                        "문장이 끝나면 AI가 언어를 판단해 번역한 뒤 상대방 귀에만 읽어 줍니다. " +
+                        "문장마다 1초쯤 늦지만 AI가 딴말을 섞지 않습니다. 번갈아 말씀하세요."
+                } else {
+                    "블루투스 규격상 마이크는 스마트폰 마이크(1개)로 함께 듣고, " +
+                        "AI가 언어를 구분해 왼쪽(L)과 오른쪽(R) 귀로 각각 번역해 들려줍니다. " +
+                        "번갈아 말씀하세요."
+                },
                 fontSize = 10.5.sp,
                 lineHeight = 15.sp,
                 color = EarPalette.TextSecondary,

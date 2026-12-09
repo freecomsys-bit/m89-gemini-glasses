@@ -1,6 +1,7 @@
 package com.parkjunuk.eartranslator.live
 
 import android.util.Base64
+import android.util.Log
 import com.parkjunuk.eartranslator.prefs.AiEngine
 import com.parkjunuk.eartranslator.prefs.ConversationLanguage
 import com.parkjunuk.eartranslator.prefs.EarPrefs
@@ -31,10 +32,32 @@ object Translator {
         val error: String? = null,
     )
 
+    /**
+     * 1.0.23: one 👥 sentence of the 🧱 3단 mode — the language, what was said, and the translation,
+     * from a single request. [target] is the one the app settled on ([DialogueTurn.target]), not
+     * necessarily the one the model printed: the pair decides the ear, so it decides the direction.
+     */
+    data class DialogueResult(
+        val ok: Boolean,
+        val target: ConversationLanguage? = null,
+        val transcript: String = "",
+        val translation: String = "",
+        val model: String = "",
+        val error: String? = null,
+    )
+
     private const val GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/"
     private const val OPENAI_BASE = "https://api.openai.com/v1"
     private const val BUSY_RETRY_DELAY_MS = 400L
     private const val OPENAI_CHAT_MODEL = "gpt-4o-mini"
+
+    private const val TAG = "Translator"
+
+    /**
+     * 1.0.23: the answer was not the JSON the request asked for. The caller retries once with the
+     * stricter prompt and, if it happens again, puts this one line on screen and keeps listening.
+     */
+    private const val BAD_DIALOGUE_JSON = "응답 형식이 올바르지 않습니다"
 
     /** The recording is my Korean: the chat half of that pipeline stays Korean-to-foreign. */
     private const val TRAVEL_SYSTEM_PROMPT =
@@ -96,6 +119,139 @@ object Translator {
      */
     fun translateText(prefs: EarPrefs, text: String, target: ConversationLanguage): Result =
         translateTextTo(prefs, text, target.spoken)
+
+    // ── 1.0.23: 👥 3단 모드 — 한 번의 요청으로 언어 판정 + 번역 ─────────────────────────
+
+    /**
+     * One utterance WAV in, `{source_language, transcript, translation}` out.
+     *
+     * Exactly one request per attempt (the JSON shape is retried once, with
+     * [DialogueTurn.strictPrompt]), the fastest model first, and the same quota/busy handling as
+     * every other request in this object, so a spent allowance is reported once instead of walking
+     * the model chain.
+     */
+    fun translateDialogue(
+        prefs: EarPrefs,
+        wav: ByteArray,
+        left: ConversationLanguage,
+        right: ConversationLanguage,
+    ): DialogueResult = when (prefs.engine) {
+        AiEngine.GEMINI -> translateDialogueGemini(prefs.geminiKey, wav, left, right, prefs.situation)
+        AiEngine.OPENAI -> translateDialogueOpenAi(prefs, wav, left, right, prefs.situation)
+    }
+
+    private fun dialogueResult(
+        reading: DialogueTurn.Reading,
+        model: String,
+        transcript: String,
+    ): DialogueResult = DialogueResult(
+        ok = true,
+        target = reading.target,
+        transcript = reading.transcript.ifBlank { transcript },
+        translation = reading.translation,
+        model = model,
+    )
+
+    private fun translateDialogueGemini(
+        apiKey: String,
+        wav: ByteArray,
+        left: ConversationLanguage,
+        right: ConversationLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): DialogueResult {
+        val key = apiKey.trim()
+        if (key.isBlank()) return DialogueResult(false, error = "Gemini API 키가 없습니다. 설정에서 키를 입력해 주세요.")
+        var lastError = "번역에 실패했습니다"
+        var brokenJson = false
+        // Two attempts and no more: the first answer, and one stricter repeat when it was not JSON.
+        for (attempt in 0..1) {
+            val prompt = if (attempt == 0) {
+                DialogueTurn.prompt(left, right, situation)
+            } else {
+                DialogueTurn.strictPrompt(left, right, situation)
+            }
+            for (model in geminiModels) {
+                var busyRetries = 0
+                var leaveModel = false
+                while (!leaveModel) {
+                    when (val result = requestGemini(key, model, prompt, wav)) {
+                        is Attempt.Ok -> {
+                            val reading = DialogueTurn.read(result.text, left, right)
+                            if (reading != null) {
+                                return dialogueResult(reading, result.model, reading.transcript)
+                            }
+                            Log.w(TAG, "dialogue answer was not the asked JSON (model=$model)")
+                            brokenJson = true
+                            leaveModel = true
+                        }
+                        is Attempt.Missing -> {
+                            lastError = result.message
+                            leaveModel = true
+                        }
+                        is Attempt.Busy -> {
+                            if (busyRetries < 1) {
+                                busyRetries++
+                                runCatching { Thread.sleep(BUSY_RETRY_DELAY_MS * busyRetries) }
+                            } else {
+                                lastError = result.message
+                                leaveModel = true
+                            }
+                        }
+                        is Attempt.Failed -> {
+                            lastError = result.message
+                            if (result.fatal) return DialogueResult(false, error = result.message)
+                            leaveModel = true
+                        }
+                        is Attempt.Quota -> return DialogueResult(false, error = result.message)
+                    }
+                }
+                // A wrong shape is a prompt problem, not a model problem: go to the retry instead of
+                // spending the rest of the chain on it.
+                if (brokenJson) break
+            }
+        }
+        return DialogueResult(false, error = if (brokenJson) BAD_DIALOGUE_JSON else lastError)
+    }
+
+    /**
+     * The same request on the OpenAI engine: one transcription (the language is not named, because
+     * either side may be the one speaking) and one chat call that does the judging and translating.
+     */
+    private fun translateDialogueOpenAi(
+        prefs: EarPrefs,
+        wav: ByteArray,
+        left: ConversationLanguage,
+        right: ConversationLanguage,
+        situation: SituationPreset = SituationPreset.GENERAL,
+    ): DialogueResult {
+        val key = prefs.openAiKey.trim()
+        if (key.isBlank()) return DialogueResult(false, error = "OpenAI API 키가 없습니다. 설정에서 키를 입력해 주세요.")
+        var transcript = ""
+        var lastError = "음성을 알아듣지 못했습니다"
+        for (candidate in listOf(prefs.openAiTranscribeModel, "whisper-1").distinct()) {
+            val outcome = transcribe(key, wav, candidate, language = null)
+            if (outcome.ok) {
+                transcript = outcome.text.trim()
+                break
+            }
+            lastError = outcome.error ?: lastError
+        }
+        if (transcript.isBlank()) return DialogueResult(false, error = lastError)
+        var brokenJson = false
+        for (attempt in 0..1) {
+            val prompt = if (attempt == 0) {
+                DialogueTurn.prompt(left, right, situation)
+            } else {
+                DialogueTurn.strictPrompt(left, right, situation)
+            }
+            val chat = chat(key, prompt + "\n\n[transcript]\n" + transcript, TEXT_SYSTEM_PROMPT)
+            if (!chat.ok) return DialogueResult(false, error = chat.error)
+            val reading = DialogueTurn.read(chat.text, left, right)
+            if (reading != null) return dialogueResult(reading, chat.model, transcript)
+            brokenJson = true
+        }
+        return DialogueResult(false, error = if (brokenJson) BAD_DIALOGUE_JSON else lastError)
+    }
 
     internal fun translateTextTo(prefs: EarPrefs, text: String, targetSpoken: String): Result {
         val trimmed = text.trim()
@@ -409,19 +565,28 @@ object Translator {
 
     private data class TextResult(val ok: Boolean, val text: String = "", val model: String = "", val error: String? = null)
 
-    private fun transcribe(apiKey: String, wav: ByteArray, model: String): TextResult {
-        val body = MultipartBody.Builder()
+    /**
+     * [language] names the spoken language when it is known ("ko" for my own recording); null lets
+     * the model detect it, which is what the 👥 3단 mode needs because either side may be speaking.
+     */
+    private fun transcribe(
+        apiKey: String,
+        wav: ByteArray,
+        model: String,
+        language: String? = "ko",
+    ): TextResult {
+        val builder = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
-            // The audio is always my Korean: naming it skips the language guess and shortens the
-            // round trip.
-            .addFormDataPart("language", "ko")
             .addFormDataPart(
                 "file",
                 "speech.wav",
                 wav.toRequestBody("audio/wav".toMediaType()),
             )
-            .build()
+        // The audio of "내 말 통역하기" is always my Korean: naming it skips the language guess and
+        // shortens the round trip. The 3단 mode passes null and lets the recording speak for itself.
+        if (!language.isNullOrBlank()) builder.addFormDataPart("language", language)
+        val body = builder.build()
         val request = Request.Builder()
             .url("$OPENAI_BASE/audio/transcriptions")
             .header("Authorization", "Bearer $apiKey")

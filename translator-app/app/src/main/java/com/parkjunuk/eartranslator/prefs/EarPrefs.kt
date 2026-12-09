@@ -202,6 +202,18 @@ class EarPrefs private constructor(context: Context) {
         set(value) = write { putString("dual_right", value.name) }
 
     /**
+     * 1.0.23: how 👥 동시대화통역 translates — the 🧱 3단 mode (인식 → 번역 → 읽기, the default,
+     * because the user chose it) or the 1.0.4 live session.
+     *
+     * The live speech model drifted into answering instead of translating when the same sentence was
+     * repeated, and no instruction stopped it; the 3단 mode never opens that session at all. The
+     * switch stays so the live mode can be brought back without a new build.
+     */
+    var dualEarPipeline: Boolean
+        get() = runCatching { prefs.getBoolean("dual_ear_pipeline", true) }.getOrDefault(true)
+        set(value) = write { putBoolean("dual_ear_pipeline", value) }
+
+    /**
      * 1.0.5: which one-touch mode the 🤖 AI 비서 photo cards use. It survives a restart, so the
      * menu-reading mode chosen in a restaurant is still selected the next time the app opens.
      */

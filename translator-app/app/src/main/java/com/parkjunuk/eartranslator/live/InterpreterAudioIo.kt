@@ -105,6 +105,16 @@ class InterpreterAudioIo(
     var muted: Boolean = false
 
     /**
+     * 1.0.23: every frame that leaves the gates, for the 🧱 3단 mode's utterance detector.
+     *
+     * A gate-closed frame arrives as digital silence rather than not arriving at all, exactly as it
+     * does for the live session: [UtteranceSegmenter] then measures the pause between two sentences
+     * on the same stream the words came from, instead of on a clock that skips the quiet parts.
+     */
+    @Volatile
+    var micTap: ((ByteArray) -> Unit)? = null
+
+    /**
      * 1.0.12: room noise never leaves the phone. It is applied to the microphone chunk that has
      * already passed the echo gate, so the app's own translation is never mistaken for speech and
      * never re-opened the gate.
@@ -239,7 +249,7 @@ class InterpreterAudioIo(
                     gateLogged = true
                     Log.i(TAG, "echo gate closed (tail ${echoTailMillis}ms)")
                 }
-                onChunk(ByteArray(read * 2))
+                forward(ByteArray(read * 2))
                 continue
             }
             if (gateLogged) {
@@ -258,7 +268,7 @@ class InterpreterAudioIo(
                 // softly is still heard (and still translated).
                 val chunks = smallGate.filter(bytes.copyOf(read * 2), now)
                 for (chunk in chunks) {
-                    onChunk(if (VoiceLevel.isSilent(chunk)) chunk else micLeveler.process(chunk))
+                    forward(if (VoiceLevel.isSilent(chunk)) chunk else micLeveler.process(chunk))
                 }
                 if (smallGate.isOpen) {
                     noiseLogged = false
@@ -278,7 +288,7 @@ class InterpreterAudioIo(
                     noiseLogged = true
                     Log.i(TAG, "noise gate closed (rms ${noiseGate.lastRms.toInt()})")
                 }
-                onChunk(forwarded)
+                forward(forwarded)
             }
         }
     }
@@ -297,6 +307,15 @@ class InterpreterAudioIo(
         abandonAudioFocus()
     }
 
+    /**
+     * One gated microphone frame: to the live session (if one is open) and to the 3단 detector (if
+     * that is what is running). The two never run together — the pipeline opens no session.
+     */
+    private fun forward(chunk: ByteArray) {
+        onChunk(chunk)
+        micTap?.invoke(chunk)
+    }
+
     /** Plays one 24 kHz PCM16 chunk of speech, into the ear the dual-ear router asks for. */
     fun play(pcm: ByteArray) {
         if (pcm.isEmpty()) return
@@ -310,6 +329,21 @@ class InterpreterAudioIo(
         gate.onAudio(pcm, SystemClock.elapsedRealtime()).forEach { frame ->
             writeFrame(frame.pcm, frame.channel)
         }
+    }
+
+    /**
+     * 1.0.23: one finished sentence, straight into one ear.
+     *
+     * The 🧱 3단 mode has no model audio to route: it synthesizes the translation itself, and the
+     * ear was already decided from the language the person spoke. [EarChannel.BOTH] is the ordinary
+     * one-phone interpreter and plays without a side. The echo gate counts the write like any other
+     * playback, so the microphone stays closed while the app is talking.
+     */
+    fun playToEar(pcm: ByteArray, channel: EarChannel) {
+        if (pcm.isEmpty()) return
+        refreshRouting(SystemClock.elapsedRealtime())
+        if (ensureTrack() == null) return
+        writeFrame(pcm, channel)
     }
 
     /**

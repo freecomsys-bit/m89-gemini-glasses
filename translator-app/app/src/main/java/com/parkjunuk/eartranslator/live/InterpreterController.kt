@@ -63,6 +63,8 @@ object InterpreterController : InterpreterSession.Listener {
         val leftLanguage: ConversationLanguage = ConversationLanguage.KOREAN,
         /** 👥 동시대화통역: the language of the person wearing the RIGHT earbud. */
         val rightLanguage: ConversationLanguage = ConversationLanguage.ENGLISH,
+        /** 1.0.23: 👥 동시대화통역 runs the 🧱 3단 mode (true, the default) or the live session. */
+        val pipeline: Boolean = true,
         /** 1.0.12: where the conversation is happening — 여행·공항 / 식당·카페 / 쇼핑·면세. */
         val situation: SituationPreset = SituationPreset.GENERAL,
         val original: String = "",
@@ -173,8 +175,14 @@ object InterpreterController : InterpreterSession.Listener {
     private var unmuteJob: Job? = null
     private var deviceWatch: (() -> Unit)? = null
 
-    /** A typed question held until the session that will carry it finishes connecting. */
+    /** A typed question held until the session that will carry it finishes its setup. */
     private var pendingQuestion: String? = null
+
+    /**
+     * 1.0.23: bumped by every start/stop/restart, so a restart that is still waiting out its short
+     * pause cannot bring a session back after the user already stopped it (or started another one).
+     */
+    private var sessionToken = 0
 
     /** The open viewfinder, if any. One at a time: a phone has one camera. */
     private var previewSession: PhotoPreviewSession? = null
@@ -209,6 +217,7 @@ object InterpreterController : InterpreterSession.Listener {
                     myTarget = prefs.myTarget,
                     leftLanguage = prefs.leftLanguage,
                     rightLanguage = prefs.rightLanguage,
+                    pipeline = prefs.dualEarPipeline,
                     oneTouch = prefs.oneTouchMode,
                     situation = prefs.situation,
                 )
@@ -260,22 +269,25 @@ object InterpreterController : InterpreterSession.Listener {
         }
         clearBuffers()
         dualEarRecovery.reset()
-        val created = when (prefs.engine) {
-            AiEngine.GEMINI -> GeminiInterpreterSession(app, prefs, this)
-            AiEngine.OPENAI -> OpenAiInterpreterSession(app, prefs, this)
-        }
+        sessionToken++
+        val created = newSession(prefs)
         session = created
         _state.update {
             it.copy(
                 running = true,
                 phase = Phase.CONNECTING,
-                status = "연결 중",
+                status = if (prefs.mode == AssistantMode.DUAL_EAR && prefs.dualEarPipeline) {
+                    PipelineInterpreterSession.STATUS_SETTING_UP
+                } else {
+                    "연결 중"
+                },
                 engine = prefs.engine,
                 mode = prefs.mode,
                 listen = prefs.listen,
                 myTarget = prefs.myTarget,
                 leftLanguage = prefs.leftLanguage,
                 rightLanguage = prefs.rightLanguage,
+                pipeline = prefs.dualEarPipeline,
                 situation = prefs.situation,
                 error = null,
                 original = "",
@@ -288,10 +300,26 @@ object InterpreterController : InterpreterSession.Listener {
         created.start()
     }
 
+    /**
+     * 1.0.23: which run the settings ask for — the 🧱 3단 pipeline, or one of the two live sessions.
+     *
+     * [PipelineMode] owns the decision (and the JVM test walks it): 👥 동시대화통역 in 3단 mode
+     * opens no websocket, so no model hears the audio and none can talk back.
+     */
+    private fun newSession(prefs: EarPrefs): InterpreterSession {
+        val app = appContext ?: error("controller is not initialised")
+        return when (PipelineMode.kindOf(prefs.mode, prefs.engine, prefs.dualEarPipeline)) {
+            PipelineMode.SessionKind.PIPELINE -> PipelineInterpreterSession(app, prefs, this)
+            PipelineMode.SessionKind.LIVE_OPENAI -> OpenAiInterpreterSession(app, prefs, this)
+            PipelineMode.SessionKind.LIVE_GEMINI -> GeminiInterpreterSession(app, prefs, this)
+        }
+    }
+
     fun stop(reason: String? = null) {
         val app = appContext
         val current = session
         session = null
+        sessionToken++
         pendingQuestion = null
         typedQuestionOpen = false
         runCatching { current?.stop(reason) }
@@ -343,6 +371,20 @@ object InterpreterController : InterpreterSession.Listener {
         EarPrefs.get(app).rightLanguage = language
         _state.update { it.copy(rightLanguage = language) }
         if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) restartSession()
+    }
+
+    /**
+     * 1.0.23: 🧱 3단 ↔ 👥 실시간. The choice is part of what a run is, not of what it says, so a
+     * running one is replaced — and turning 3단 on closes the live socket with it.
+     */
+    fun setPipeline(enabled: Boolean) {
+        val app = appContext ?: return
+        if (_state.value.pipeline == enabled) return
+        EarPrefs.get(app).dualEarPipeline = enabled
+        _state.update { it.copy(pipeline = enabled) }
+        if (_state.value.running && _state.value.mode == AssistantMode.DUAL_EAR) {
+            restartSession(if (enabled) PipelineInterpreterSession.STATUS_SETTING_UP else "연결 중")
+        }
     }
 
     /**
@@ -1073,6 +1115,7 @@ object InterpreterController : InterpreterSession.Listener {
                 myTarget = prefs.myTarget,
                 leftLanguage = prefs.leftLanguage,
                 rightLanguage = prefs.rightLanguage,
+                pipeline = prefs.dualEarPipeline,
                 oneTouch = prefs.oneTouchMode,
                 situation = prefs.situation,
             )
@@ -1080,7 +1123,9 @@ object InterpreterController : InterpreterSession.Listener {
         if (_state.value.running && sessionChanged) restartSession()
     }
 
-    /** A language/engine change takes effect immediately: the old session is replaced. */
+    /**
+     * A language/engine change takes effect immediately: the old session is replaced.
+     */
     private fun restartSession(statusLabel: String = "언어 바꾸는 중") {
         val app = appContext ?: return
         val current = session
@@ -1088,17 +1133,23 @@ object InterpreterController : InterpreterSession.Listener {
         runCatching { current?.stop("언어 변경") }
         clearBuffers()
         dualEarRecovery.reset()
+        val token = ++sessionToken
+        // The old session just announced its own stop, which took `running` down with it; the
+        // replacement is already on its way, so the button must not fall back to 시작 for 250 ms.
         _state.update {
-            it.copy(phase = Phase.CONNECTING, status = statusLabel, original = "", translation = "")
+            it.copy(
+                phase = Phase.CONNECTING,
+                status = statusLabel,
+                running = true,
+                original = "",
+                translation = "",
+            )
         }
         scope.launch {
             delay(250)
-            if (!_state.value.running) return@launch
+            if (token != sessionToken || !_state.value.running) return@launch
             val prefs = EarPrefs.get(app)
-            val created = when (prefs.engine) {
-                AiEngine.GEMINI -> GeminiInterpreterSession(app, prefs, this@InterpreterController)
-                AiEngine.OPENAI -> OpenAiInterpreterSession(app, prefs, this@InterpreterController)
-            }
+            val created = newSession(prefs)
             session = created
             created.start()
         }
